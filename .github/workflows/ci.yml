@@ -1,0 +1,77 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions: {}
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: unittest (py${{ matrix.python }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.11", "3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - run: python -m unittest discover -s tests
+
+  openspec:
+    name: openspec strict validation
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - run: npm install -g @fission-ai/openspec@2.2.0
+      - name: validate every unarchived change
+        run: |
+          failed=0
+          for d in openspec/changes/*/; do
+            id=$(basename "$d")
+            [ "$id" = "archive" ] && continue
+            echo "validating: $id"
+            openspec validate "$id" --strict || failed=1
+          done
+          exit $failed
+
+  security:
+    name: secret scan + worker guard
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: secrets scan (all tracked files)
+        run: git ls-files -z | xargs -0 python3 scripts/check_secrets.py
+      - name: tests never launch live workers
+        run: git ls-files -z 'tests/*.py' | xargs -0 python3 scripts/check_no_live_workers.py
+
+  smoke:
+    name: plan --json purity
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - run: |
+          bin/subr plan --task "ci smoke test" --json \
+            | python3 -c "import json,sys; json.load(sys.stdin); print('pure json ok')"

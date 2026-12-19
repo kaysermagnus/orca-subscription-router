@@ -51,6 +51,10 @@ def scan_file(path):
 
 
 def main(argv):
+    # scanning zero files is a false pass: fail loudly instead
+    if len(argv) < 2:
+        print('no files to scan — refusing to report a false pass')
+        return 1
     bad = False
     for path in argv[1:]:
         for label, snippet in scan_file(path):

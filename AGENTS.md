@@ -116,19 +116,31 @@ workflow.
 - No paid API credits anywhere: routing falls back to local models or blocks.
 - `.state/`, `.codegraph/` are machine-local and never committed.
 
+## CI and branch protection (since 2026-12-19, public repo)
+
+GitHub Actions mirror the local hook pipeline in `.github/workflows/ci.yml`:
+unittest matrix (py3.11–3.13), strict OpenSpec validation, secret scan +
+worker guard, plan --json purity. Branch ruleset on main: PR-only, squash
+merges, no force-push, no deletion, required status checks.
+
+**Workflow: direct pushes to main are no longer possible.** Branch from main,
+push the branch (local hooks fire there — review evidence still required),
+open a PR, merge after checks pass. Review artifacts reference branch HEAD;
+the squash merge produces the final main commit.
+
 ## GitHub security posture (verified 2026-12-19)
 
 | Feature | Status |
 |---|---|
 | Dependabot vulnerability alerts | enabled (dormant — no dependency manifests exist) |
 | Dependabot automated security fixes | enabled (same caveat) |
-| Secret scanning / push protection | UNAVAILABLE — requires GitHub Advanced Security for private repos; compensated locally by the pre-commit secret-scan hook |
-| Branch protection (no force-push, linear history) | UNAVAILABLE — requires GitHub Pro for private repos; compensated locally by pre-push hooks |
-| Private vulnerability reporting | UNAVAILABLE (404 on free private repos); SECURITY.md documents manual reporting |
+| Secret scanning / push protection | enabled (free on public repos) |
+| Branch ruleset: PR-only, squash-only, no force-push, no deletion | active |
+| Private vulnerability reporting | enabled |
 
-All become free if the repository ever goes public — re-evaluate then.
-Local hooks are the primary enforcement layer either way; server-side
-features would only cover web-ui edits, which this solo workflow never uses.
+Repository went public on 2026-12-19 after a full audit verified no
+credentials, employer references, machine paths or personal emails exist in
+files or git history.
 
 ## Safety gates before live execution
 

@@ -44,7 +44,7 @@ repos:
 
       - id: openspec-strict
         name: OpenSpec strict validation of both changes
-        entry: sh -c 'openspec validate add-phase-orchestration --strict && openspec validate add-orchestrator-memory --strict'
+        entry: sh -c 'failed=0; for d in openspec/changes/*/; do id=$(basename "$d"); [ "$id" = archive ] && continue; openspec validate "$id" --strict || failed=1; done; exit $failed'
         language: system
         pass_filenames: false
         always_run: true

@@ -13,6 +13,10 @@ REAL_LAUNCHER = re.compile(r"from\s+subr\.launch\s+import\s+orca_launcher|launch
 
 
 def main(argv):
+    # scanning zero files is a false pass: fail loudly instead
+    if len(argv) < 2:
+        print('no files to scan — refusing to report a false pass')
+        return 1
     bad = False
     for path in argv[1:]:
         if not path.startswith("tests/"):
