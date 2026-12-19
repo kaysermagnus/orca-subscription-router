@@ -22,23 +22,69 @@ The `review-evidence` pre-push hook blocks any push whose HEAD lacks a review
 artifact at `.state/review/<head-sha>.md`. Reviews are agent work — hooks only
 enforce that one happened.
 
-### Producing a review
+### Standard procedure: OCR native over the local model
 
-Use the OCR delegate workflow (no separate credentials — the reviewing agent's
-subscription does the work):
+The default independent reviewer is **OCR native mode against the local
+Swift-Qwen4-35B-A3B endpoint** — zero credentials, zero marginal cost, and a
+genuinely independent family (Qwen) from the implementer. It is the top-scoring
+local model in independent review benchmarks and empirically proven on this
+repo (found the fail-open verdict bug in commit b9ff298 with zero false
+positives). Configuration is already in `ocr config` (llm.url points at
+http://127.0.0.1:18200/v1/chat/completions); the local server must be running.
 
 ```bash
-ocr delegate preview --format json --from origin/main   # what to review
-ocr delegate rule --format json --from origin/main <paths...>   # rules per file
-git --no-pager diff --no-ext-diff --no-textconv --no-color <merge_base>..HEAD
+# review the push range (usually a single commit):
+ocr review --audience agent --commit <sha> --format json \
+  --output /tmp/ocr_review.json --timeout 10 \
+  -b "<one or two sentences of business context>"
 ```
 
-Review the diffs against the rules and the OpenSpec specs in `openspec/changes/`,
-then write findings to `.state/review/<full-head-sha>.md` with this structure:
+Then **verify every comment as a claim before accepting it** — trace the stated
+trigger to the claimed effect, ideally with the smallest empirical check. OCR
+comments are hypotheses, not verdicts; record in the artifact which were
+confirmed, which rejected, and why. This host-verification step is what makes
+the 35B review trustworthy: its precision is high but not perfect.
+
+Delegate mode (`ocr delegate`) remains available when the reviewing host should
+do the analysis itself (e.g. a different-family interactive session).
+
+### Frontier escalation
+
+Escalate to a frontier review (Antigravity session — Gemini or Claude/GPT
+groups) when the diff is architectural: new state machines, schema changes,
+security-critical flows, or anything touching `subr/execute.py` dispatch or
+the hooks themselves in ways beyond a small fix. The 35B first pass still
+runs — it is additive, never a substitute at that tier.
+
+### Changing the review model
+
+Do not change the configured review model without passing the regression
+fixture: the candidate must catch the verdict fail-open bug (commit b9ff298,
+`parse_verdict` returning "approve" for a block verdict whose reasons mention
+approval) in a clean review of that commit, with no false positives on the
+documented non-issues. Measured evidence shows models below ~7B dense / 3B
+active add no semantic findings beyond static rules — do not downsize past
+that floor. Parser contract tests live in
+`tests/test_check_review_evidence.py`; never weaken them to make a review pass.
+
+### OCR coverage boundary (verified)
+
+OCR excludes markdown files (`unsupported_ext`) and test paths
+(`default_path`) by default. A review reporting zero comments on a
+docs/tests-only commit is therefore NOT evidence of a clean review — check
+`status` and `manifest.coverage` in the JSON output: `skipped` with empty
+`selected` means nothing was reviewed. This is acceptable here because test
+correctness is enforced by execution (the suite must pass pre-push) and
+markdown is prose, but never mistake a zero-selection skip for a pass on a
+commit containing production code.
+
+### Artifact format
+
+Write findings to `.state/review/<full-head-sha>.md` with this structure:
 
 ```markdown
 # Review <head-sha>
-reviewer: <model/agent that produced this review>
+reviewer: <chain, e.g. "OCR native + Swift-Qwen4-35B, claims verified by <host model>">
 date: <iso date>
 range: origin/main..<head-sha>
 
@@ -52,11 +98,10 @@ range: origin/main..<head-sha>
 ### Independence rule
 
 Per the project spec, the reviewer must not be the implementer's
-self-assessment. Record the reviewing model in the artifact. Until the
-orchestrator tracks implementer families automatically, the discipline is
-manual: implement in one session, review in a different session or after a
-`/model` switch to a different family. Self-review artifacts are better than
-nothing but must be labelled as such in the `reviewer:` field.
+self-assessment. OCR-native-over-local satisfies this structurally (Qwen
+family, independent of any implementer family in use). Record the full review
+chain in the artifact. Self-review artifacts are acceptable only as a bootstrap
+fallback and must be labelled as such in the `reviewer:` field.
 
 ### Escape hatch
 
