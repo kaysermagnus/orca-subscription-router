@@ -10,11 +10,19 @@ Examples:
 
 import argparse
 import json
+import math
 import os
+import shlex
+import subprocess
 import sys
 import time
 
-from . import router, store, sync as syncmod, windows as W
+from . import execute as execmod
+from . import inventory as invmod
+from . import launch as launchmod
+from . import taskstore
+from . import plan as planmod
+from . import providers, router, store, sync as syncmod, windows as W
 
 
 def _fmt_window_line(name, st):
@@ -27,6 +35,9 @@ def _fmt_window_line(name, st):
 
 def cmd_status(args):
     cfg = store.load_config()
+    live = providers.refresh(cfg)
+    providers.preview_devin(cfg)
+    providers.discover_devin(cfg)
     now = W.now_ts()
     out = {"now": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "subscriptions": {}, "local": None}
 
@@ -35,10 +46,12 @@ def cmd_status(args):
         print("windows: h5=rolling 5h, weekly=rolling 7d, monthly=calendar month\n")
 
     for sub, sub_cfg in cfg.get("subscriptions", {}).items():
-        burns = store.load_burns(sub=sub)
+        burns = sub_cfg["snapshot"] if "snapshot" in sub_cfg else store.load_burns(sub=sub)
         enabled = sub_cfg.get("enabled", True)
         if not args.json:
-            print(f"  {sub}{' (disabled)' if not enabled else ''}")
+            print(f"  {sub} ({sub_cfg.get('unit', 'tokens')}){' (disabled)' if not enabled else ''}")
+            if "warning" in sub_cfg:
+                print(f"    {sub_cfg['warning']}")
         states = {}
         for wname, wspec in sub_cfg.get("windows", {}).items():
             st = W.window_state(burns, wspec, now=now)
@@ -47,9 +60,23 @@ def cmd_status(args):
                 print(_fmt_window_line(wname, st))
         out["subscriptions"][sub] = {
             "enabled": enabled,
+            "unit": sub_cfg.get("unit", "tokens"),
+            "warning": sub_cfg.get("warning"),
             "windows": {k: {kk: vv for kk, vv in v.items() if kk != "count"} for k, v in states.items()},
         }
+        if sub == "devin":
+            out["subscriptions"][sub]["free_models"] = sub_cfg["models"]
+            out["subscriptions"][sub]["catalog_error"] = sub_cfg.get("catalog_error")
+            if not args.json:
+                print(f"    {len(sub_cfg['models'])} free SWE variants outside the ACU budget")
 
+    out["antigravity"] = live
+    if not args.json:
+        if "error" in live:
+            print(live["error"])
+        for group, buckets in live.get("groups", {}).items():
+            for window, b in buckets.items():
+                print(f"  {group} {window}: {b['remaining_fraction']:.1%} left, reset {b['reset_time'] or 'unknown'}")
     local_cfg = cfg.get("local", {})
     local_models = router.list_local_models(local_cfg) if local_cfg.get("enabled") else []
     out["local"] = {"enabled": local_cfg.get("enabled", True),
@@ -76,7 +103,12 @@ def cmd_burn(args):
         print(f"error: unknown subscription '{args.sub}'. Known: {', '.join(sorted(subs))}", file=sys.stderr)
         return 2
     tokens = args.tokens if args.tokens is not None else (args.input or 0) + (args.output or 0)
-    if tokens <= 0:
+    acu = subs[args.sub].get("unit") == "ACU"
+    if acu and (args.acus is None or not math.isfinite(args.acus) or args.acus <= 0
+                or any(x is not None for x in (args.tokens, args.input, args.output))):
+        print("error: use --acus <positive amount> for Devin, not tokens", file=sys.stderr)
+        return 2
+    if not acu and (tokens <= 0 or args.acus is not None):
         print("error: provide --tokens or --input/--output", file=sys.stderr)
         return 2
     rec = {
@@ -89,13 +121,18 @@ def cmd_burn(args):
         "session": args.session,
         "note": args.note,
     }
+    if acu:
+        rec = {k: v for k, v in rec.items() if k not in ("tokens", "input", "output")}
+        rec.update(acus=args.acus, unit="ACU")
     store.append_burn(rec)
 
     # Requirement: check the 5h spend window when tokens are burnt.
     sub_cfg = subs[args.sub]
-    burns = store.load_burns(sub=args.sub)
+    if acu:
+        providers.preview_devin(cfg)
+    burns = sub_cfg["snapshot"] if "snapshot" in sub_cfg else store.load_burns(sub=args.sub)
     now = rec["ts"]
-    warnings = []
+    warnings = [sub_cfg["warning"]] if "warning" in sub_cfg else []
     states = {}
     for wname, wspec in sub_cfg.get("windows", {}).items():
         st = W.window_state(burns, wspec, now=now)
@@ -108,7 +145,8 @@ def cmd_burn(args):
     if args.json:
         print(json.dumps({"burn": rec, "windows": states, "warnings": warnings}, indent=1))
     else:
-        print(f"burnt {tokens:,} tokens on {args.sub}/{rec['model']} (session={args.session or '-'})")
+        amount = f"{args.acus:,} ACU" if acu else f"{tokens:,} tokens"
+        print(f"burnt {amount} on {args.sub}/{rec['model']} (session={args.session or '-'})")
         for wname, st in states.items():
             print(_fmt_window_line(wname, st))
         for w in warnings:
@@ -118,7 +156,45 @@ def cmd_burn(args):
 
 def cmd_route(args):
     cfg = store.load_config()
+    if args.launch and (not args.task or not args.task.strip()):
+        print("error: --launch requires --task", file=sys.stderr)
+        return 2
+    if args.agent:
+        for name, sub in cfg["subscriptions"].items():
+            if name != args.agent:
+                sub["enabled"] = False
+    try:
+        live = providers.refresh(cfg, installed_only=args.orca or args.launch)
+    except (OSError, subprocess.SubprocessError, KeyError, ValueError, TypeError) as exc:
+        print(f"Orca discovery failed: {exc}", file=sys.stderr)
+        return 2
+    if "error" in live:
+        print(live["error"], file=sys.stderr)
+    providers.discover_devin(cfg)
     result = router.route(cfg, task=args.task, capability=args.capability, smart=args.smart)
+    if "warning" in result:
+        print(result["warning"], file=sys.stderr)
+    if args.launch:
+        if result["source"] != "subscription":
+            print("No matching Orca agent; nothing launched.", file=sys.stderr)
+            return 2
+        command = [providers.orca(), "agent", "launch", "--agent", result["sub"]]
+        if result["sub"] == "devin":
+            # Orca's Devin agent launcher cannot pin a model. Use the CLI in a new tab.
+            if result.get("cost_tier") != "Free" or any(ord(c) < 32 and c != "\n" for c in args.task):
+                print("Cannot launch this Devin task safely.", file=sys.stderr)
+                return 2
+            start = shlex.join(["devin", "--model", result["model"], "--", args.task])
+            command = [providers.orca(), "terminal", "create", "--command", start]
+        else:
+            command.extend(["--model", result["model"], "--prompt", args.task])
+        if args.json:
+            command.append("--json")
+        try:
+            return subprocess.run(command).returncode
+        except OSError as exc:
+            print(f"Orca launch failed: {exc}", file=sys.stderr)
+            return 2
     if args.json:
         print(json.dumps(result, indent=1))
         return 0 if result.get("sub") else 2
@@ -132,6 +208,211 @@ def cmd_route(args):
     for alt in result.get("alternatives", []):
         print(f"  alt: {alt['sub']}/{alt['model']} (matches={alt['matches']}, headroom={alt['headroom']})")
     return 0
+
+
+def cmd_plan(args):
+    """Read-only phase preview. Never launches, mutates or registers anything."""
+    if not args.task or not args.task.strip():
+        print("error: --task is required", file=sys.stderr)
+        return 2
+    cfg = store.load_config()
+    try:
+        inventory, pol, problems, meta = invmod.assemble(cfg, installed_only=args.orca)
+    except (OSError, subprocess.SubprocessError, KeyError, ValueError, TypeError) as exc:
+        print(f"inventory assembly failed: {exc}", file=sys.stderr)
+        return 1
+    if problems:
+        for prob in problems:
+            print(f"policy error: {prob}", file=sys.stderr)
+        return 2
+    advice = None
+    if args.smart:
+        advice = router.local_level_advice(args.task, cfg.get("local", {}))
+    try:
+        preview = planmod.build_preview(args.task, inventory, pol, local_advice=advice,
+                                        opt_in=args.opt_in)
+    except (KeyError, ValueError, TypeError) as exc:
+        print(f"planning failed: {exc}", file=sys.stderr)
+        return 1
+    if args.json:
+        print(json.dumps(preview, indent=1))
+    else:
+        print(f"plan: {preview['task'][:80]}")
+        print(f"  complexity={preview['complexity']}  impact={preview['impact']}  level={preview['level']}")
+        for r in preview["reasons"]:
+            print(f"  assumption: {r}")
+        print(f"  {'purpose':<15} {'role':<10} {'assignment':<38} notes")
+        for ph in preview["phases"]:
+            assign = (f"{ph['agent']}/{ph['model']}" if ph["model"] else "—")
+            if ph["blocker"]:
+                assign = f"BLOCKED: {ph['blocker'][:50]}"
+            print(f"  {ph['purpose']:<15} {ph['role']:<10} {assign:<38} {'; '.join(ph['notes'])}")
+        if preview["blocked"]:
+            print("  status: BLOCKED — at least one required phase has no eligible worker")
+        else:
+            print("  status: assignable — nothing was launched or spent")
+    return 2 if preview["blocked"] else 0
+
+
+def _open_store():
+    try:
+        return taskstore.connect()
+    except (taskstore.sqlite3.Error, RuntimeError) as exc:
+        print(f"orchestrator state unavailable: {exc}", file=sys.stderr)
+        return None
+
+
+def cmd_tasks(args):
+    db = _open_store()
+    if db is None:
+        return 1
+    rows = taskstore.list_tasks(db, include_terminal=args.all)
+    if args.json:
+        print(json.dumps({"tasks": rows}, indent=1, default=str))
+        return 0
+    if not rows:
+        print("no active tasks")
+        return 0
+    print(f"{'id':<14} {'state':<13} {'phase':<13} {'owner':<12} request")
+    for t in rows:
+        print(f"{t['id']:<14} {t['state']:<13} {(t['phase'] or '-'):<13} "
+              f"{(t['owner'] or '-'):<12} {t['request'][:60]}")
+    return 0
+
+
+def _task_action(args, verb):
+    db = _open_store()
+    if db is None:
+        return 1
+    try:
+        if verb == "approve":
+            taskstore.approve_plan(db, args.id)
+            print(f"{args.id}: plan revision approved")
+        elif verb == "abandon":
+            taskstore.abandon(db, args.id, reason=args.reason)
+            print(f"{args.id}: abandoned; ownership released")
+        elif verb == "answer":
+            taskstore.answer(db, args.id, args.text)
+            print(f"{args.id}: answer recorded; resume to continue")
+    except taskstore.TransitionError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    return 0
+
+
+def _execution_context(args):
+    """Shared setup for execution commands. Returns (db, cfg, inventory, pol) or None."""
+    db = _open_store()
+    if db is None:
+        return None
+    cfg = store.load_config()
+    try:
+        inventory, pol, problems, meta = invmod.assemble(cfg, installed_only=True)
+    except (OSError, subprocess.SubprocessError, KeyError, ValueError, TypeError) as exc:
+        print(f"inventory assembly failed: {exc}", file=sys.stderr)
+        db.close()
+        return None
+    if problems:
+        for prob in problems:
+            print(f"policy error: {prob}", file=sys.stderr)
+        db.close()
+        return None
+    return db, cfg, inventory, pol
+
+
+def cmd_run(args):
+    """Opt-in supervised execution. Dispatches asynchronously and returns."""
+    if not args.task or not args.task.strip():
+        print("error: --task is required", file=sys.stderr)
+        return 2
+    ctx = _execution_context(args)
+    if ctx is None:
+        return 1
+    db, cfg, inventory, pol = ctx
+    checkout = os.getcwd()
+    try:
+        tid, action, detail = execmod.run_task(
+            db, args.task, checkout, inventory, pol, launchmod.orca_launcher)
+    except RuntimeError as exc:
+        print(f"cannot start: {exc}", file=sys.stderr)
+        return 1
+    if tid is None:
+        print(f"not started: {detail}", file=sys.stderr)
+        return 2
+    print(f"{tid}: {action} — {detail}")
+    print("track with `subr tasks status`; reconcile with `subr resume " + tid + "`")
+    return 0 if action == "dispatched" else 2
+
+
+def cmd_resume(args):
+    ctx = _execution_context(args)
+    if ctx is None:
+        return 1
+    db, cfg, inventory, pol = ctx
+    task = taskstore.get_task(db, args.id)
+    if task is None:
+        print(f"error: unknown task {args.id}", file=sys.stderr)
+        return 2
+    action, detail = execmod.resume(db, task, os.getcwd(), inventory, pol,
+                                    launchmod.orca_launcher)
+    print(f"{args.id}: {action} — {detail}")
+    return 0
+
+
+def cmd_review(args):
+    ctx = _execution_context(args)
+    if ctx is None:
+        return 1
+    db, cfg, inventory, pol = ctx
+    task = taskstore.get_task(db, args.id)
+    if task is None:
+        print(f"error: unknown task {args.id}", file=sys.stderr)
+        return 2
+    if task["state"] in taskstore.TERMINAL_STATES:
+        print(f"error: task already {task['state']}", file=sys.stderr)
+        return 2
+    taskstore.transition(db, args.id, task["version"], "user", "review-requested",
+                         {"frontier": args.frontier}, state="reviewing", phase="review",
+                         owner=None, next_action="dispatch review")
+    task = taskstore.get_task(db, args.id)
+    ok, detail = execmod.dispatch(db, task, os.getcwd(), inventory, pol,
+                                  launchmod.orca_launcher)
+    print(f"{args.id}: {'dispatched' if ok else 'deferred'} — {detail}")
+    return 0 if ok else 2
+
+
+def cmd_escalate(args):
+    ctx = _execution_context(args)
+    if ctx is None:
+        return 1
+    db, cfg, inventory, pol = ctx
+    task = taskstore.get_task(db, args.id)
+    if task is None:
+        print(f"error: unknown task {args.id}", file=sys.stderr)
+        return 2
+    taskstore.transition(db, args.id, task["version"], "user", "escalation-requested",
+                         {}, state="diagnosing", phase="diagnose",
+                         owner=None, next_action="dispatch diagnosis")
+    task = taskstore.get_task(db, args.id)
+    ok, detail = execmod.dispatch(db, task, os.getcwd(), inventory, pol,
+                                  launchmod.orca_launcher)
+    print(f"{args.id}: {'dispatched' if ok else 'deferred'} — {detail}")
+    return 0 if ok else 2
+
+
+def cmd_approve(args):
+    return _task_action(args, "approve")
+
+
+def cmd_abandon(args):
+    return _task_action(args, "abandon")
+
+
+def cmd_answer(args):
+    if not args.text or not args.text.strip():
+        print("error: --text is required", file=sys.stderr)
+        return 2
+    return _task_action(args, "answer")
 
 
 def cmd_limit(args):
@@ -157,7 +438,8 @@ def cmd_limit(args):
             print(f"error: unknown window '{args.key}'", file=sys.stderr)
             return 2
         store.save_limit_override(args.key, args.tokens)
-        print(f"ok: {args.key} limit set to {args.tokens:,} tokens")
+        unit = cfg["subscriptions"][sub].get("unit", "tokens")
+        print(f"ok: {args.key} limit set to {args.tokens:,} {unit}")
         return 0
     print("usage: subr limit {show|set <sub>.<window> <tokens>}", file=sys.stderr)
     return 2
@@ -165,10 +447,17 @@ def cmd_limit(args):
 
 def cmd_models(args):
     cfg = store.load_config()
+    providers.discover_devin(cfg)
+    live = providers.refresh(cfg)
+    if "error" in live:
+        print(live["error"], file=sys.stderr)
     for sub, sub_cfg in sorted(cfg.get("subscriptions", {}).items()):
+        if not sub_cfg.get("enabled", True):
+            continue
         print(f"{sub}:")
         for model, mcfg in sub_cfg.get("models", {}).items():
-            print(f"  {model:<28} {', '.join(mcfg.get('capabilities', []))}")
+            detail = f" [Free, {mcfg['max_context_tokens']} context]" if mcfg.get("cost_tier") == "Free" else ""
+            print(f"  {model:<28} {', '.join(mcfg.get('capabilities', []))}{detail}")
     local_cfg = cfg.get("local", {})
     models = router.list_local_models(local_cfg)
     print(f"local ({local_cfg.get('base_url')}): {', '.join(models) if models else 'OFFLINE'}")
@@ -179,13 +468,19 @@ def cmd_sync(args):
     """Import real usage from Claude Code / Codex session logs into the ledger."""
     cfg = store.load_config()
     report = syncmod.sync(cfg)
+    report["antigravity"] = providers.refresh(cfg)
+    if cfg["subscriptions"].get("devin", {}).get("enabled"):
+        report["devin"] = providers.sync_devin()
     if args.json:
         print(json.dumps(report, indent=1))
     else:
+        for name in ("antigravity", "devin"):
+            if name in report:
+                print(f"{name}: {json.dumps(report[name])}")
         if report["imported"]:
             print(f"imported {report['imported']} burn(s), {report['tokens']:,} tokens")
         else:
-            print("nothing new to import")
+            print("no new Claude/Codex tokens")
         for source, info in report["sources"].items():
             print(f"  {source}: {info['candidate_entries']} usage entr(ies) found in session logs")
         if report["skipped_unknown_model"]:
@@ -229,21 +524,70 @@ def main(argv=None):
     sp.add_argument("--input", type=int)
     sp.add_argument("--output", type=int)
     sp.add_argument("--tokens", type=int)
+    sp.add_argument("--acus", type=float, help="Devin ACUs (fractional amounts allowed)")
     sp.add_argument("--session")
     sp.add_argument("--note")
     sp.add_argument("--json", action="store_true")
     sp.set_defaults(fn=cmd_burn)
 
-    sp = sub.add_parser("sync", help="import real usage from Claude/Codex session logs (deduped)")
+    sp = sub.add_parser("sync", help="import Claude/Codex tokens and Devin ACUs; check live Antigravity quotas")
     sp.add_argument("--json", action="store_true")
     sp.set_defaults(fn=cmd_sync)
 
     sp = sub.add_parser("route", help="pick best available model; local fallback, never paid APIs")
     sp.add_argument("--task")
     sp.add_argument("--capability")
+    sp.add_argument("--orca", action="store_true", help="only consider installed Orca agents for subscriptions")
+    sp.add_argument("--agent", choices=["antigravity", "devin", "claude", "codex"])
+    sp.add_argument("--launch", action="store_true", help="start the selected installed agent in this worktree with --task")
     sp.add_argument("--smart", action="store_true", help="classify task with the local small model")
     sp.add_argument("--json", action="store_true")
     sp.set_defaults(fn=cmd_route)
+
+    sp = sub.add_parser("plan", help="read-only phase preview for a task; never launches or mutates")
+    sp.add_argument("--task", required=True)
+    sp.add_argument("--json", action="store_true")
+    sp.add_argument("--smart", action="store_true", help="ask the local model for a complexity opinion")
+    sp.add_argument("--orca", action="store_true", help="only consider installed Orca agents")
+    sp.add_argument("--opt-in", action="store_true", help="confirm use of nearly-exhausted frontier bands for this preview")
+    sp.set_defaults(fn=cmd_plan)
+
+    sp = sub.add_parser("tasks", help="orchestrated task status (never launches work)")
+    sp.add_argument("action", nargs="?", default="status", choices=["status"])
+    sp.add_argument("--all", action="store_true", help="include completed and abandoned")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(fn=cmd_tasks)
+
+    sp = sub.add_parser("run", help="create a task and start supervised multi-phase execution")
+    sp.add_argument("--task", required=True)
+    sp.set_defaults(fn=cmd_run)
+
+    sp = sub.add_parser("resume", help="reconcile finished phases and continue a task")
+    sp.add_argument("id")
+    sp.set_defaults(fn=cmd_resume)
+
+    sp = sub.add_parser("review", help="request independent review of the current diff")
+    sp.add_argument("id")
+    sp.add_argument("--frontier", action="store_true", help="require a frontier reviewer")
+    sp.set_defaults(fn=cmd_review)
+
+    sp = sub.add_parser("escalate", help="request frontier diagnosis for a stuck task")
+    sp.add_argument("id")
+    sp.set_defaults(fn=cmd_escalate)
+
+    sp = sub.add_parser("approve", help="approve the current plan revision of a task")
+    sp.add_argument("id")
+    sp.set_defaults(fn=cmd_approve)
+
+    sp = sub.add_parser("abandon", help="end a task and release ownership")
+    sp.add_argument("id")
+    sp.add_argument("--reason")
+    sp.set_defaults(fn=cmd_abandon)
+
+    sp = sub.add_parser("answer", help="record an answer to a waiting task prompt")
+    sp.add_argument("id")
+    sp.add_argument("--text", required=True)
+    sp.set_defaults(fn=cmd_answer)
 
     sp = sub.add_parser("limit", help="show/set window limit overrides")
     sp.add_argument("action", nargs="?", default="show")

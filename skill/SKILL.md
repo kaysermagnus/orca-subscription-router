@@ -1,50 +1,76 @@
----
-name: orca-subscription-router
-description: >-
-  Route Orca tasks across the user's AI subscription token windows (Claude 5h
-  rolling/weekly/monthly, Codex 5h/weekly) with the subr CLI. Use when picking
-  a model/subscription for a task, checking window capacity before a long run,
-  or logging token spend after a session. Never suggests paid API credits.
----
-
 # Orca Subscription Router (subr)
 
-Orchestrates the user's AI **subscription token windows** so tasks always run
-on capacity the user already pays for. Stdlib-only Python CLI at
-`~/Projects/personal/orca-subscription-router/bin/subr` (run it with that
-absolute path; the relative `bin/subr` only works inside the repo).
+Orchestrates AI **subscription capacity** so tasks run on what the user already
+pays for — now with phase-based multi-model execution. Stdlib-only Python CLI at
+`~/Projects/personal/orca-subscription-router/bin/subr` (use the absolute path).
 
-## Rules
+## Hard rules
 
-1. Before a non-trivial task, check capacity:
-   `subr route --capability <cap> --json` where `<cap>` is one of
-   **coding, reasoning, long-context, vision, fast** (no other values exist;
-   an unknown capability exits 2).
-2. After a session, log what was spent: `subr burn <sub> --model <model> --tokens <n>`.
-   Prefer `subr sync` when Claude Code or Codex session logs exist — it imports
-   real usage with dedupe, so running it repeatedly is safe.
-3. If `route` returns `source: local` or `none`, use the local endpoint or
-   defer — **never suggest buying credits, upgrades, or free-tier signups**.
-4. The 5h window is rolling and evaluated on every burn; trust `subr status`,
-   not memory of when the last reset was.
+1. Never suggest buying credits, upgrades, or free-tier signups. Never route to
+   paid API keys. If nothing is eligible, the answer is local or `none`.
+2. The 5h/weekly windows are rolling; trust `subr status`, not memory of resets.
+3. Devin standalone SWE variants verified Free by `devin models list` are the
+   default workforce and ignore the metered ACU budget — but ONLY when the
+   catalog confirms Free. Priority/Ultrafast/Fusion never qualify.
+4. Frontier subscriptions are for planning, architecture, independent review
+   and escalation — conserved by quota bands (5/20/50/80%).
 
-## Commands
+## One-shot commands
 
 ```sh
-subr status                     # windows per subscription + remaining capacity
-subr status --json              # machine-readable (pure JSON on stdout)
-subr route --capability coding  # best subscription window for this task
-subr route --task "review this PR" --json   # machine-readable pick
-subr sync                       # import real usage from Claude/Codex session logs
-subr burn claude --model claude-opus-4-5 --tokens 1200
-subr limit set claude.h5 100000             # adjust a window limit (min 1)
+subr status [--json]          # windows per subscription + free SWE variants
+subr route --task "..." [--json] [--smart]   # single-model pick, advisory
+subr route --orca --agent antigravity --launch --task "..."   # explicit launch only
+subr sync                     # import Claude/Codex logs + Devin ACU deltas
+subr burn claude --model X --tokens 1200
+subr burn devin --acus 0.25 --session <id>
+subr limit set claude.h5 44000
+subr models                   # configured models with family/tier/context metadata
+subr doctor
 ```
 
-`route` fallback order: subscription windows with headroom (capability fit →
-preference → most remaining first) → local endpoint `http://127.0.0.1:18200`
-if reachable (`source: local`) → `none` (nothing spent; wait for a window to
-free up).
+## Orchestrated execution
 
-Config: `config/subscriptions.json` (subscriptions, windows, per-model
-capabilities, and the `local` endpoint block). Burn ledger:
-`.state/burns.jsonl` (override location with `SUBR_HOME`).
+```sh
+subr plan --task "..." [--json] [--smart] [--opt-in]
+                              # read-only preview: level, phases, assignments.
+                              # Never launches, mutates or registers anything.
+subr run --task "..."         # create task + dispatch first phase (async)
+subr tasks status [--all]     # progress, owners, blockers — never launches
+subr resume <task-id>         # reconcile artifacts, advance or dispatch next
+subr approve <task-id>        # approve current plan revision (critical gate)
+subr answer <task-id> --text "..."   # answer a waiting prompt
+subr abandon <task-id>        # end task, release ownership
+subr review <task-id> [--frontier]   # independent review of current diff
+subr escalate <task-id>       # frontier diagnosis for a stuck task
+```
+
+Phase matrix: trivial→SWE Flash only; low→SWE Medium; medium→SWE High +
+SWE Max review; high→frontier plan + SWE Max implement + frontier review;
+critical→frontier A plans, SWE Max implements, frontier B reviews (different
+vendor family — same family through different providers does not count).
+Critical edits wait for `subr approve`.
+
+## Coordination invariants
+
+- Workers report ONLY through JSON result artifacts; a terminal receipt or a
+  chat claim is not completion. Missing/invalid artifact = phase unfinished.
+- Research and review are read-only; the coordinator fingerprints the checkout
+  at dispatch and treats any modification as a blocking integrity violation.
+- Failure loops are bounded: 2 same-signature failures trigger frontier
+  diagnosis, 1 post-diagnosis correction, 5 total correction attempts cap.
+- A changed plan invalidates critical approval. Corrections re-run validation
+  and review. Counters survive resume.
+- Orchestrator state: `$SUBR_HOME/orchestrator/` (or `~/.local/share/subr/
+  orchestrator/`), separate from the burn ledger. Shared across worktrees.
+
+## Current limitations (v1)
+
+- Cross-worktree resume does not yet verify replication of uncommitted changes;
+  resume in the same checkout.
+- Read-only enforcement is prompt instruction + fingerprint verification +
+  supervised fallback; no per-agent sandbox flags are verified yet.
+- Validation commands are the global `orchestration.validation_commands`
+  config list; per-repo commands are not yet wired.
+- Only devin and antigravity are launchable through Orca; frontier phases
+  assigned to claude/codex subscriptions defer rather than launch.

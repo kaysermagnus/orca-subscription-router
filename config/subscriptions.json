@@ -1,5 +1,5 @@
 {
-  "_comment": "EDIT limits to match YOUR plans. Tokens are approximate; subr limit set <sub>.<window> <tokens> overrides without editing this file. Windows: h5 = rolling 5-hour block, weekly = rolling 7 days, monthly = calendar month. No API keys, no purchases — only windows you already pay for.",
+  "_comment": "EDIT limits to match YOUR plans. Tokens are approximate; subr limit set <sub>.<window> <tokens> overrides without editing this file. Windows: h5 = rolling 5-hour block, weekly = rolling 7 days, monthly = calendar month. No API keys, no purchases \u2014 only windows you already pay for.",
   "local": {
     "enabled": true,
     "base_url": "http://127.0.0.1:18200/v1",
@@ -37,7 +37,10 @@
             "long-context",
             "vision"
           ],
-          "preference": 30
+          "preference": 30,
+          "family": "anthropic",
+          "tier": "frontier",
+          "max_context_tokens": 200000
         },
         "claude-sonnet-4-5": {
           "capabilities": [
@@ -47,14 +50,20 @@
             "fast",
             "vision"
           ],
-          "preference": 20
+          "preference": 20,
+          "family": "anthropic",
+          "tier": "frontier",
+          "max_context_tokens": 200000
         },
         "claude-haiku-4-5": {
           "capabilities": [
             "fast",
             "coding"
           ],
-          "preference": 10
+          "preference": 10,
+          "family": "anthropic",
+          "tier": "standard",
+          "max_context_tokens": 200000
         }
       }
     },
@@ -84,21 +93,30 @@
             "long-context",
             "vision"
           ],
-          "preference": 30
+          "preference": 30,
+          "family": "openai",
+          "tier": "frontier",
+          "max_context_tokens": 400000
         },
         "gpt-5.3-codex": {
           "capabilities": [
             "coding",
             "reasoning"
           ],
-          "preference": 25
+          "preference": 25,
+          "family": "openai",
+          "tier": "frontier",
+          "max_context_tokens": 400000
         },
         "gpt-5.4-mini": {
           "capabilities": [
             "coding",
             "fast"
           ],
-          "preference": 10
+          "preference": 10,
+          "family": "openai",
+          "tier": "standard",
+          "max_context_tokens": 128000
         }
       }
     },
@@ -117,7 +135,10 @@
             "fast",
             "vision"
           ],
-          "preference": 15
+          "preference": 15,
+          "family": "openai",
+          "tier": "standard",
+          "max_context_tokens": 128000
         },
         "claude-sonnet-4-5": {
           "capabilities": [
@@ -125,7 +146,10 @@
             "reasoning",
             "vision"
           ],
-          "preference": 12
+          "preference": 12,
+          "family": "anthropic",
+          "tier": "frontier",
+          "max_context_tokens": 200000
         },
         "gemini-2.5-pro": {
           "capabilities": [
@@ -133,12 +157,16 @@
             "reasoning",
             "vision"
           ],
-          "preference": 10
+          "preference": 10,
+          "family": "google",
+          "tier": "frontier",
+          "max_context_tokens": 1000000
         }
       },
       "_comment": "GitHub Copilot via opencode integration: monthly premium-requests quota."
     },
     "devin": {
+      "unit": "ACU",
       "enabled": true,
       "windows": {
         "monthly": {
@@ -146,23 +174,8 @@
           "limit": 250
         }
       },
-      "models": {
-        "devin": {
-          "capabilities": [
-            "coding",
-            "long-context"
-          ],
-          "preference": 5
-        },
-        "devin-sub": {
-          "capabilities": [
-            "coding",
-            "fast"
-          ],
-          "preference": 4
-        }
-      },
-      "_comment": "Devin: monthly ACU-style credits (limit unit = ACUs, not tokens; set accordingly)."
+      "models": {},
+      "_comment": "Discover free standalone SWE models from Devin CLI. The ACU budget tracks metered usage only."
     },
     "antigravity": {
       "enabled": true,
@@ -178,39 +191,125 @@
         }
       },
       "models": {
-        "gemini-3.5-flash-high": {
+        "gemini-4-neon": {
           "capabilities": [
             "coding",
-            "fast",
+            "reasoning",
             "long-context",
             "vision"
           ],
-          "preference": 18
+          "preference": 26,
+          "family": "google",
+          "tier": "frontier",
+          "max_context_tokens": 1000000
         },
-        "gemini-3.5-flash-medium": {
+        "gemini-4-carbon": {
           "capabilities": [
+            "coding",
+            "long-context",
+            "vision"
+          ],
+          "preference": 22,
+          "family": "google",
+          "tier": "frontier",
+          "max_context_tokens": 1000000
+        },
+        "gemini-helium": {
+          "capabilities": [
+            "coding",
             "fast"
           ],
-          "preference": 8
+          "preference": 18,
+          "family": "google",
+          "tier": "standard",
+          "max_context_tokens": 128000
         },
-        "claude-opus-4-6-thinking": {
+        "gemini-4-hydrogen": {
+          "capabilities": [
+            "coding",
+            "fast"
+          ],
+          "preference": 16,
+          "family": "google",
+          "tier": "standard",
+          "max_context_tokens": 128000
+        },
+        "gemini-pro-orchestrator-neon": {
+          "capabilities": [
+            "reasoning",
+            "long-context"
+          ],
+          "preference": 24,
+          "family": "google",
+          "tier": "frontier",
+          "max_context_tokens": 1000000
+        },
+        "gemini-pro-orchestrator": {
+          "capabilities": [
+            "reasoning",
+            "long-context"
+          ],
+          "preference": 20,
+          "family": "google",
+          "tier": "frontier",
+          "max_context_tokens": 1000000
+        },
+        "claude-opus-5-5": {
           "capabilities": [
             "reasoning",
             "long-context",
             "coding",
             "vision"
           ],
-          "preference": 28
+          "preference": 28,
+          "family": "anthropic",
+          "tier": "frontier",
+          "max_context_tokens": 200000
         },
-        "claude-opus-4-6-high": {
+        "claude-sonnet-5-5": {
           "capabilities": [
             "coding",
-            "long-context"
+            "reasoning",
+            "fast",
+            "vision"
           ],
-          "preference": 22
+          "preference": 22,
+          "family": "anthropic",
+          "tier": "frontier",
+          "max_context_tokens": 200000
         }
       },
-      "_comment": "Google Antigravity account (Gemini + Claude models as exposed by `orca agent models`)."
+      "_comment": "Manual token budgets apply in addition to live agy quota groups. Capabilities are routing hints."
+    }
+  },
+  "orchestration": {
+    "_comment": "Phase-orchestration policy. band_boundaries are ascending fractions [critical_only, required, high_work, all_work]; frontier eligibility is derived from the unrounded lowest remaining fraction. Opt-in band is (0, critical_only).",
+    "state_home": null,
+    "band_boundaries": [
+      0.05,
+      0.2,
+      0.5,
+      0.8
+    ],
+    "corrections": {
+      "same_signature_limit": 2,
+      "post_diagnosis_limit": 1,
+      "total_attempts_cap": 5
+    },
+    "brief_budget_tokens": 14000,
+    "history_budget_tokens": 2000,
+    "family_priors": {
+      "planning": "anthropic",
+      "review": "openai",
+      "long-context": "google",
+      "vision": "google"
+    },
+    "swe_efforts": {
+      "trivial": "flash",
+      "low": "medium",
+      "medium": "high",
+      "high": "max",
+      "critical": "max"
     }
   }
 }

@@ -1,0 +1,151 @@
+"""Read-only inventory assembly for planning.
+
+Merges ledger burns with unimported session-log usage and Devin deltas in
+memory — nothing here writes to the ledger or any state. Live provider probes
+(agy usage, devin models list, orca agent models) are read-only by design.
+"""
+
+import time
+from datetime import datetime
+
+from . import policy as P
+from . import providers, store, sync as syncmod, windows as W
+
+# subscriptions with no probe and no importable logs: usage is user-reported
+MANUAL_ONLY = {"copilot"}
+
+
+def unimported_usage(now=None):
+    """In-memory claude/codex usage not yet in the ledger. Returns {sub: [burns]}.
+    Mirrors sync.sync dedupe without writing anything."""
+    now = time.time() if now is None else now
+    existing = {}
+    for b in store.load_burns():
+        if b.get("key"):
+            existing[b["key"]] = existing.get(b["key"], 0) + int(b.get("tokens", 0))
+    out = {"claude": [], "codex": []}
+    for source, candidates in (("claude", syncmod.scan_claude()), ("codex", syncmod.scan_codex())):
+        for c in candidates:
+            sub = syncmod.sub_for_model(c["model"])
+            if sub not in out:
+                continue
+            already = existing.get(c["key"], 0)
+            if c["key"] in existing and source == "claude":
+                continue
+            delta = c["tokens"] - already
+            if delta <= 0:
+                continue
+            out[sub].append({"ts": c["ts"] or now, "sub": sub, "model": c["model"],
+                             "tokens": int(delta), "key": c["key"]})
+    return out
+
+
+def merged_burns(sub, snapshot_extra=None):
+    """Ledger burns for a subscription plus in-memory extras."""
+    burns = store.load_burns(sub=sub)
+    if snapshot_extra:
+        burns = burns + list(snapshot_extra)
+    return burns
+
+
+def parse_reset_ts(value):
+    """Normalize a provider reset_time (ISO string or epoch) to epoch float."""
+    if value is None:
+        return None
+    if isinstance(value, (int, float)):
+        return float(value)
+    try:
+        return datetime.fromisoformat(str(value).replace("Z", "+00:00")).timestamp()
+    except (ValueError, TypeError):
+        return None
+
+
+def binding_conservation(states):
+    """Conservation metadata from the most constrained window.
+    Returns dict(kind, ts): fixed/rolling/idle-rolling/unknown."""
+    worst = None
+    for st in states.values():
+        if not st["limit"]:
+            continue
+        frac = st["remaining"] / st["limit"]
+        if worst is None or frac < worst[0]:
+            worst = (frac, st)
+    if worst is None:
+        return {"kind": "unknown", "ts": None}
+    st = worst[1]
+    if st["type"] == "monthly":
+        return {"kind": "fixed", "ts": st["frees_ts"]}
+    if st["count"] == 0:
+        return {"kind": "idle-rolling", "ts": None}
+    return {"kind": "rolling", "ts": st["reset_ts"]}
+
+
+def assemble(cfg, installed_only=False, now=None):
+    """Build the planning inventory. Read-only: probes + in-memory usage.
+    Returns (inventory, policy, problems, meta)."""
+    now = time.time() if now is None else now
+    pol = P.load_policy(cfg)
+    problems = P.validate_policy(pol)
+
+    live = providers.refresh(cfg, installed_only=installed_only)
+    providers.discover_devin(cfg)
+    # in-memory usage snapshots: never written to the ledger
+    extras = unimported_usage(now=now)
+    devin_snapshot = []
+    if cfg["subscriptions"].get("devin", {}).get("enabled"):
+        providers.sync_devin(devin_snapshot)
+
+    inventory = []
+    meta = {"warnings": [], "live_error": live.get("error") if isinstance(live, dict) else None}
+    for sub, sub_cfg in cfg.get("subscriptions", {}).items():
+        if not sub_cfg.get("enabled", True):
+            continue
+        extra = list(extras.get(sub, []))
+        if sub == "devin":
+            extra += devin_snapshot
+        burns = merged_burns(sub, extra)
+        states = {w: W.window_state(burns, wspec, now=now)
+                  for w, wspec in sub_cfg.get("windows", {}).items()}
+        exhausted = any(st["exhausted"] for st in states.values())
+        positive = [st for st in states.values() if st["limit"]]
+        frac = min((st["remaining"] / st["limit"] for st in positive), default=None)
+        # live quota groups tighten the fraction further (antigravity)
+        live_map = sub_cfg.get("live", {}).get("models", {}) if sub_cfg.get("live") else {}
+        groups = sub_cfg.get("live", {}).get("groups", {}) if sub_cfg.get("live") else {}
+        cons = binding_conservation(states)
+        manual = sub in MANUAL_ONLY
+        for model, mcfg in sub_cfg.get("models", {}).items():
+            entry = {
+                "sub": sub, "model": model, "source": "subscription",
+                "family": mcfg.get("family"), "tier": mcfg.get("tier"),
+                "capabilities": mcfg.get("capabilities", []),
+                "max_context_tokens": mcfg.get("max_context_tokens"),
+                "exhausted": exhausted, "manual_evidence": manual,
+                "conservation": cons,
+            }
+            if sub == "devin":
+                # discovered free SWE workers: metered windows do not apply
+                if mcfg.get("cost_tier") == "Free":
+                    entry.update(source="swe", verified_free=True,
+                                 effort=mcfg.get("level"), frontier_fraction=None,
+                                 family="swe", tier="swe", exhausted=False,
+                                 swe_family=mcfg.get("family"))
+                else:
+                    continue  # never use unverified/metered devin variants
+            else:
+                mf = frac
+                if model in live_map:
+                    group = live_map[model]
+                    buckets = groups.get(group, {})
+                    lf = min((b["remaining_fraction"] for b in buckets.values()), default=1.0)
+                    mf = lf if mf is None else min(mf, lf)
+                    if lf <= 0:
+                        entry["exhausted"] = True
+                    resets = [parse_reset_ts(b.get("reset_time")) for b in buckets.values()]
+                    resets = [r for r in resets if r is not None]
+                    entry["conservation"] = {"kind": "fixed", "ts": min(resets) if resets else None}
+                entry["frontier_fraction"] = mf
+                if mf is not None and mf <= 0:
+                    entry["exhausted"] = True
+            inventory.append(entry)
+    return inventory, pol, problems, meta

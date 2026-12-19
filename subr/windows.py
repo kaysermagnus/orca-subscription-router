@@ -46,7 +46,8 @@ def window_state(burns, spec, now=None):
         else:
             reset_ts_full = None
 
-    used = sum(int(b.get("tokens", 0)) for b in window)
+    # Older Devin entries stored integer ACUs in the tokens field.
+    used = round(sum(b.get("acus", b.get("tokens", 0)) for b in window), 12)
     remaining = max(0, limit - used)
     pct = (used / limit * 100.0) if limit else 0.0
 

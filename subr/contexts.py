@@ -1,0 +1,189 @@
+"""Context building: role briefs, token budgets, checkpoint fingerprints and
+the worker result-artifact contract.
+
+Token counting is a conservative chars-per-token estimate (no tokenizer in the
+standard library); fingerprints come from git state, never file mtimes.
+"""
+
+import hashlib
+import json
+import os
+import subprocess
+
+CHARS_PER_TOKEN = 4  # conservative for code+prose; overestimates tokens slightly
+EPHEMERAL_PREFIXES = ("__pycache__/", ".pytest_cache/", "node_modules/",
+                      "dist/", "build/", ".coverage", "coverage.xml", ".mypy_cache/")
+
+RESULT_SCHEMA_VERSION = 1
+
+
+def estimate_tokens(text):
+    return max(1, len(text) // CHARS_PER_TOKEN + 1)
+
+
+# --- checkpoints ---------------------------------------------------------------
+
+def _git(path, *args):
+    out = subprocess.run(["git", "-C", path] + list(args), capture_output=True, timeout=20)
+    if out.returncode != 0:
+        raise RuntimeError(f"git {' '.join(args)} failed: {out.stderr.decode()[:200]}")
+    return out.stdout.decode()
+
+
+def _ephemeral(relpath):
+    parts = relpath.replace("\\", "/")
+    return any(part in parts for part in EPHEMERAL_PREFIXES) or parts.endswith(".pyc")
+
+
+def checkpoint(path):
+    """Fingerprint of a checkout: HEAD + staged/unstaged diff hashes + untracked
+    non-ignored, non-ephemeral file contents. Returns dict."""
+    head = _git(path, "rev-parse", "HEAD").strip()
+    unstaged = _git(path, "diff")
+    staged = _git(path, "diff", "--cached")
+    untracked = []
+    for line in _git(path, "status", "--porcelain", "--untracked-files=all").splitlines():
+        if line.startswith("?? "):
+            rel = line[3:].strip()
+            if _ephemeral(rel):
+                continue
+            full = os.path.join(path, rel)
+            if not os.path.isfile(full):
+                continue
+            try:
+                with open(full, "rb") as f:
+                    content = f.read()
+            except OSError:
+                continue
+            untracked.append((rel, hashlib.sha256(content).hexdigest()))
+    untracked.sort()
+    h = hashlib.sha256()
+    h.update(head.encode())
+    h.update(b"\x00staged\x00")
+    h.update(hashlib.sha256(staged.encode()).hexdigest().encode())
+    h.update(b"\x00unstaged\x00")
+    h.update(hashlib.sha256(unstaged.encode()).hexdigest().encode())
+    for rel, digest in untracked:
+        h.update(b"\x00file\x00" + rel.encode() + digest.encode())
+    return {
+        "head": head,
+        "fingerprint": h.hexdigest(),
+        "staged_changes": bool(staged.strip()),
+        "unstaged_changes": bool(unstaged.strip()),
+        "untracked": [rel for rel, _ in untracked],
+    }
+
+
+def verify_checkpoint(path, expected):
+    """Recompute and compare. Returns (ok, detail)."""
+    try:
+        current = checkpoint(path)
+    except RuntimeError as exc:
+        return False, f"cannot fingerprint checkout: {exc}"
+    if current["head"] != expected.get("head"):
+        return False, f"HEAD moved: expected {expected.get('head')}, found {current['head']}"
+    if current["fingerprint"] != expected.get("fingerprint"):
+        return False, "working tree differs from checkpoint"
+    return True, "checkpoint matches"
+
+
+# --- briefs ---------------------------------------------------------------------
+
+def brief_sections(task, role, evidence=None):
+    """Ordered sections for a role brief. Each: (name, mandatory, text)."""
+    evidence = evidence or {}
+    sections = []
+    sections.append(("task", True, f"Task: {task['request']}"))
+    if task.get("level"):
+        sections.append(("level", True, f"Complexity level: {task['level']}"))
+    plan = evidence.get("plan")
+    if plan and role in ("implement", "correct", "review"):
+        sections.append(("plan", True, f"Accepted plan (revision {task.get('plan_revision', 0)}):\n{plan}"))
+    decisions = evidence.get("decisions")
+    if decisions:
+        sections.append(("decisions", True, "Accepted decisions:\n" + decisions))
+    failures = evidence.get("failures")
+    if failures and role in ("correct", "implement", "diagnose"):
+        sections.append(("failed-attempts", False, "Previous failed attempts (do not repeat):\n" + failures))
+    commands = evidence.get("validation_commands")
+    if commands and role in ("implement", "correct"):
+        sections.append(("validation", True, "Run these checks before claiming completion:\n" + commands))
+    diff = evidence.get("diff")
+    if diff and role == "review":
+        sections.append(("diff", True, "Diff under review:\n" + diff))
+    criteria = evidence.get("criteria")
+    if criteria:
+        sections.append(("criteria", True, "Acceptance criteria:\n" + criteria))
+    checks = evidence.get("check_results")
+    if checks and role == "review":
+        sections.append(("check-results", True, "Validation results:\n" + checks))
+    # reviewer independence: never include implementer self-assessment
+    return sections
+
+
+def assemble_brief(task, role, evidence=None, budget_tokens=14000, model_context=None,
+                   output_reserve=4096):
+    """Build a role brief within budget. Returns dict with text, tokens,
+    omissions and fit status. Mandatory content is never truncated."""
+    sections = brief_sections(task, role, evidence)
+    budget = budget_tokens
+    if model_context:
+        budget = min(budget, model_context - output_reserve)
+    included, omissions = [], []
+    used = 0
+    mandatory_overflow = False
+    for name, mandatory, text in sections:
+        cost = estimate_tokens(text)
+        if used + cost <= budget:
+            included.append((name, text))
+            used += cost
+        elif mandatory:
+            # mandatory sections join anyway and flag overflow: caller reselects
+            included.append((name, text))
+            used += cost
+            mandatory_overflow = True
+        else:
+            omissions.append(name)
+    body = "\n\n".join(f"## {name}\n{text}" for name, text in included)
+    return {
+        "text": body, "tokens": used, "budget": budget,
+        "omissions": omissions, "overflow": mandatory_overflow,
+        "fit": not mandatory_overflow and used <= budget,
+    }
+
+
+# --- result artifacts -------------------------------------------------------------
+
+REQUIRED_RESULT_FIELDS = {"schema_version", "task_id", "attempt_id", "phase",
+                          "role", "status"}
+RESULT_STATUSES = {"success", "failed", "blocked"}
+
+
+def validate_result_artifact(data, task_id=None, attempt_id=None):
+    """Validate a worker result artifact. Returns list of problems (empty = valid)."""
+    problems = []
+    if not isinstance(data, dict):
+        return ["artifact is not a JSON object"]
+    missing = REQUIRED_RESULT_FIELDS - set(data)
+    if missing:
+        problems.append(f"missing fields: {sorted(missing)}")
+        return problems
+    if data["schema_version"] != RESULT_SCHEMA_VERSION:
+        problems.append(f"unsupported schema_version {data['schema_version']}")
+    if data["status"] not in RESULT_STATUSES:
+        problems.append(f"status must be one of {sorted(RESULT_STATUSES)}")
+    if task_id and data["task_id"] != task_id:
+        problems.append(f"task mismatch: artifact is for {data['task_id']}")
+    if attempt_id and data["attempt_id"] != attempt_id:
+        problems.append("attempt mismatch: artifact belongs to a different dispatch")
+    for key in ("decisions", "checks", "failures", "findings"):
+        if key in data and not isinstance(data[key], list):
+            problems.append(f"{key} must be a list")
+    for check in data.get("checks", []):
+        if not isinstance(check, dict) or "name" not in check or "result" not in check:
+            problems.append("each check needs name and result")
+            break
+        if check["result"] not in ("pass", "fail", "error", "skipped"):
+            problems.append(f"check {check.get('name')}: invalid result")
+            break
+    return problems

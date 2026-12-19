@@ -1,0 +1,162 @@
+"""Tests for checkpoints, briefs and result artifacts."""
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from subr import contexts as C
+
+
+def git_repo():
+    path = tempfile.mkdtemp()
+    subprocess.run(["git", "init", "-q", path], check=True)
+    subprocess.run(["git", "-C", path, "config", "user.email", "t@t"], check=True)
+    subprocess.run(["git", "-C", path, "config", "user.name", "t"], check=True)
+    with open(os.path.join(path, "a.py"), "w") as f:
+        f.write("x = 1\n")
+    subprocess.run(["git", "-C", path, "add", "."], check=True)
+    subprocess.run(["git", "-C", path, "commit", "-qm", "init"], check=True)
+    return path
+
+
+class TestCheckpoints(unittest.TestCase):
+    def test_clean_repo_verifies(self):
+        path = git_repo()
+        cp = C.checkpoint(path)
+        ok, detail = C.verify_checkpoint(path, cp)
+        self.assertTrue(ok, detail)
+
+    def test_edit_invalidates(self):
+        path = git_repo()
+        cp = C.checkpoint(path)
+        with open(os.path.join(path, "a.py"), "a") as f:
+            f.write("y = 2\n")
+        ok, detail = C.verify_checkpoint(path, cp)
+        self.assertFalse(ok)
+
+    def test_ephemeral_files_excluded(self):
+        path = git_repo()
+        cp = C.checkpoint(path)
+        cache = os.path.join(path, "__pycache__")
+        os.makedirs(cache)
+        with open(os.path.join(cache, "a.pyc"), "w") as f:
+            f.write("bytes")
+        os.makedirs(os.path.join(path, ".pytest_cache"))
+        with open(os.path.join(path, ".pytest_cache", "v"), "w") as f:
+            f.write("x")
+        ok, detail = C.verify_checkpoint(path, cp)
+        self.assertTrue(ok, f"ephemeral artifacts invalidated checkpoint: {detail}")
+
+    def test_meaningful_untracked_included(self):
+        path = git_repo()
+        cp = C.checkpoint(path)
+        with open(os.path.join(path, "new_module.py"), "w") as f:
+            f.write("z = 3\n")
+        ok, _ = C.verify_checkpoint(path, cp)
+        self.assertFalse(ok)
+
+    def test_gitignored_files_excluded(self):
+        path = git_repo()
+        with open(os.path.join(path, ".gitignore"), "w") as f:
+            f.write("*.log\n")
+        subprocess.run(["git", "-C", path, "add", ".gitignore"], check=True)
+        subprocess.run(["git", "-C", path, "commit", "-qm", "ignore"], check=True)
+        cp = C.checkpoint(path)
+        with open(os.path.join(path, "run.log"), "w") as f:
+            f.write("noise")
+        ok, detail = C.verify_checkpoint(path, cp)
+        self.assertTrue(ok, detail)
+
+    def test_head_move_invalidates(self):
+        path = git_repo()
+        cp = C.checkpoint(path)
+        with open(os.path.join(path, "a.py"), "a") as f:
+            f.write("y = 2\n")
+        subprocess.run(["git", "-C", path, "add", "."], check=True)
+        subprocess.run(["git", "-C", path, "commit", "-qm", "second"], check=True)
+        ok, detail = C.verify_checkpoint(path, cp)
+        self.assertFalse(ok)
+        self.assertIn("HEAD", detail)
+
+
+class TestBriefs(unittest.TestCase):
+    TASK = {"request": "implement the parser", "level": "medium", "plan_revision": 2}
+
+    def test_implementer_brief_sections(self):
+        ev = {"plan": "step 1: write tokenizer", "decisions": "use recursive descent",
+              "validation_commands": "python3 -m unittest", "failures": "attempt1: regex approach failed"}
+        b = C.assemble_brief(self.TASK, "implement", ev)
+        self.assertIn("tokenizer", b["text"])
+        self.assertIn("recursive descent", b["text"])
+        self.assertIn("unittest", b["text"])
+        self.assertIn("regex approach", b["text"])
+
+    def test_reviewer_excludes_self_assessment(self):
+        ev = {"plan": "p", "diff": "+new code", "criteria": "must parse",
+              "check_results": "tests pass", "implementer_notes": "I did a great job"}
+        b = C.assemble_brief(self.TASK, "review", ev)
+        self.assertIn("+new code", b["text"])
+        self.assertNotIn("great job", b["text"])
+
+    def test_budget_drops_optional_first(self):
+        ev = {"plan": "p", "validation_commands": "c",
+              "failures": "x" * 40000}  # ~10k tokens of optional history
+        b = C.assemble_brief(self.TASK, "implement", ev, budget_tokens=2000)
+        self.assertIn("failed-attempts", b["omissions"])
+        self.assertTrue(b["fit"])
+
+    def test_mandatory_never_truncated_but_overflow_flags(self):
+        ev = {"plan": "p" * 40000, "validation_commands": "c"}
+        b = C.assemble_brief(self.TASK, "implement", ev, budget_tokens=1000)
+        self.assertTrue(b["overflow"])
+        self.assertFalse(b["fit"])
+        self.assertIn("p" * 100, b["text"])  # mandatory content present in full
+
+    def test_model_context_shrinks_budget(self):
+        ev = {"plan": "p"}
+        b = C.assemble_brief(self.TASK, "implement", ev, budget_tokens=14000,
+                             model_context=8000)
+        self.assertEqual(b["budget"], 8000 - 4096)
+
+
+class TestResultArtifacts(unittest.TestCase):
+    def valid(self):
+        return {"schema_version": 1, "task_id": "task-1", "attempt_id": "a1",
+                "phase": "implementing", "role": "implement", "status": "success",
+                "decisions": [], "checks": [{"name": "tests", "result": "pass"}],
+                "failures": [], "findings": []}
+
+    def test_valid_passes(self):
+        self.assertEqual(C.validate_result_artifact(self.valid(), "task-1", "a1"), [])
+
+    def test_missing_fields(self):
+        problems = C.validate_result_artifact({"schema_version": 1})
+        self.assertTrue(any("missing" in p for p in problems))
+
+    def test_task_mismatch(self):
+        problems = C.validate_result_artifact(self.valid(), "task-other", "a1")
+        self.assertTrue(any("task mismatch" in p for p in problems))
+
+    def test_attempt_mismatch(self):
+        problems = C.validate_result_artifact(self.valid(), "task-1", "other")
+        self.assertTrue(any("attempt mismatch" in p for p in problems))
+
+    def test_invalid_status(self):
+        a = self.valid()
+        a["status"] = "done"
+        self.assertTrue(C.validate_result_artifact(a))
+
+    def test_bad_check_shape(self):
+        a = self.valid()
+        a["checks"] = [{"name": "tests"}]
+        self.assertTrue(C.validate_result_artifact(a))
+
+    def test_not_an_object(self):
+        self.assertTrue(C.validate_result_artifact([1, 2]))
+
+
+if __name__ == "__main__":
+    unittest.main()

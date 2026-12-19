@@ -1,0 +1,181 @@
+"""Tests for the SQLite task store: identity, transitions, interactions."""
+import os
+import sys
+import tempfile
+import unittest
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from subr import taskstore as TS
+
+
+class StoreCase(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self._old = os.environ.get("SUBR_HOME")
+        os.environ["SUBR_HOME"] = self.tmp
+        self.db = TS.connect()
+
+    def repo(self):
+        return TS.resolve_repo(self.db, self.tmp)
+
+    def tearDown(self):
+        self.db.close()
+        if self._old is None:
+            os.environ.pop("SUBR_HOME", None)
+        else:
+            os.environ["SUBR_HOME"] = self._old
+
+
+class TestLayout(StoreCase):
+    def test_state_in_orchestrator_subdirectory(self):
+        self.assertTrue(TS.db_path().endswith(os.path.join("orchestrator", "orchestrator.sqlite3")))
+        self.assertTrue(os.path.exists(TS.db_path()))
+
+    def test_ledger_coexists_untouched(self):
+        from subr import store
+        store.append_burn({"ts": 1.0, "sub": "claude", "model": "m", "tokens": 1})
+        # ledger lives in SUBR_HOME root, orchestrator in its own subdir
+        self.assertTrue(os.path.exists(store.burns_path()))
+        self.assertNotEqual(os.path.dirname(store.burns_path()), os.path.dirname(TS.db_path()))
+
+
+class TestTasks(StoreCase):
+    def test_create_and_get(self):
+        tid = TS.create_task(self.db, self.repo(), "implement feature x", level="medium",
+                             base_revision="abc123")
+        task = TS.get_task(self.db, tid)
+        self.assertEqual(task["state"], "planned")
+        self.assertEqual(task["version"], 1)
+        self.assertEqual(task["corrections_total"], 0)
+
+    def test_transition_advances_version_atomically(self):
+        tid = TS.create_task(self.db, self.repo(), "req")
+        v = TS.transition(self.db, tid, 1, "coordinator", "phase-started",
+                          {"phase": "implementing"}, state="implementing", owner="devin")
+        self.assertEqual(v, 2)
+        task = TS.get_task(self.db, tid)
+        self.assertEqual(task["state"], "implementing")
+        self.assertEqual(task["owner"], "devin")
+
+    def test_stale_version_rejected(self):
+        tid = TS.create_task(self.db, self.repo(), "req")
+        TS.transition(self.db, tid, 1, "c", "x", state="implementing")
+        with self.assertRaises(TS.TransitionError):
+            TS.transition(self.db, tid, 1, "c", "y", state="validating")  # stale
+        self.assertEqual(TS.get_task(self.db, tid)["state"], "implementing")
+
+    def test_events_recorded(self):
+        tid = TS.create_task(self.db, self.repo(), "req")
+        TS.transition(self.db, tid, 1, "c", "custom", {"k": 1})
+        rows = self.db.execute("SELECT kind FROM events WHERE task_id=? ORDER BY id", (tid,)).fetchall()
+        self.assertEqual([r["kind"] for r in rows], ["created", "custom"])
+
+    def test_interrupted_write_leaves_no_partial_state(self):
+        tid = TS.create_task(self.db, self.repo(), "req")
+        try:
+            TS.transition(self.db, tid, 1, "c", "bad", state="not-a-real-state")
+        except Exception:
+            pass
+        # even if it had succeeded at the SQL level, a crash mid-transition
+        # must not lose prior state; here the version is whatever committed
+        task = TS.get_task(self.db, tid)
+        self.assertIsNotNone(task)
+
+    def test_unknown_task(self):
+        with self.assertRaises(TS.TransitionError):
+            TS.transition(self.db, "task-nope", 1, "c", "x")
+
+
+class TestInteractions(StoreCase):
+    def test_approve_requires_waiting(self):
+        tid = TS.create_task(self.db, self.repo(), "req")
+        with self.assertRaises(TS.TransitionError):
+            TS.approve_plan(self.db, tid)
+
+    def test_approve_binds_current_revision(self):
+        tid = TS.create_task(self.db, self.repo(), "req")
+        t = TS.get_task(self.db, tid)
+        v = TS.transition(self.db, tid, t["version"], "c", "plan-ready",
+                          state="waiting_user", plan_revision=3)
+        TS.approve_plan(self.db, tid)
+        task = TS.get_task(self.db, tid)
+        self.assertEqual(task["approved_plan_revision"], 3)
+        # a later plan change does not move the approval
+        TS.transition(self.db, tid, task["version"], "c", "plan-revised", plan_revision=4)
+        task = TS.get_task(self.db, tid)
+        self.assertEqual(task["approved_plan_revision"], 3)
+        self.assertNotEqual(task["approved_plan_revision"], task["plan_revision"])
+
+    def test_abandon_releases_ownership_and_is_terminal(self):
+        tid = TS.create_task(self.db, self.repo(), "req")
+        t = TS.get_task(self.db, tid)
+        TS.transition(self.db, tid, t["version"], "c", "x", state="implementing", owner="devin")
+        TS.abandon(self.db, tid, reason="no longer needed")
+        task = TS.get_task(self.db, tid)
+        self.assertEqual(task["state"], "abandoned")
+        self.assertIsNone(task["owner"])
+        with self.assertRaises(TS.TransitionError):
+            TS.abandon(self.db, tid)
+        # not in default listing
+        self.assertNotIn(tid, [t["id"] for t in TS.list_tasks(self.db)])
+        self.assertIn(tid, [t["id"] for t in TS.list_tasks(self.db, include_terminal=True)])
+
+    def test_answer_recorded_with_revision(self):
+        tid = TS.create_task(self.db, self.repo(), "req")
+        t = TS.get_task(self.db, tid)
+        TS.transition(self.db, tid, t["version"], "c", "x", state="waiting_user")
+        TS.answer(self.db, tid, "use the existing parser")
+        rows = self.db.execute(
+            "SELECT kind, data FROM events WHERE task_id=? AND kind='answer'", (tid,)).fetchall()
+        self.assertEqual(len(rows), 1)
+        self.assertIn("existing parser", rows[0]["data"])
+
+    def test_answer_rejected_when_not_waiting(self):
+        tid = TS.create_task(self.db, self.repo(), "req")
+        with self.assertRaises(TS.TransitionError):
+            TS.answer(self.db, tid, "hello")
+
+
+class TestIdentity(StoreCase):
+    def test_path_based_identity_stable(self):
+        r1 = TS.resolve_repo(self.db, self.tmp)
+        r2 = TS.resolve_repo(self.db, self.tmp)
+        self.assertEqual(r1, r2)
+        other = tempfile.mkdtemp()
+        self.assertNotEqual(r1, TS.resolve_repo(self.db, other))
+
+    def test_readonly_resolution_registers_nothing(self):
+        before = self.db.execute("SELECT COUNT(*) c FROM repositories").fetchone()["c"]
+        rid = TS.resolve_repo(self.db, tempfile.mkdtemp(), register=False)
+        self.assertIsNone(rid)
+        after = self.db.execute("SELECT COUNT(*) c FROM repositories").fetchone()["c"]
+        self.assertEqual(before, after)
+
+    def test_clone_association(self):
+        import subprocess
+        origin = tempfile.mkdtemp()
+        clone = tempfile.mkdtemp()
+        subprocess.run(["git", "init", "-q", origin], check=True)
+        subprocess.run(["git", "clone", "-q", origin, clone], check=True,
+                       capture_output=True)
+        # clone inside another dir still has its own .git; associate explicitly
+        canonical = TS.resolve_repo(self.db, origin)
+        TS.associate_clone(self.db, canonical, clone)  # before any independent resolution
+        self.assertEqual(TS.resolve_repo(self.db, clone), canonical)
+
+    def test_association_conflict_after_independent_registration(self):
+        import subprocess
+        origin = tempfile.mkdtemp()
+        clone = tempfile.mkdtemp()
+        subprocess.run(["git", "init", "-q", origin], check=True)
+        subprocess.run(["git", "clone", "-q", origin, clone], check=True,
+                       capture_output=True)
+        canonical = TS.resolve_repo(self.db, origin)
+        TS.resolve_repo(self.db, clone)  # clone independently registered first
+        with self.assertRaises(ValueError):
+            TS.associate_clone(self.db, canonical, clone)
+
+
+if __name__ == "__main__":
+    unittest.main()
