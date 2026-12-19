@@ -66,9 +66,14 @@ def parse_verdict(path):
     if marker not in text:
         return None
     section = text.split(marker, 1)[1][:500]
+    lines = [ln.strip() for ln in section.splitlines() if ln.strip()]
+    if not lines:
+        return None
+    verdict_line = lines[0]
+    # anchored to the verdict line: prose in the reasons cannot override it.
     # order matters: check the compound verdict before its prefix
     for keyword in ("approve-with-findings", "approve", "block"):
-        if keyword in section:
+        if verdict_line.startswith(keyword):
             return keyword
     return None
 
