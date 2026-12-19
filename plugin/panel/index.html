@@ -1,0 +1,44 @@
+<!doctype html>
+<html>
+  <head>
+    <meta charset="utf-8" />
+    <style>
+      body {
+        margin: 0;
+        padding: 12px;
+        font: 13px system-ui, sans-serif;
+        color: var(--orca-foreground);
+        background: var(--orca-background);
+      }
+    </style>
+  </head>
+  <body>
+    <h1>Subscription Router</h1>
+    <p>
+      Orchestrates your AI subscription token windows (5h rolling / weekly /
+      monthly) for Orca tasks. Run from a terminal in this repo:
+    </p>
+    <ul>
+      <li><code>bin/subr status</code> — windows + remaining capacity</li>
+      <li><code>bin/subr route --capability big</code> — pick the best window</li>
+      <li><code>bin/subr burn claude --model opus --tokens 1200</code> — log spend</li>
+    </ul>
+    <p id="workspace">Loading…</p>
+    <script>
+      const label = document.getElementById('workspace')
+      async function refresh() {
+        if (!orca.host.has('workspace.readContext')) {
+          label.textContent = 'This Orca cannot read workspace context.'
+          return
+        }
+        try {
+          const context = await orca.host.call('workspace.readContext', {})
+          label.textContent = 'Workspace: ' + (context.name || context.path || 'unknown')
+        } catch (error) {
+          label.textContent = error.code + ': ' + error.message
+        }
+      }
+      void refresh()
+    </script>
+  </body>
+</html>
