@@ -1,6 +1,6 @@
 # Checklist — orca-subscription-router
 
-Goal: Orca skill (+ plugin scaffold) + stdlib CLI that orchestrates the user's AI
+Goal: Orca skill + stdlib CLI that orchestrates the user's AI
 subscription token windows (daily 5h / weekly / monthly), switches by model
 capability, knows when spent tokens expire, and falls back to the local model.
 No real-money operations, no new subscriptions, nothing destructive outside
@@ -17,7 +17,6 @@ projects/personal.
    paid API keys.
 5. Tests (stdlib unittest) pass: 5h rolling expiry, weekly, monthly, routing
    preference, local fallback.
-6. Orca skill installed (SKILL.md copied to ~/.agents/skills, additive) +
-   plugin scaffold passes `orca plugin validate`.
+6. Orca skill installed (SKILL.md copied to ~/.agents/skills, additive).
 7. openspec change proposal present (spec-driven workflow).
 8. Only additive changes outside projects/personal (skill copy); git repo clean.

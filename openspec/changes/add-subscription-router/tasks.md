@@ -2,7 +2,7 @@
 
 ## 1. Core window math
 - [x] 1.1 Implement rolling 5h window evaluated per burn (`subr/windows.py`)
-- [x] 1.2 Weekly window resets Monday 00:00 local time
+- [x] 1.2 Weekly window is rolling over the last 7 days
 - [x] 1.3 Monthly window expires at end of calendar month
 - [x] 1.4 Burn ledger append/read (`.state/burns.jsonl`, `SUBR_HOME` override)
 
@@ -11,7 +11,7 @@
 - [x] 2.2 `subr burn` — log tokens against a subscription/window
 - [x] 2.3 `subr route` — capability-based window pick with JSON output
 - [x] 2.4 Local-endpoint fallback (probe `http://127.0.0.1:18200`), then "nothing spent"
-- [x] 2.5 `subr set-limit` — adjust a window limit
+- [x] 2.5 `subr limit set` — adjust a window limit
 
 ## 3. Orca integration
 - [x] 3.1 Skill `skill/SKILL.md` copied to `~/.agents/skills/orca-subscription-router/`

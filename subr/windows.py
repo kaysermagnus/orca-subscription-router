@@ -9,7 +9,6 @@ A "window" consumes burns whose timestamps fall inside it:
 All limits/tokens are plain integers; nothing here touches the network.
 """
 
-import calendar
 import time
 from datetime import datetime, timedelta, timezone
 

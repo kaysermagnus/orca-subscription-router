@@ -14,22 +14,23 @@ capacity the user already pays for, and never be nudged toward spending money.
 
 - Add `subr`: stdlib-only Python CLI (no daemon) that tracks a burn ledger and
   computes window state per subscription.
-- Window math: 5h rolling window evaluated on every burn; weekly window resets
-  Monday 00:00; monthly window expires at end of calendar month.
+- Window math: 5h rolling window evaluated on every burn; weekly window rolling
+  over the last 7 days; monthly window expires at end of calendar month.
 - `subr status` shows windows + remaining capacity; `subr route` picks the best
-  window by task capability (big/mid/small) and falls back to the local
+  window by task capability (coding, reasoning, long-context, vision, fast) and falls back to the local
   endpoint `http://127.0.0.1:18200`, then to "nothing spent" — never a paid
   suggestion.
-- `subr burn` logs spend; `subr set-limit` adjusts window limits.
+- `subr burn` logs spend; `subr sync` imports real usage from Claude/Codex
+  session logs; `subr limit set` adjusts window limits.
 - Add an Orca skill (`skill/SKILL.md`, copied additively to
-  `~/.agents/skills/orca-subscription-router/`) and a sandboxed panel plugin
-  (`plugin/`, passes `orca plugin validate`).
+  `~/.agents/skills/orca-subscription-router/`).
 - Tests: rolling-window expiry, weekly/monthly resets, routing fallback.
 
 ## Impact
 
 - Affected specs: new capability `subscription-routing`.
-- Affected code: `subr/` (cli, router, store, windows), `bin/subr`,
-  `config/subscriptions.json`, `tests/`, `skill/`, `plugin/`.
+- Affected code: `subr/` (cli, router, store, windows, sync), `bin/subr`,
+  `config/subscriptions.json`, `tests/`, `skill/`.
 - Out of scope: proxying live traffic through subr, multi-machine sync,
-  automatic spend logging from provider APIs (ledger is fed by `subr burn`).
+  automatic spend logging from provider APIs (the ledger is fed by `subr burn`
+  and by `subr sync` reading local Claude/Codex session logs).

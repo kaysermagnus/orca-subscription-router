@@ -56,8 +56,9 @@ personal memory, budget tracking, decision analytics.
 None of the surveyed tools does 100% of what this project needs:
 
 1. per-subscription **window math** (5h rolling evaluated on every burn,
-   weekly Monday reset, monthly calendar expiry) with a burn ledger;
-2. **capability-based** routing (big/mid/small) across windows, not just
+   weekly rolling 7 days, monthly calendar expiry) with a burn ledger;
+2. **capability-based** routing (coding/reasoning/long-context/vision/fast)
+   across windows, not just
    earliest-reset or provider health;
 3. fallback that ends at the user's **local endpoint (127.0.0.1:18200)** or
    "nothing spent" — never a suggestion to buy credits or join free tiers;
@@ -68,5 +69,5 @@ free-tier providers; modeltui lacks capability fit and a spend ledger; ccusage
 is reporting-only; claude-code-llm-router is paid-API-centric.
 
 → **Build a new repo here** (`Projects/personal/orca-subscription-router`):
-stdlib-only `subr` CLI + Orca skill + panel plugin, as specified in
+stdlib-only `subr` CLI + Orca skill, as specified in
 CHECKLIST.md and the openspec change `add-subscription-router`.

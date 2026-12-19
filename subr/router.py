@@ -8,6 +8,7 @@ Rules (hard):
 """
 
 import json
+import re
 import urllib.request
 
 from . import windows as W
@@ -30,12 +31,20 @@ KEYWORD_HINTS = [
 ]
 
 
+VALID_CAPABILITIES = sorted(set(CAP_ALIASES.values()))
+
+
+def normalize_capability(capability):
+    """Canonical capability name, or None if unknown."""
+    return CAP_ALIASES.get((capability or "").lower())
+
+
 def classify_task(task):
-    """Cheap heuristic capability guess from the task text."""
-    t = (task or "").lower()
+    """Cheap heuristic capability guess from the task text (whole-word match)."""
+    words = set(re.findall(r"[a-z0-9-]+", (task or "").lower()))
     caps = set()
-    for words, cap in KEYWORD_HINTS:
-        if any(w in t for w in words):
+    for hints, cap in KEYWORD_HINTS:
+        if any(w in words for w in hints):
             caps.add(cap)
     if not caps:
         caps.add("coding")  # default: coding agent work
@@ -51,7 +60,8 @@ def smart_classify(task, local_cfg, timeout=8):
     models = list_local_models(local_cfg, timeout=3)
     if not models:
         return classify_task(task), "heuristic"
-    model = models[0]
+    forced = local_cfg.get("force_model")
+    model = forced if forced in models else models[0]
     prompt = (
         "Classify this software task. Reply with ONLY a JSON array of capabilities "
         "from: coding, reasoning, long-context, vision, fast.\nTask: " + task[:2000]
@@ -116,7 +126,16 @@ def route(cfg, task=None, capability=None, smart=False, now=None):
     local_cfg = cfg.get("local", {})
 
     if capability:
-        caps = [CAP_ALIASES.get(capability.lower(), capability.lower())]
+        cap = normalize_capability(capability)
+        if cap is None:
+            return {
+                "sub": None, "model": None, "source": "none",
+                "reason": f"unknown capability '{capability}'. "
+                          f"Valid: {', '.join(VALID_CAPABILITIES)}",
+                "alternatives": [], "classifier": "flag",
+                "capabilities_requested": [],
+            }
+        caps = [cap]
         classifier = "flag"
     elif smart:
         caps, classifier = smart_classify(task or "", local_cfg)
@@ -125,11 +144,10 @@ def route(cfg, task=None, capability=None, smart=False, now=None):
     capset = set(caps)
 
     candidates = []
-    keys = []
     for sub, sub_cfg in cfg.get("subscriptions", {}).items():
         if not sub_cfg.get("enabled", True):
             continue
-        burns = store.burns_for(sub)
+        burns = store.load_burns(sub=sub)
         ok, states = sub_available(sub_cfg, burns, now=now)
         if not ok:
             continue
@@ -151,10 +169,8 @@ def route(cfg, task=None, capability=None, smart=False, now=None):
                                 "pct": v["pct"], "reset_in_s": v["reset_in_s"]}
                             for k, v in states.items()},
             })
-            keys.append((-matches, -score))
 
-    order = sorted(range(len(candidates)), key=lambda i: keys[i])
-    candidates = [candidates[i] for i in order]
+    candidates.sort(key=lambda c: (-c["matches"], -c["score"]))
     if candidates:
         best = candidates[0]
         best["reason"] = f"best capability match ({best['matches']}/{len(capset)}) with window headroom"

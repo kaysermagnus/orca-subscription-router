@@ -5,7 +5,7 @@
 ### Requirement: Window state per subscription
 The system SHALL track token spend per subscription and window, and compute
 remaining capacity from a burn ledger. A 5h window SHALL be rolling and
-evaluated on every burn; a weekly window SHALL reset Monday 00:00 local time;
+evaluated on every burn; a weekly window SHALL be rolling over the last 7 days;
 a monthly window SHALL expire at the end of the calendar month.
 
 #### Scenario: Rolling 5h window expiry
@@ -15,15 +15,15 @@ a monthly window SHALL expire at the end of the calendar month.
   reset time reflects when the oldest counted burn ages out
 
 #### Scenario: Weekly and monthly resets
-- **WHEN** the current time passes Monday 00:00 local (weekly window) or the
-  end of the calendar month (monthly window)
-- **THEN** usage for that window is computed as zero and the window is fully
-  available again
+- **WHEN** a burn ages past 7 days (weekly window) or the current time
+  passes the end of the calendar month (monthly window)
+- **THEN** that burn no longer counts toward usage and the window regains
+  the freed capacity
 
 ### Requirement: Capability-based routing with safe fallback
 `subr route` SHALL pick the subscription window with enough headroom for the
-requested capability (big/mid/small), preferring the window with the most
-remaining capacity. If no subscription window has headroom, it SHALL fall back
+requested capability (coding, reasoning, long-context, vision, fast),
+preferring the window with the most remaining capacity. If no subscription window has headroom, it SHALL fall back
 to the configured local endpoint when reachable, and otherwise report that
 nothing was spent. It SHALL NEVER suggest purchasing credits, upgrades, or
 free-tier signups.

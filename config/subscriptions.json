@@ -4,75 +4,211 @@
     "enabled": true,
     "base_url": "http://127.0.0.1:18200/v1",
     "force_model": null,
-    "capabilities": ["coding", "fast"],
+    "capabilities": [
+      "coding",
+      "fast"
+    ],
     "_comment": "LM Studio / local OpenAI-compatible server. Model ids are discovered at runtime via /v1/models. A second small model (e.g. gemma-4-e4b-it-mlx on LM Studio :1234) can be added as a second entry if you run one."
   },
   "subscriptions": {
     "claude": {
       "enabled": true,
-      "kind": "subscription",
       "windows": {
-        "h5":     {"type": "rolling", "seconds": 18000, "limit": 44000},
-        "weekly": {"type": "rolling", "seconds": 604800, "limit": 150000},
-        "monthly":{"type": "monthly", "limit": 500000}
+        "h5": {
+          "type": "rolling",
+          "seconds": 18000,
+          "limit": 44000
+        },
+        "weekly": {
+          "type": "rolling",
+          "seconds": 604800,
+          "limit": 150000
+        },
+        "monthly": {
+          "type": "monthly",
+          "limit": 500000
+        }
       },
       "models": {
-        "claude-opus-4-5":   {"capabilities": ["coding", "reasoning", "long-context"], "tier": "frontier", "preference": 30},
-        "claude-sonnet-4-5": {"capabilities": ["coding", "reasoning", "long-context", "fast"], "tier": "mid", "preference": 20},
-        "claude-haiku-4-5":  {"capabilities": ["fast", "coding"], "tier": "small", "preference": 10}
+        "claude-opus-4-5": {
+          "capabilities": [
+            "coding",
+            "reasoning",
+            "long-context",
+            "vision"
+          ],
+          "preference": 30
+        },
+        "claude-sonnet-4-5": {
+          "capabilities": [
+            "coding",
+            "reasoning",
+            "long-context",
+            "fast",
+            "vision"
+          ],
+          "preference": 20
+        },
+        "claude-haiku-4-5": {
+          "capabilities": [
+            "fast",
+            "coding"
+          ],
+          "preference": 10
+        }
       }
     },
     "codex": {
       "enabled": true,
-      "kind": "subscription",
       "windows": {
-        "h5":     {"type": "rolling", "seconds": 18000, "limit": 40000},
-        "weekly": {"type": "rolling", "seconds": 604800, "limit": 120000},
-        "monthly":{"type": "monthly", "limit": 400000}
+        "h5": {
+          "type": "rolling",
+          "seconds": 18000,
+          "limit": 40000
+        },
+        "weekly": {
+          "type": "rolling",
+          "seconds": 604800,
+          "limit": 120000
+        },
+        "monthly": {
+          "type": "monthly",
+          "limit": 400000
+        }
       },
       "models": {
-        "gpt-5.5":         {"capabilities": ["coding", "reasoning", "long-context"], "tier": "frontier", "preference": 30},
-        "gpt-5.3-codex":   {"capabilities": ["coding", "reasoning"], "tier": "frontier", "preference": 25},
-        "gpt-5.4-mini":    {"capabilities": ["coding", "fast"], "tier": "mid", "preference": 10}
+        "gpt-5.5": {
+          "capabilities": [
+            "coding",
+            "reasoning",
+            "long-context",
+            "vision"
+          ],
+          "preference": 30
+        },
+        "gpt-5.3-codex": {
+          "capabilities": [
+            "coding",
+            "reasoning"
+          ],
+          "preference": 25
+        },
+        "gpt-5.4-mini": {
+          "capabilities": [
+            "coding",
+            "fast"
+          ],
+          "preference": 10
+        }
       }
     },
     "copilot": {
       "enabled": true,
-      "kind": "subscription",
       "windows": {
-        "monthly": {"type": "monthly", "limit": 1200000}
+        "monthly": {
+          "type": "monthly",
+          "limit": 1200000
+        }
       },
       "models": {
-        "gpt-4.1":    {"capabilities": ["coding", "fast"], "tier": "mid", "preference": 15},
-        "claude-sonnet-4-5": {"capabilities": ["coding", "reasoning"], "tier": "mid", "preference": 12},
-        "gemini-2.5-pro":    {"capabilities": ["long-context", "reasoning"], "tier": "mid", "preference": 10}
+        "gpt-4.1": {
+          "capabilities": [
+            "coding",
+            "fast",
+            "vision"
+          ],
+          "preference": 15
+        },
+        "claude-sonnet-4-5": {
+          "capabilities": [
+            "coding",
+            "reasoning",
+            "vision"
+          ],
+          "preference": 12
+        },
+        "gemini-2.5-pro": {
+          "capabilities": [
+            "long-context",
+            "reasoning",
+            "vision"
+          ],
+          "preference": 10
+        }
       },
       "_comment": "GitHub Copilot via opencode integration: monthly premium-requests quota."
     },
     "devin": {
       "enabled": true,
-      "kind": "subscription",
       "windows": {
-        "monthly": {"type": "monthly", "limit": 250}
+        "monthly": {
+          "type": "monthly",
+          "limit": 250
+        }
       },
       "models": {
-        "devin": {"capabilities": ["coding", "long-context"], "tier": "agent", "preference": 5},
-        "devin-sub": {"capabilities": ["coding", "fast"], "tier": "agent", "preference": 4}
+        "devin": {
+          "capabilities": [
+            "coding",
+            "long-context"
+          ],
+          "preference": 5
+        },
+        "devin-sub": {
+          "capabilities": [
+            "coding",
+            "fast"
+          ],
+          "preference": 4
+        }
       },
       "_comment": "Devin: monthly ACU-style credits (limit unit = ACUs, not tokens; set accordingly)."
     },
     "antigravity": {
       "enabled": true,
-      "kind": "subscription",
       "windows": {
-        "weekly":  {"type": "rolling", "seconds": 604800, "limit": 200000},
-        "monthly": {"type": "monthly", "limit": 800000}
+        "weekly": {
+          "type": "rolling",
+          "seconds": 604800,
+          "limit": 200000
+        },
+        "monthly": {
+          "type": "monthly",
+          "limit": 800000
+        }
       },
       "models": {
-        "gemini-3.5-flash-high":   {"capabilities": ["coding", "fast", "long-context"], "tier": "mid", "preference": 18},
-        "gemini-3.5-flash-medium": {"capabilities": ["fast"], "tier": "small", "preference": 8},
-        "claude-opus-4-6-thinking":{"capabilities": ["reasoning", "long-context", "coding"], "tier": "frontier", "preference": 28},
-        "claude-opus-4-6-high":    {"capabilities": ["coding", "long-context"], "tier": "frontier", "preference": 22}
+        "gemini-3.5-flash-high": {
+          "capabilities": [
+            "coding",
+            "fast",
+            "long-context",
+            "vision"
+          ],
+          "preference": 18
+        },
+        "gemini-3.5-flash-medium": {
+          "capabilities": [
+            "fast"
+          ],
+          "preference": 8
+        },
+        "claude-opus-4-6-thinking": {
+          "capabilities": [
+            "reasoning",
+            "long-context",
+            "coding",
+            "vision"
+          ],
+          "preference": 28
+        },
+        "claude-opus-4-6-high": {
+          "capabilities": [
+            "coding",
+            "long-context"
+          ],
+          "preference": 22
+        }
       },
       "_comment": "Google Antigravity account (Gemini + Claude models as exposed by `orca agent models`)."
     }

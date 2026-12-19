@@ -6,8 +6,6 @@ SUBR_HOME. Never deletes anything outside its own state dir.
 
 import json
 import os
-import sys
-import tempfile
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -79,7 +77,3 @@ def load_burns(sub=None):
             if sub is None or b.get("sub") == sub:
                 burns.append(b)
     return burns
-
-
-def burns_for(sub):
-    return load_burns(sub=sub)

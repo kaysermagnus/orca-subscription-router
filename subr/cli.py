@@ -1,8 +1,9 @@
-"""subr CLI: status / burn / route / limit / models / doctor.
+"""subr CLI: status / burn / sync / route / limit / models / doctor.
 
 Examples:
   subr status
   subr burn claude --model claude-opus-4-5 --input 12000 --output 3000
+  subr sync
   subr route --task "review this PR for bugs" --json
   subr limit set claude.h5 44000
 """
@@ -13,7 +14,7 @@ import os
 import sys
 import time
 
-from . import router, store, windows as W
+from . import router, store, sync as syncmod, windows as W
 
 
 def _fmt_window_line(name, st):
@@ -29,13 +30,15 @@ def cmd_status(args):
     now = W.now_ts()
     out = {"now": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "subscriptions": {}, "local": None}
 
-    print(f"orca-subscription-router — {time.strftime('%Y-%m-%d %H:%M %Z')}")
-    print("windows: h5=rolling 5h, weekly=rolling 7d, monthly=calendar month\n")
+    if not args.json:
+        print(f"orca-subscription-router — {time.strftime('%Y-%m-%d %H:%M %Z')}")
+        print("windows: h5=rolling 5h, weekly=rolling 7d, monthly=calendar month\n")
 
     for sub, sub_cfg in cfg.get("subscriptions", {}).items():
-        burns = store.burns_for(sub)
+        burns = store.load_burns(sub=sub)
         enabled = sub_cfg.get("enabled", True)
-        print(f"  {sub}{' (disabled)' if not enabled else ''}")
+        if not args.json:
+            print(f"  {sub}{' (disabled)' if not enabled else ''}")
         states = {}
         for wname, wspec in sub_cfg.get("windows", {}).items():
             st = W.window_state(burns, wspec, now=now)
@@ -55,9 +58,11 @@ def cmd_status(args):
     if not args.json:
         status = f"online: {len(local_models)} model(s)" if local_models else "OFFLINE/unreachable"
         print(f"\n  local   {local_cfg.get('base_url', '?')}  [{status}]")
-        if local_models and not args.json:
-            for m in local_models[:5]:
-                print(f"    - {m}")
+        for m in local_models[:5]:
+            print(f"    - {m}")
+        if not store.load_burns():
+            print("\n  note: ledger is empty — usage is self-reported. Run `subr sync` to import"
+                  " real usage from Claude/Codex session logs, or `subr burn` after each session.")
 
     if args.json:
         print(json.dumps(out, indent=1))
@@ -88,24 +93,27 @@ def cmd_burn(args):
 
     # Requirement: check the 5h spend window when tokens are burnt.
     sub_cfg = subs[args.sub]
-    burns = store.burns_for(args.sub)
+    burns = store.load_burns(sub=args.sub)
     now = rec["ts"]
-    print(f"burnt {tokens:,} tokens on {args.sub}/{rec['model']} (session={args.session or '-'})")
-    rc = 0
+    warnings = []
+    states = {}
     for wname, wspec in sub_cfg.get("windows", {}).items():
         st = W.window_state(burns, wspec, now=now)
-        line = _fmt_window_line(wname, st)
-        print(line)
+        states[wname] = st
         if st["exhausted"]:
-            eta = W.fmt_duration(st["reset_in_s"])
-            print(f"    !! {wname} window EXHAUSTED — router will skip {args.sub} "
-                  f"until it frees (~{eta}). No new tokens will be bought.")
-            rc = max(rc, 1)
+            warnings.append(f"{wname} window EXHAUSTED — router will skip {args.sub} "
+                            f"until it frees (~{W.fmt_duration(st['reset_in_s'])}). No new tokens will be bought.")
         elif st["pct"] >= 80:
-            print(f"    !! {wname} window at {st['pct']}% — consider lighter models or local fallback.")
+            warnings.append(f"{wname} window at {st['pct']}% — consider lighter models or local fallback.")
     if args.json:
-        print(json.dumps({"burn": rec}, indent=1))
-    return rc
+        print(json.dumps({"burn": rec, "windows": states, "warnings": warnings}, indent=1))
+    else:
+        print(f"burnt {tokens:,} tokens on {args.sub}/{rec['model']} (session={args.session or '-'})")
+        for wname, st in states.items():
+            print(_fmt_window_line(wname, st))
+        for w in warnings:
+            print(f"    !! {w}")
+    return 0
 
 
 def cmd_route(args):
@@ -139,6 +147,10 @@ def cmd_limit(args):
         if not args.key or args.tokens is None:
             print("usage: subr limit set <sub>.<window> <tokens>", file=sys.stderr)
             return 2
+        if args.tokens < 1:
+            print("error: limit must be at least 1 (a limit of 0 would silently disable the window check)",
+                  file=sys.stderr)
+            return 2
         cfg = store.load_config()
         sub, _, win = args.key.partition(".")
         if sub not in cfg["subscriptions"] or win not in cfg["subscriptions"][sub].get("windows", {}):
@@ -160,6 +172,28 @@ def cmd_models(args):
     local_cfg = cfg.get("local", {})
     models = router.list_local_models(local_cfg)
     print(f"local ({local_cfg.get('base_url')}): {', '.join(models) if models else 'OFFLINE'}")
+    return 0
+
+
+def cmd_sync(args):
+    """Import real usage from Claude Code / Codex session logs into the ledger."""
+    cfg = store.load_config()
+    report = syncmod.sync(cfg)
+    if args.json:
+        print(json.dumps(report, indent=1))
+    else:
+        if report["imported"]:
+            print(f"imported {report['imported']} burn(s), {report['tokens']:,} tokens")
+        else:
+            print("nothing new to import")
+        for source, info in report["sources"].items():
+            print(f"  {source}: {info['candidate_entries']} usage entr(ies) found in session logs")
+        if report["skipped_unknown_model"]:
+            print(f"  skipped {report['skipped_unknown_model']} entr(ies): model maps to no configured subscription")
+        if report["already_counted"]:
+            print(f"  {report['already_counted']} entr(ies) already in the ledger (not double-counted)")
+        if not any(i["candidate_entries"] for i in report["sources"].values()):
+            print("  no Claude/Codex session logs found on this machine — keep logging with `subr burn`")
     return 0
 
 
@@ -199,6 +233,10 @@ def main(argv=None):
     sp.add_argument("--note")
     sp.add_argument("--json", action="store_true")
     sp.set_defaults(fn=cmd_burn)
+
+    sp = sub.add_parser("sync", help="import real usage from Claude/Codex session logs (deduped)")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(fn=cmd_sync)
 
     sp = sub.add_parser("route", help="pick best available model; local fallback, never paid APIs")
     sp.add_argument("--task")
