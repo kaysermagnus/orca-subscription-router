@@ -57,3 +57,11 @@ repos:
         pass_filenames: false
         always_run: true
         stages: [pre-push]
+
+      - id: review-evidence
+        name: independent review artifact covers HEAD
+        entry: python3 scripts/check_review_evidence.py
+        language: system
+        pass_filenames: false
+        always_run: true
+        stages: [pre-push]
