@@ -116,6 +116,20 @@ workflow.
 - No paid API credits anywhere: routing falls back to local models or blocks.
 - `.state/`, `.codegraph/` are machine-local and never committed.
 
+## GitHub security posture (verified 2026-12-19)
+
+| Feature | Status |
+|---|---|
+| Dependabot vulnerability alerts | enabled (dormant — no dependency manifests exist) |
+| Dependabot automated security fixes | enabled (same caveat) |
+| Secret scanning / push protection | UNAVAILABLE — requires GitHub Advanced Security for private repos; compensated locally by the pre-commit secret-scan hook |
+| Branch protection (no force-push, linear history) | UNAVAILABLE — requires GitHub Pro for private repos; compensated locally by pre-push hooks |
+| Private vulnerability reporting | UNAVAILABLE (404 on free private repos); SECURITY.md documents manual reporting |
+
+All become free if the repository ever goes public — re-evaluate then.
+Local hooks are the primary enforcement layer either way; server-side
+features would only cover web-ui edits, which this solo workflow never uses.
+
 ## Safety gates before live execution
 
 Tasks 4.1 (read-only enforcement matrix per agent) and 4.3 (pinned-model
