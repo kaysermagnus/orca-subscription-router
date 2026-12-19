@@ -45,6 +45,11 @@ def main():
         print(f"Review artifact {artifact} has no '## Verdict' section —")
         print("the documented format (see AGENTS.md) requires one.")
         return 1
+    if verdict == "unrecognized":
+        print(f"Review artifact {artifact} has a '## Verdict' section, but")
+        print("its first line is not one of: approve, approve-with-findings, block")
+        print("(plain keyword first, no markdown decoration — see AGENTS.md).")
+        return 1
     if verdict == "block":
         print(f"Review artifact {artifact} verdict is BLOCK.")
         print("Resolve the blocking findings or consciously use --no-verify.")
@@ -75,7 +80,7 @@ def parse_verdict(path):
     for keyword in ("approve-with-findings", "approve", "block"):
         if verdict_line.startswith(keyword):
             return keyword
-    return None
+    return "unrecognized"
 
 
 if __name__ == "__main__":
