@@ -1,0 +1,59 @@
+# Pre-commit pipeline for orca-subscription-router. Local hooks only:
+# no external hook repos, no network, stdlib Python throughout.
+#
+# Stages:
+#   pre-commit — fast checks on every commit (secrets, syntax, worker guard)
+#   pre-push   — heavy checks before pushing (test suite, spec validation)
+#
+# Installed with: pre-commit install --hook-type pre-commit --hook-type pre-push
+
+repos:
+  - repo: local
+    hooks:
+      # --- pre-commit stage: fast, runs on changed files ---
+      - id: secret-scan
+        name: scan staged files for credentials
+        entry: python3 scripts/check_secrets.py
+        language: system
+        types: [file]
+        exclude: ^(\.pre-commit-config\.yaml|scripts/check_secrets\.py)$
+        stages: [pre-commit]
+
+      - id: python-compile
+        name: python files compile
+        entry: python3 -m py_compile
+        language: system
+        types: [python]
+        stages: [pre-commit]
+
+      - id: no-live-workers
+        name: tests never launch live agent workers
+        entry: python3 scripts/check_no_live_workers.py
+        language: system
+        types: [python]
+        stages: [pre-commit]
+
+      # --- pre-push stage: heavy, whole-repo verification ---
+      - id: unittest-suite
+        name: full unittest suite
+        entry: python3 -m unittest discover -s tests -q
+        language: system
+        pass_filenames: false
+        always_run: true
+        stages: [pre-push]
+
+      - id: openspec-strict
+        name: OpenSpec strict validation of both changes
+        entry: sh -c 'openspec validate add-phase-orchestration --strict && openspec validate add-orchestrator-memory --strict'
+        language: system
+        pass_filenames: false
+        always_run: true
+        stages: [pre-push]
+
+      - id: plan-json-purity
+        name: subr plan --json emits pure JSON (no interleaved logs)
+        entry: sh -c 'bin/subr plan --task "hook smoke test" --json 2>/dev/null | python3 -c "import json,sys; json.load(sys.stdin)"'
+        language: system
+        pass_filenames: false
+        always_run: true
+        stages: [pre-push]
