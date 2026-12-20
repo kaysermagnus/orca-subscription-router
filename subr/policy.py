@@ -4,6 +4,8 @@ All policy is data from config['orchestration']; this module interprets it.
 Nothing here touches the network, the ledger or provider CLIs.
 """
 
+import math
+
 LEVELS = ["trivial", "low", "medium", "high", "critical"]
 
 # spec matrix: level -> (researcher, planner, implementer, reviewer)
@@ -16,6 +18,121 @@ MATRIX = {
 }
 
 FRONTIER_ROLES = {"plan", "review", "diagnose"}
+
+CAPACITY_KEYS = {
+    "quota_freshness_seconds", "probe_timeout_seconds", "failover_count",
+    "artifact_settling_grace_seconds", "cost_weights", "unknown_conversion_fractions",
+    "review_conservation",
+}
+REVIEW_CONSERVATION_KEYS = {
+    "allow_focused_delta", "allow_lower_cost_independent",
+    "require_exact_coverage_for_reduction",
+}
+DEFAULT_COST_WEIGHTS = {
+    "input_token": 1.0,
+    "context_token": 1.0,
+    "diff_token": 1.0,
+    "output_token": 1.0,
+}
+DEFAULT_REVIEW_CONSERVATION = {
+    "allow_focused_delta": True,
+    "allow_lower_cost_independent": True,
+    "require_exact_coverage_for_reduction": True,
+}
+
+
+def load_capacity_policy(raw):
+    """Normalize capacity configuration while preserving invalid values for validation."""
+    if not isinstance(raw, dict):
+        return raw
+    cap = dict(raw)
+    cap.setdefault("quota_freshness_seconds", 30)
+    cap.setdefault("probe_timeout_seconds", 10)
+    cap.setdefault("failover_count", 1)
+    cap.setdefault("artifact_settling_grace_seconds", 30)
+    if "cost_weights" not in cap:
+        cap["cost_weights"] = dict(DEFAULT_COST_WEIGHTS)
+    elif isinstance(cap["cost_weights"], dict):
+        cap["cost_weights"] = {**DEFAULT_COST_WEIGHTS, **cap["cost_weights"]}
+    if "unknown_conversion_fractions" not in cap:
+        cap["unknown_conversion_fractions"] = {}
+    elif isinstance(cap["unknown_conversion_fractions"], dict):
+        cap["unknown_conversion_fractions"] = dict(cap["unknown_conversion_fractions"])
+    if "review_conservation" not in cap:
+        cap["review_conservation"] = dict(DEFAULT_REVIEW_CONSERVATION)
+    elif isinstance(cap["review_conservation"], dict):
+        cap["review_conservation"] = {
+            **DEFAULT_REVIEW_CONSERVATION, **cap["review_conservation"]}
+    return cap
+
+
+def _finite_number(value):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    try:
+        return math.isfinite(value)
+    except OverflowError:
+        return False
+
+
+def validate_capacity_policy(capacity):
+    """Return capacity-configuration problems; empty means valid."""
+    if not isinstance(capacity, dict):
+        return ["capacity must be an object"]
+    problems = []
+    unknown = sorted((k for k in capacity
+                     if k not in CAPACITY_KEYS and not str(k).startswith("_")), key=str)
+    if unknown:
+        problems.append("unknown capacity keys: " + ", ".join(map(str, unknown)))
+
+    freshness = capacity.get("quota_freshness_seconds")
+    if not _finite_number(freshness) or not 0 <= freshness <= 120:
+        problems.append("quota_freshness_seconds must be a number in 0..120")
+    timeout = capacity.get("probe_timeout_seconds")
+    if not _finite_number(timeout) or not 1 <= timeout <= 30:
+        problems.append("probe_timeout_seconds must be a number in 1..30")
+    failover = capacity.get("failover_count")
+    if not isinstance(failover, int) or isinstance(failover, bool) or not 0 <= failover <= 3:
+        problems.append("failover_count must be an integer in 0..3")
+    grace = capacity.get("artifact_settling_grace_seconds")
+    if not _finite_number(grace) or not 1 <= grace <= 300:
+        problems.append("artifact_settling_grace_seconds must be a number in 1..300")
+
+    weights = capacity.get("cost_weights")
+    if not isinstance(weights, dict):
+        problems.append("cost_weights must be an object of non-negative numeric weights")
+    else:
+        for key, value in weights.items():
+            if not isinstance(key, str) or not key.strip():
+                problems.append("cost_weights keys must be non-empty strings")
+            if not _finite_number(value) or value < 0:
+                problems.append(f"cost_weights.{key} must be a non-negative finite number")
+
+    fractions = capacity.get("unknown_conversion_fractions")
+    if not isinstance(fractions, dict):
+        problems.append("unknown_conversion_fractions must be an object keyed by window")
+    else:
+        for window, fraction in fractions.items():
+            if not isinstance(window, str) or not window.strip():
+                problems.append("unknown_conversion_fractions keys must be non-empty window names")
+            if not _finite_number(fraction) or not 0 < fraction <= 0.25:
+                problems.append(
+                    f"unknown_conversion_fractions.{window} must be in (0, 0.25]")
+
+    review = capacity.get("review_conservation")
+    if not isinstance(review, dict):
+        problems.append("review_conservation must be an object")
+    else:
+        unknown_review = sorted((k for k in review
+                                if k not in REVIEW_CONSERVATION_KEYS and not str(k).startswith("_")), key=str)
+        if unknown_review:
+            problems.append("unknown review_conservation keys: " + ", ".join(map(str, unknown_review)))
+        for key in sorted(REVIEW_CONSERVATION_KEYS):
+            if not isinstance(review.get(key), bool):
+                problems.append(f"review_conservation.{key} must be a boolean")
+        if review.get("require_exact_coverage_for_reduction") is False:
+            problems.append("review_conservation.require_exact_coverage_for_reduction cannot be disabled")
+    return problems
 
 
 def load_policy(cfg):
@@ -35,6 +152,7 @@ def load_policy(cfg):
         "swe_efforts": {"trivial": "flash", "low": "medium", "medium": "high",
                         "high": "max", "critical": "max", **(pol.get("swe_efforts") or {})},
         "validation_commands": list(pol.get("validation_commands") or []),
+        "capacity": load_capacity_policy(pol.get("capacity", {})),
     }
 
 
@@ -57,6 +175,7 @@ def validate_policy(policy):
             problems.append(f"{key} must be at least 1000")
     if policy["history_budget_tokens"] > policy["brief_budget_tokens"]:
         problems.append("history budget cannot exceed total brief budget")
+    problems.extend(validate_capacity_policy(policy.get("capacity")))
     return problems
 
 
