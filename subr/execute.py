@@ -17,6 +17,7 @@ import uuid
 from . import contexts, integrations, launch as launchmod, plan as planmod, taskstore as TS
 
 RESULT_NAME = "result.json"
+MALFORMED_ARTIFACT_GRACE_SECONDS = 2.0
 
 
 def new_attempt_id():
@@ -114,6 +115,7 @@ def run_task(db, task_text, checkout, inventory, pol, launcher, root=None, now=N
     before any edit phase; planning may proceed. Returns (task_id, action, detail)."""
     now = time.time() if now is None else now
     root = root or TS.orch_root()
+    checkout = contexts.canonical_checkout(checkout)
     execution_inventory = integrations.execution_inventory(inventory)
     preview = planmod.build_preview(task_text, execution_inventory, pol)
     if preview["blocked"]:
@@ -200,8 +202,13 @@ def dispatch(db, task, checkout, inventory, pol, launcher, root=None, now=None,
     """
     now = time.time() if now is None else now
     root = root or TS.orch_root()
+    checkout = contexts.canonical_checkout(checkout)
     task_id = task["id"]
     role = task["phase"]
+    pending = pending_attempt(db, task_id)
+    if pending is not None:
+        return False, (f"cannot dispatch while attempt {pending['id']} is still pending "
+                       "or launch-ambiguous")
     if edits_gated(task, pol):
         TS.transition(db, task_id, task["version"], "coordinator", "approval-required",
                       {"plan_revision": task["plan_revision"]},
@@ -277,19 +284,47 @@ def dispatch(db, task, checkout, inventory, pol, launcher, root=None, now=None,
                          (task_evidence_dir, target, inst_path, pin_path)):
         TS.transition(db, task_id, task["version"], "coordinator", "readonly-evidence-inside-checkout",
                       {"role": role, "evidence_dir": task_evidence_dir},
-                      state="blocked", owner=None, return_phase=role,
+                      state="deferred", owner=None, return_phase=role,
                       next_action="move SUBR_HOME/orchestrator evidence outside the checkout and resume")
         return False, ("read-only completion evidence must live outside the checkout; "
                        "refusing to let evidence writes invalidate the fingerprint")
     os.makedirs(task_evidence_dir, exist_ok=True)
     evidence = collect_evidence(db, root, task, role, checkout=checkout)
+    brief_task = {"request": task["request"], "level": task.get("level"),
+                  "plan_revision": task.get("plan_revision", 0)}
     brief = contexts.assemble_brief(
-        {"request": task["request"], "level": task.get("level"),
-         "plan_revision": task.get("plan_revision", 0)},
-        role, evidence, budget_tokens=pol["brief_budget_tokens"],
+        brief_task, role, evidence, budget_tokens=pol["brief_budget_tokens"],
         model_context=None)
+    protected_inputs = []
+    if brief["overflow"] and role == "review" and evidence.get("diff"):
+        # Budget policy permits replacing bulky evidence with an accessible
+        # reference. The reference is coordinator-written outside the checkout
+        # and then write-protected in the worker boundary, so the reviewer is
+        # still bound to the exact diff rather than a worker-reconstructed one.
+        diff_path = os.path.join(task_evidence_dir, f"{attempt_id}.diff.patch")
+        diff_text = evidence["diff"]
+        digest = hashlib.sha256(diff_text.encode()).hexdigest()
+        with open(diff_path, "x") as f:
+            f.write(diff_text)
+        evidence = dict(evidence)
+        evidence["diff"] = (
+            "The complete coordinator-generated diff under review is too large to embed "
+            "within the brief budget. Read this exact file before reviewing; do not use "
+            "shell commands or a worker-reconstructed diff as a substitute:\n"
+            f"{diff_path}\nsha256: {digest}"
+        )
+        protected_inputs.append(diff_path)
+        brief = contexts.assemble_brief(
+            brief_task, role, evidence, budget_tokens=pol["brief_budget_tokens"],
+            model_context=None)
     if brief["overflow"]:
-        return False, "mandatory brief context exceeds model capacity; reselection required"
+        detail = ("mandatory brief context exceeds the configured model capacity; "
+                  "reselect a larger-context worker or reduce required context")
+        TS.transition(db, task_id, task["version"], "coordinator", "brief-overflow",
+                      {"role": role, "tokens": brief["tokens"], "budget": brief["budget"]},
+                      state="blocked", owner=None, return_phase=role,
+                      next_action="human review required: mandatory brief context does not fit")
+        return False, detail
     prompt = write_instructions(inst_path, brief["text"], target, role, read_only,
                                 task_id=task_id, attempt_id=attempt_id, phase=role)
 
@@ -314,6 +349,7 @@ def dispatch(db, task, checkout, inventory, pol, launcher, root=None, now=None,
         "supervised": supervised,
         "recovery": initial_recovery,
         "completion_channel": {"kind": "result-artifact", "path": target},
+        "protected_inputs": protected_inputs,
     }
 
     # Record the attempt BEFORE launching: a lost receipt never means lost state.
@@ -331,7 +367,8 @@ def dispatch(db, task, checkout, inventory, pol, launcher, root=None, now=None,
                                   supervised=supervised, artifact_path=target,
                                   evidence_dir=task_evidence_dir,
                                   instructions_path=inst_path,
-                                  pin_evidence_path=pin_path)
+                                  pin_evidence_path=pin_path,
+                                  protected_paths=protected_inputs)
     except launchmod.AmbiguousLaunch as exc:
         patch = {"launch_error": str(exc), "recovery": exc.recovery}
         if exc.receipt is not None:
@@ -367,6 +404,16 @@ def dispatch(db, task, checkout, inventory, pol, launcher, root=None, now=None,
                       {"error": str(exc)}, state="blocked", owner=None,
                       return_phase=role, next_action="use a supported integration or abandon")
         return False, f"unsupported integration: {exc}"
+    except launchmod.LaunchError as exc:
+        # LaunchError is the launcher contract for a verified pre-effect failure.
+        # Since no worker can exist, the phase may be retried after the host or
+        # checkout registration problem is fixed. Unexpected exceptions remain blocked.
+        TS.finish_attempt(db, attempt_id, "launch-failed")
+        fresh = latest_task(db, task_id)
+        TS.transition(db, task_id, fresh["version"], "coordinator", "launch-failed",
+                      {"error": str(exc)}, state="deferred", owner=None,
+                      return_phase=role, next_action="resolve launcher error and resume")
+        return False, f"launch failed: {exc}"
     except Exception as exc:
         TS.finish_attempt(db, attempt_id, "launch-failed")
         fresh = latest_task(db, task_id)
@@ -716,6 +763,7 @@ def resume(db, task, checkout, inventory, pol, launcher, root=None, now=None,
            allow_supervised_read_only=False, recovery_launcher=None, pin_auditor=None):
     """Reconcile finished phases and dispatch the next one. Returns (action, detail)."""
     root = root or TS.orch_root()
+    checkout = contexts.canonical_checkout(checkout)
     pin_auditor = pin_auditor or launchmod.audit_runtime_pin
     task_id = task["id"]
     if task["state"] in TS.TERMINAL_STATES:
@@ -747,10 +795,17 @@ def resume(db, task, checkout, inventory, pol, launcher, root=None, now=None,
 
         if artifact is None:
             if target_exists:
+                try:
+                    age = time.time() - os.lstat(target).st_mtime
+                except OSError:
+                    age = MALFORMED_ARTIFACT_GRACE_SECONDS
+                if age < MALFORMED_ARTIFACT_GRACE_SECONDS:
+                    return "waiting", ("malformed result artifact may still be a partial write; "
+                                       f"waiting for it to settle for {row['id']}")
                 return block_invalid_artifact(
                     db, task_id, row["id"],
                     "result artifact exists but is not valid JSON")
-            if row["status"] == "launch-ambiguous":
+            if row["status"] == "launch-ambiguous" or not evidence.get("receipt"):
                 recovered, action, detail = recover_ambiguous_launch(
                     db, task, checkout, row, evidence, recovery_launcher)
                 if recovered:

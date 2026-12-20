@@ -43,7 +43,8 @@ AGENT_INTEGRATIONS = {
         "read_only": {
             "mode": ENFORCED,
             "enforcement_flags": [
-                "sandbox-exec -f <attempt-profile> with deny file-write*(subpath <checkout>)",
+                "sandbox-exec -f <attempt-profile> with deny file-write*(subpath <checkout>) "
+                "plus external git metadata subpaths",
                 "devin --process-model in-process --permission-mode dangerous "
                 "--respect-workspace-trust false -p",
             ],
@@ -63,6 +64,9 @@ AGENT_INTEGRATIONS = {
                 "work is supervised rather than unattended.",
                 "The enforcement boundary is local checkout integrity: the artifact itself must "
                 "be outside the checkout, while writes elsewhere remain outside the fingerprint's scope.",
+                "Repository metadata is part of checkout integrity: gitdir and git-common-dir are "
+                "resolved with git rev-parse and explicitly denied when linked worktrees place them "
+                "outside the visible checkout.",
                 "Orca terminal-create transport probes on 2026-12-20 preserved a 117000-byte "
                 "multiline shell-quoted prompt byte-for-byte in the worker argv.",
                 "Launches pass --worktree path:<checkout>; Orca probes showed unregistered paths "
@@ -94,14 +98,16 @@ AGENT_INTEGRATIONS = {
         "read_only": {
             "mode": ENFORCED,
             "enforcement_flags": [
-                "sandbox-exec -f <attempt-profile> with deny file-write*(subpath <checkout>)",
-                "agy --no-server --mode auto --settings <attempt-settings.json> (session-scoped)",
-                "enableTerminalSandbox=true",
-                "permissions.deny: write_file(<checkout>), command(*), mcp(*)",
+                "sandbox-exec -f <attempt-profile> with deny file-write*(subpath <checkout>) "
+                "plus external git metadata subpaths",
+                "agy --no-server --settings <attempt-settings.json> (session-scoped)",
+                "agentMode default ('') and toolPermission=request-review; enableTerminalSandbox=true",
+                "permissions.deny: write_file(<checkout>), write_file(<git-metadata>), command(*), mcp(*)",
                 "permissions.allow: write_file(<result-artifact>)",
                 "permissions.deny: write_file(<stream/settings/pin-evidence>)",
             ],
-            "supervised_flags": ["orca terminal create --focus"],
+            "supervised_flags": ["orca terminal create --focus",
+                                 "visible stream-json piped through tee into protected evidence"],
             "fingerprint": "required",
             "evidence": [
                 "agy 1.6.1 --settings accepts a session-scoped JSON file, validates it "
@@ -116,6 +122,9 @@ AGENT_INTEGRATIONS = {
                 "read-only work is supervised rather than unattended.",
                 "The enforcement boundary is checkout integrity: the artifact itself must be "
                 "outside the checkout, while writes elsewhere remain outside the fingerprint's scope.",
+                "Repository metadata is part of checkout integrity: gitdir and git-common-dir are "
+                "resolved with git rev-parse and explicitly denied when linked worktrees place them "
+                "outside the visible checkout.",
                 "Orca terminal-create transport probes on 2026-12-20 preserved a 117000-byte "
                 "multiline shell-quoted prompt byte-for-byte in the worker argv.",
                 "Launches pass --worktree path:<checkout>; Orca probes showed unregistered paths "
@@ -132,17 +141,19 @@ AGENT_INTEGRATIONS = {
                 "agy --help documents --no-server as using an embedded language server rather "
                 "than attaching to or starting a shared server, keeping tool/hook/plugin children "
                 "inside the sandboxed process tree.",
-                "Headless auto mode soft-denies unapproved actions; the exact artifact path is "
-                "explicitly allowed so the result channel remains usable.",
+                "Because current agy versions may otherwise start in broad auto mode when a "
+                "terminal sandbox is available, session settings explicitly pin default agentMode "
+                "and request-review. Deny rules still take precedence and the exact artifact allow "
+                "keeps the result channel usable in headless mode.",
                 "Official scheduling documentation scopes schedules to an open chat and headless "
                 "documentation says agy -p runs once and exits, so a scheduled wake cannot outlive "
                 "the sandboxed one-shot worker.",
                 "A live review on 2026-12-20 verified exact stream-json model/cwd evidence; its "
                 "command(*) deny blocked git status with a user-configured deny error, the explicit "
                 "artifact allow remained writable, and the dispatch checkout fingerprint matched.",
-                "A controlled write guard probe on 2026-12-20 showed write_file to the checkout "
-                "denied by the user-configured recursive write_file rule while the exact result "
-                "artifact remained writable and no probe file was created.",
+                "A controlled default-mode write guard probe on 2026-12-20 showed write_file to "
+                "the checkout denied by the user-configured recursive write_file rule while the "
+                "exact result artifact remained writable and no probe file was created.",
                 "The boundary is practical checkout-write enforcement for agent tools and child "
                 "processes, not a hardened adversarial confinement or network boundary.",
             ],

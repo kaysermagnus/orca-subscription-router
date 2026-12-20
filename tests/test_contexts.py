@@ -1,4 +1,5 @@
 """Tests for checkpoints, briefs and result artifacts."""
+import errno
 import os
 import subprocess
 import sys
@@ -28,6 +29,15 @@ class TestCheckpoints(unittest.TestCase):
         cp = C.checkpoint(path)
         ok, detail = C.verify_checkpoint(path, cp)
         self.assertTrue(ok, detail)
+
+    def test_subdirectory_checkout_is_normalized_to_repo_root(self):
+        path = git_repo()
+        subdir = os.path.join(path, "pkg")
+        os.makedirs(subdir)
+        root_cp = C.checkpoint(path)
+        sub_cp = C.checkpoint(subdir)
+        self.assertEqual(sub_cp, root_cp)
+        self.assertEqual(C.canonical_checkout(subdir), os.path.realpath(path))
 
     def test_edit_invalidates(self):
         path = git_repo()
@@ -71,6 +81,42 @@ class TestCheckpoints(unittest.TestCase):
         ok, _ = C.verify_checkpoint(path, cp)
         self.assertFalse(ok)
 
+    def test_non_utf8_tracked_change_is_fingerprinted_not_a_crash(self):
+        path = git_repo()
+        target = os.path.join(path, "latin.txt")
+        with open(target, "wb") as f:
+            f.write(b"value=\xff\n")
+        subprocess.run(["git", "-C", path, "add", "latin.txt"], check=True)
+        subprocess.run(["git", "-C", path, "commit", "-qm", "nonutf8"], check=True)
+        cp = C.checkpoint(path)
+        with open(target, "wb") as f:
+            f.write(b"value=\xfe\n")
+        ok, detail = C.verify_checkpoint(path, cp)
+        self.assertFalse(ok)
+        self.assertIn("differs", detail)
+
+    def test_external_diff_cannot_blind_checkpoint(self):
+        path = git_repo()
+        script = os.path.join(path, "constant-diff.sh")
+        with open(script, "w") as f:
+            f.write("#!/bin/sh\nprintf 'constant\\n'\n")
+        os.chmod(script, 0o755)
+        old = os.environ.get("GIT_EXTERNAL_DIFF")
+        os.environ["GIT_EXTERNAL_DIFF"] = script
+        try:
+            with open(os.path.join(path, "a.py"), "a") as f:
+                f.write("y = 2\n")
+            cp = C.checkpoint(path)
+            with open(os.path.join(path, "a.py"), "a") as f:
+                f.write("z = 3\n")
+            ok, _ = C.verify_checkpoint(path, cp)
+        finally:
+            if old is None:
+                os.environ.pop("GIT_EXTERNAL_DIFF", None)
+            else:
+                os.environ["GIT_EXTERNAL_DIFF"] = old
+        self.assertFalse(ok)
+
     def test_untracked_mode_change_invalidates(self):
         path = git_repo()
         target = os.path.join(path, "script.py")
@@ -78,6 +124,40 @@ class TestCheckpoints(unittest.TestCase):
             f.write("print('x')\n")
         cp = C.checkpoint(path)
         os.chmod(target, 0o755)
+        ok, _ = C.verify_checkpoint(path, cp)
+        self.assertFalse(ok)
+
+    def test_untracked_leading_space_path_is_hashed_exactly(self):
+        path = git_repo()
+        target = os.path.join(path, " leading.txt")
+        with open(target, "w") as f:
+            f.write("one\n")
+        cp = C.checkpoint(path)
+        ok, detail = C.verify_checkpoint(path, cp)
+        self.assertTrue(ok, detail)
+        with open(target, "w") as f:
+            f.write("two\n")
+        ok, _ = C.verify_checkpoint(path, cp)
+        self.assertFalse(ok)
+
+    def test_untracked_non_utf8_filename_is_hashed_exactly(self):
+        path = git_repo()
+        target_bytes = os.fsencode(path) + b"/bad-\xff-name.txt"
+        try:
+            fd = os.open(target_bytes, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+        except OSError as exc:
+            if exc.errno in (errno.EINVAL, errno.EILSEQ):
+                self.skipTest("filesystem does not permit invalid UTF-8 filenames")
+            raise
+        try:
+            os.write(fd, b"one\n")
+        finally:
+            os.close(fd)
+        cp = C.checkpoint(path)
+        ok, detail = C.verify_checkpoint(path, cp)
+        self.assertTrue(ok, detail)
+        with os.fdopen(os.open(target_bytes, os.O_WRONLY), "wb") as f:
+            f.write(b"two\n")
         ok, _ = C.verify_checkpoint(path, cp)
         self.assertFalse(ok)
 
@@ -204,6 +284,18 @@ class TestResultArtifacts(unittest.TestCase):
         a = self.valid()
         a["status"] = "done"
         self.assertTrue(C.validate_result_artifact(a))
+
+    def test_json_valid_wrong_types_are_problems_not_crashes(self):
+        cases = []
+        a = self.valid(); a["status"] = ["success"]; cases.append(("status-list", a))
+        a = self.valid(); a["checks"] = None; cases.append(("checks-null", a))
+        a = self.valid(); a["findings"] = 123; cases.append(("findings-int", a))
+        a = self.valid(); a["checks"] = [{"name": None, "result": "fail"}]; cases.append(("check-name-null", a))
+        for name, artifact in cases:
+            with self.subTest(name=name):
+                problems = C.validate_result_artifact(artifact)
+                self.assertTrue(problems)
+                self.assertIsInstance(problems, list)
 
     def test_bad_check_shape(self):
         a = self.valid()

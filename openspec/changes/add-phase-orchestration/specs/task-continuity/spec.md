@@ -141,14 +141,29 @@ supervision is required. Unsupported integrations SHALL NOT launch.
 - **WHEN** a supported agent has no verified write-enforcement boundary on the current host
 - **THEN** the coordinator waits for explicit supervised-read-only approval instead of unattended dispatch
 
+### Requirement: Repository metadata write boundary
+Verified unattended checkout-write prevention SHALL cover repository metadata
+as well as files in the visible worktree, including external gitdir and
+git-common-dir locations used by linked worktrees.
+
+#### Scenario: Linked worktree metadata
+- **WHEN** a read-only worker runs in a linked git worktree whose gitdir or common directory is outside the visible checkout
+- **THEN** verified unattended enforcement denies writes to those metadata locations as well as the visible checkout
+
 ### Requirement: Read-only checkpoint integrity
 Read-only result evidence SHALL live outside the checkout. The coordinator
 SHALL fingerprint the checkout at dispatch and SHALL treat a post-phase
-mismatch as a blocking integrity violation.
+mismatch as a blocking integrity violation. Checkout fingerprints SHALL be
+repository-wide; invocation from a subdirectory SHALL be canonicalized to the
+git worktree root rather than narrowing the fingerprint to that subdirectory.
 
 #### Scenario: Read-only checkout modification
 - **WHEN** a research or review artifact arrives after the checkout fingerprint changed
 - **THEN** the attempt is closed as an integrity violation and the task blocks for human review
+
+#### Scenario: Subdirectory invocation
+- **WHEN** the coordinator is invoked from a subdirectory of a git worktree
+- **THEN** it fingerprints and launches against the repository-wide worktree root
 
 ### Requirement: Pinned launch evidence
 Before launch the coordinator SHALL verify the exact selected model against

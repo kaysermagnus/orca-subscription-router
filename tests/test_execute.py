@@ -6,11 +6,16 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
+from contextlib import redirect_stderr
+from io import StringIO
+from types import SimpleNamespace
 from unittest.mock import patch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+from subr import cli as climod
 from subr import execute as EX
 from subr import inventory as invmod
 from subr import launch as launchmod
@@ -56,7 +61,7 @@ def fake_verified_receipt(agent, model, handle, checkout=None, evidence_dir=None
     else:
         runtime = {"method": "devin-session-db", "status": "verified",
                    "pin": pin, "observed_model": pin, "session_id": "fake-session",
-                   "timestamp": 1}
+                   "working_directory": checkout or "/fake-checkout", "timestamp": 1}
     return {
         "format": "fake",
         "handle": handle,
@@ -89,7 +94,7 @@ class ExecCase(unittest.TestCase):
 
     def launcher(self, agent, model, prompt, cwd, **kwargs):
         self.launched.append({"agent": agent, "model": model, "prompt": prompt,
-                              "metadata": kwargs})
+                              "cwd": cwd, "metadata": kwargs})
         pin_path = kwargs.get("pin_evidence_path")
         if pin_path:
             verification = {"method": "fake-catalog", "model": model}
@@ -339,6 +344,51 @@ class TestArtifactIntegrity(ExecCase):
         self.assertNotEqual(action, "integrity-violation")
 
 
+class TestDispatchConcurrencyGuards(ExecCase):
+    def test_dispatch_refuses_to_start_a_second_worker_while_attempt_pending(self):
+        tid, _, _ = self.start()
+        task = TS.get_task(self.db, tid)
+        calls = len(self.launched)
+        ok, detail = EX.dispatch(db=self.db, task=task, checkout=self.checkout,
+                                 inventory=self.inv, pol=self.pol, launcher=self.launcher,
+                                 allow_supervised_read_only=True)
+        self.assertFalse(ok)
+        self.assertIn("still pending", detail)
+        self.assertEqual(len(self.launched), calls)
+        count = self.db.execute("SELECT COUNT(*) c FROM attempts WHERE task_id=?", (tid,)).fetchone()["c"]
+        self.assertEqual(count, 1)
+
+    def test_review_and_escalate_do_not_transition_while_attempt_pending(self):
+        for command in ("review", "escalate"):
+            with self.subTest(command=command):
+                tid, _, _ = self.start()
+                before = TS.get_task(self.db, tid)
+                calls = len(self.launched)
+                args = SimpleNamespace(id=tid, frontier=False, supervised_read_only=True)
+                stderr = StringIO()
+                with patch.object(climod, "_execution_context", return_value=(self.db, {}, self.inv, self.pol)):
+                    with redirect_stderr(stderr):
+                        rc = getattr(climod, "cmd_" + command)(args)
+                self.assertEqual(rc, 2)
+                self.assertIn("still pending", stderr.getvalue())
+                after = TS.get_task(self.db, tid)
+                self.assertEqual(after["state"], before["state"])
+                self.assertEqual(after["phase"], before["phase"])
+                self.assertEqual(len(self.launched), calls)
+                # Let the first attempt finish before the next subtest starts fresh.
+                row = self.db.execute("SELECT id FROM attempts WHERE task_id=?", (tid,)).fetchone()
+                TS.finish_attempt(self.db, row["id"], "failed")
+
+    def test_subdirectory_execution_is_canonicalized_to_repo_root(self):
+        subdir = os.path.join(self.checkout, "pkg")
+        os.makedirs(subdir)
+        tid, action, detail = supervised_run(self.db, "implement feature", subdir,
+                                             self.inv, self.pol, self.launcher)
+        self.assertIsNotNone(tid)
+        self.assertEqual(action, "dispatched", detail)
+        self.assertEqual(os.path.realpath(self.launched[0]["cwd"]), os.path.realpath(self.checkout))
+
+
 class TestCriticalGate(ExecCase):
     def test_critical_waits_for_approval_before_edits(self):
         tid, _, _ = self.start("production payment authorization migration")
@@ -401,6 +451,16 @@ class TestDeferredAndBlocked(ExecCase):
                                           self.inv, self.pol, bad_launcher)
         task = TS.get_task(self.db, tid)
         self.assertEqual(task["state"], "blocked")
+        self.assertIsNone(task["owner"])
+
+    def test_definite_pre_effect_launch_error_is_resumable_deferral(self):
+        def bad_launcher(agent, model, prompt, cwd):
+            raise launchmod.LaunchError("selector_not_found: checkout is not registered")
+        tid, action, detail = supervised_run(self.db, "implement feature", self.checkout,
+                                          self.inv, self.pol, bad_launcher)
+        task = TS.get_task(self.db, tid)
+        self.assertEqual(task["state"], "deferred")
+        self.assertEqual(task["return_phase"], "research")
         self.assertIsNone(task["owner"])
 
 
@@ -529,6 +589,8 @@ class TestCompletionEvidence(ExecCase):
         evidence = json.loads(row["evidence"])
         with open(evidence["artifact"], "w") as f:
             f.write("{not valid json")
+        old = time.time() - 10
+        os.utime(evidence["artifact"], (old, old))
         task = TS.get_task(self.db, tid)
         action, detail = supervised_resume(self.db, task, self.checkout, self.inv, self.pol, self.launcher)
         self.assertEqual(action, "invalid-artifact")
@@ -539,6 +601,18 @@ class TestCompletionEvidence(ExecCase):
                                       self.inv, self.pol, self.launcher)
         self.assertEqual(action, "held")
         self.assertEqual(len(self.launched), calls)
+
+    def test_fresh_malformed_artifact_waits_as_a_possible_partial_write(self):
+        tid, _, _ = self.start()
+        row = self.db.execute("SELECT evidence FROM attempts WHERE task_id=?", (tid,)).fetchone()
+        evidence = json.loads(row["evidence"])
+        with open(evidence["artifact"], "w") as f:
+            f.write("{not valid json")
+        task = TS.get_task(self.db, tid)
+        action, detail = supervised_resume(self.db, task, self.checkout, self.inv, self.pol, self.launcher)
+        self.assertEqual(action, "waiting")
+        self.assertIn("malformed result artifact", detail)
+        self.assertNotEqual(TS.get_task(self.db, tid)["state"], "blocked")
 
     def test_artifact_predating_dispatch_is_rejected(self):
         tid, _, _ = self.start()
@@ -754,6 +828,52 @@ class TestCompletionEvidence(ExecCase):
         self.assertIn("+feature = True", review_prompt)
         self.assertNotIn("reviewer reads the actual diff", review_prompt)
 
+    def test_oversized_review_diff_is_a_protected_accessible_reference(self):
+        old_pol = self.pol
+        self.pol = dict(self.pol)
+        self.pol["brief_budget_tokens"] = 250
+        try:
+            tid, action, detail = self.start()
+            self.assertEqual(action, "dispatched", detail)
+            for role in ("research", "plan"):
+                task = TS.get_task(self.db, tid)
+                self.artifact(task, role)
+                supervised_resume(self.db, task, self.checkout, self.inv, self.pol, self.launcher)
+            marker = "HUGE_DIFF_MARKER_" + ("x" * 5000)
+            with open(os.path.join(self.checkout, "a.py"), "a") as f:
+                f.write(marker + "\n")
+            task = TS.get_task(self.db, tid)
+            self.artifact(task, "implement", checks=[{"name": "tests", "result": "pass"}])
+            supervised_resume(self.db, task, self.checkout, self.inv, self.pol, self.launcher)
+        finally:
+            self.pol = old_pol
+        review = self.launched[-1]
+        self.assertNotIn(marker, review["prompt"])
+        self.assertIn("coordinator-generated diff", review["prompt"])
+        protected = review["metadata"].get("protected_paths") or []
+        self.assertTrue(protected)
+        diff_path = next((p for p in protected if p.endswith(".diff.patch")), None)
+        self.assertIsNotNone(diff_path)
+        self.assertFalse(EX.path_within(diff_path, self.checkout))
+        with open(diff_path) as f:
+            self.assertIn(marker, f.read())
+
+    def test_mandatory_brief_overflow_blocks_with_size_explanation_before_launch(self):
+        old_pol = self.pol
+        self.pol = dict(self.pol)
+        self.pol["brief_budget_tokens"] = 2
+        try:
+            tid, action, detail = self.start()
+        finally:
+            self.pol = old_pol
+        self.assertIsNotNone(tid)
+        self.assertEqual(action, "deferred")
+        self.assertIn("context", detail)
+        task = TS.get_task(self.db, tid)
+        self.assertEqual(task["state"], "blocked")
+        self.assertIn("context", task["next_action"])
+        self.assertEqual(self.launched, [])
+
     def test_readonly_evidence_inside_checkout_blocks_before_launch(self):
         inside_root = os.path.join(self.checkout, "orchestrator")
         tid, action, detail = EX.run_task(
@@ -762,6 +882,7 @@ class TestCompletionEvidence(ExecCase):
         self.assertIsNotNone(tid)
         self.assertEqual(action, "deferred")
         self.assertIn("outside the checkout", detail)
+        self.assertEqual(TS.get_task(self.db, tid)["state"], "deferred")
         self.assertEqual(self.launched, [])
         count = self.db.execute("SELECT COUNT(*) c FROM attempts WHERE task_id=?", (tid,)).fetchone()["c"]
         self.assertEqual(count, 0)
@@ -887,6 +1008,32 @@ class TestLostLaunchReceipts(ExecCase):
         stored = json.loads(row["evidence"])
         self.assertEqual(stored["receipt"]["runtime_pin"]["status"], "verified")
         self.assertEqual(stored["receipt"]["runtime_pin"]["observed_model"], "gemini-4-neon-high")
+
+    def test_missing_receipt_without_artifact_is_recovered_instead_of_waiting_forever(self):
+        tid, _, _ = self.start()
+        row = self.db.execute("SELECT id, evidence FROM attempts WHERE task_id=?", (tid,)).fetchone()
+        evidence = json.loads(row["evidence"])
+        evidence.pop("receipt", None)
+        self.db.execute("UPDATE attempts SET evidence=? WHERE id=?",
+                        (json.dumps(evidence), row["id"]))
+        self.db.commit()
+        task = TS.get_task(self.db, tid)
+
+        recovered = []
+
+        def recovery(rec, checkout):
+            recovered.append(rec)
+            return fake_verified_receipt("devin", "swe-2-1-high", "recovered-handle", checkout=self.checkout)
+
+        action, detail = EX.resume(self.db, task, self.checkout, self.inv, self.pol, self.launcher,
+                                   allow_supervised_read_only=True,
+                                   recovery_launcher=recovery)
+        self.assertEqual(action, "waiting", detail)
+        self.assertIn("recovered", detail)
+        self.assertEqual(len(recovered), 1)
+        row = self.db.execute("SELECT status, evidence FROM attempts WHERE id=?", (row["id"],)).fetchone()
+        self.assertEqual(row["status"], "dispatched")
+        self.assertEqual(json.loads(row["evidence"])["receipt"]["handle"], "recovered-handle")
 
     def test_artifact_with_missing_receipt_is_reconciled_before_acceptance(self):
         tid, _, _ = self.start()

@@ -375,6 +375,11 @@ def cmd_review(args):
     if task["state"] in taskstore.TERMINAL_STATES:
         print(f"error: task already {task['state']}", file=sys.stderr)
         return 2
+    pending = execmod.pending_attempt(db, args.id)
+    if pending is not None:
+        print(f"error: attempt {pending['id']} is still pending or launch-ambiguous; "
+              "reconcile it with `subr resume` before requesting another worker", file=sys.stderr)
+        return 2
     taskstore.transition(db, args.id, task["version"], "user", "review-requested",
                          {"frontier": args.frontier}, state="reviewing", phase="review",
                          owner=None, next_action="dispatch review")
@@ -394,6 +399,14 @@ def cmd_escalate(args):
     task = taskstore.get_task(db, args.id)
     if task is None:
         print(f"error: unknown task {args.id}", file=sys.stderr)
+        return 2
+    if task["state"] in taskstore.TERMINAL_STATES:
+        print(f"error: task already {task['state']}", file=sys.stderr)
+        return 2
+    pending = execmod.pending_attempt(db, args.id)
+    if pending is not None:
+        print(f"error: attempt {pending['id']} is still pending or launch-ambiguous; "
+              "reconcile it with `subr resume` before requesting another worker", file=sys.stderr)
         return 2
     taskstore.transition(db, args.id, task["version"], "user", "escalation-requested",
                          {}, state="diagnosing", phase="diagnose",

@@ -18,7 +18,7 @@ import subprocess
 import time
 from pathlib import Path
 
-from . import integrations, providers
+from . import contexts, integrations, providers
 
 LAUNCHABLE = {"devin", "antigravity"}
 PRE_EFFECT_ERROR_CODES = {
@@ -137,6 +137,26 @@ def devin_executable():
     return executable_path("devin", "Devin")
 
 
+def _require_devin_launch_capabilities():
+    try:
+        out = subprocess.run([devin_executable(), "--help"], capture_output=True, timeout=12)
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise PinVerificationError(f"cannot inspect Devin launch capabilities: {exc}") from exc
+    if out.returncode != 0:
+        raise PinVerificationError("cannot inspect Devin launch capabilities")
+    text = _decode(out.stdout) + "\n" + _decode(out.stderr)
+    flags = set(re.findall(r"(?<!\S)--[a-z0-9-]+", text))
+    missing = [flag for flag in ("--process-model", "--permission-mode", "--model", "--print",
+                                 "--respect-workspace-trust")
+               if flag not in flags]
+    for required in ("in-process", "dangerous"):
+        if required not in text:
+            missing.append(required)
+    if missing:
+        raise PinVerificationError(
+            "Devin lacks launch capabilities required for pinned enforcement: " + ", ".join(missing))
+
+
 def _require_antigravity_launch_capabilities():
     try:
         out = subprocess.run([antigravity_executable(), "--help"], capture_output=True, timeout=12)
@@ -146,7 +166,7 @@ def _require_antigravity_launch_capabilities():
         raise PinVerificationError("cannot inspect agy launch capabilities")
     text = _decode(out.stdout) + "\n" + _decode(out.stderr)
     flags = set(re.findall(r"(?<!\S)--[a-z0-9-]+", text))
-    missing = [flag for flag in ("--no-server", "--settings", "--output-format", "--print", "--mode")
+    missing = [flag for flag in ("--no-server", "--settings", "--output-format", "--print")
                if flag not in flags]
     if "stream-json" not in text:
         missing.append("stream-json")
@@ -220,6 +240,7 @@ def resolve_antigravity_cli_model(model, entry, cli_models):
 def verify_model_pin(agent, model):
     """Validate the exact pinned model against live provider catalogs."""
     if agent == "devin":
+        _require_devin_launch_capabilities()
         try:
             models = providers.free_swe_models()
         except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError,
@@ -278,10 +299,15 @@ def verify_model_pin(agent, model):
 
 
 def _same_path(left, right):
+    """Canonical absolute-path equality; empty/relative evidence never binds."""
+    if not isinstance(left, str) or not isinstance(right, str):
+        return False
+    if not left or not right or not os.path.isabs(left) or not os.path.isabs(right):
+        return False
     try:
         return os.path.realpath(left) == os.path.realpath(right)
-    except (OSError, TypeError):
-        return left == right
+    except (OSError, TypeError, ValueError):
+        return False
 
 
 def _path_within(path, parent):
@@ -334,7 +360,7 @@ def _devin_session_pin(prompt, checkout, model, timeout=2.0):
     """
     path = Path(os.getenv("SUBR_DEVIN_DB") or "~/.local/share/devin/cli/sessions.db").expanduser()
     if not path.is_file():
-        return {"status": "unsupported", "reason": "Devin session database is absent"}
+        return {"status": "pending", "reason": "Devin session database is absent; the journal may not be initialized yet"}
     deadline = time.time() + timeout
     while True:
         try:
@@ -349,6 +375,11 @@ def _devin_session_pin(prompt, checkout, model, timeout=2.0):
                     """, (prompt,)).fetchall()
             finally:
                 db.close()
+        except sqlite3.OperationalError as exc:
+            detail = str(exc).lower()
+            if "locked" in detail or "busy" in detail:
+                return {"status": "pending", "reason": f"Devin session database is temporarily locked: {exc}"}
+            return {"status": "unsupported", "reason": f"Devin session schema unreadable: {exc}"}
         except sqlite3.Error as exc:
             return {"status": "unsupported", "reason": f"Devin session schema unreadable: {exc}"}
         wrong_checkout = 0
@@ -357,7 +388,8 @@ def _devin_session_pin(prompt, checkout, model, timeout=2.0):
                 wrong_checkout += 1
                 continue
             evidence = {"session_id": sid, "observed_model": actual_model,
-                        "agent_mode": agent_mode, "timestamp": timestamp}
+                        "agent_mode": agent_mode, "timestamp": timestamp,
+                        "working_directory": workdir}
             if actual_model != model:
                 raise PinMismatchError(
                     f"Devin session {sid} used model {actual_model!r}, not pinned model {model!r}")
@@ -386,6 +418,10 @@ def _interpret_launch_result(out, recovery, validate):
         raise AmbiguousLaunch(
             "Orca launch outcome is unknown because the receipt was not valid JSON"
             + (f": {raw[:200]}" if raw else ""), recovery=recovery)
+    if not isinstance(payload, dict):
+        raise AmbiguousLaunch(
+            "Orca launch outcome is unknown because the receipt JSON was not an object",
+            recovery=recovery, receipt=payload)
     if getattr(out, "returncode", 1) != 0 or payload.get("ok") is not True:
         _raise_orca_error(payload, recovery)
     return validate(payload)
@@ -450,31 +486,44 @@ def _write_text_once(path, text, description):
         raise LaunchError(f"could not write {description}: {exc}") from exc
 
 
-def _write_sandbox_profile(path, checkout, protected_paths=()):
+def _sandbox_safe_path(path, description):
+    real = os.path.realpath(path)
+    if not real or '"' in real or "\\" in real or any(ord(c) < 32 for c in real):
+        raise UnsupportedIntegration(
+            f"{description} cannot be represented safely in a sandbox-exec profile: {real!r}")
+    return real
+
+
+def _write_sandbox_profile(path, checkout, protected_paths=(), denied_subpaths=()):
     """Write a process-wide macOS checkout-write denial profile.
 
-    The profile intentionally uses ``allow default`` plus a path-scoped write
-    denial: read-only enforcement guarantees checkout integrity, not confinement
+    The profile intentionally uses ``allow default`` plus path-scoped write
+    denials: read-only enforcement guarantees checkout integrity, not confinement
     of every write anywhere on the machine. Child processes, hooks and the agent
-    host process all inherit the denial.
+    host process all inherit the denial. Git metadata directories are explicit
+    because linked worktrees store them outside the visible checkout.
     """
-    real = os.path.realpath(checkout)
-    paths = [("checkout path", real)]
-    for item in protected_paths:
-        paths.append(("coordinator evidence path", os.path.realpath(item)))
-    for description, item in paths:
-        if '"' in item or "\\" in item or any(ord(c) < 32 for c in item):
-            raise UnsupportedIntegration(
-                f"{description} cannot be represented safely in a sandbox-exec profile: {item!r}")
+    real = _sandbox_safe_path(checkout, "checkout path")
+    protected = [_sandbox_safe_path(item, "coordinator evidence path")
+                 for item in protected_paths]
+    extra_subpaths = []
+    for item in denied_subpaths:
+        real_item = _sandbox_safe_path(item, "git metadata path")
+        if real_item != real and real_item not in extra_subpaths:
+            extra_subpaths.append(real_item)
     profile = "(version 1)\n(allow default)\n"
-    for _, item in paths[1:]:
+    for item in protected:
         profile += f"(deny file-write*\n  (literal \"{item}\"))\n"
+    for item in extra_subpaths:
+        if not _path_within(item, real):
+            profile += f"(deny file-write*\n  (subpath \"{item}\"))\n"
     profile += f"(deny file-write*\n  (subpath \"{real}\"))\n"
     _write_text_once(path, profile, "sandbox-exec profile")
     return {
         "path": path,
         "sha256": hashlib.sha256(profile.encode()).hexdigest(),
         "checkout": real,
+        "git_metadata": extra_subpaths,
     }
 
 
@@ -491,7 +540,8 @@ def _write_file_rule(path, description):
     return f"write_file({_permission_path(path, description)})"
 
 
-def _write_agy_settings(path, checkout, artifact_path, read_only, protected_paths):
+def _write_agy_settings(path, checkout, artifact_path, read_only, protected_paths,
+                        extra_deny_paths=()):
     artifact_rule = _write_file_rule(artifact_path, "result artifact path")
     protected = []
     for item in protected_paths:
@@ -504,9 +554,14 @@ def _write_agy_settings(path, checkout, artifact_path, read_only, protected_path
         checkout_rule = _write_file_rule(checkout, "checkout path")
         if checkout_rule not in deny:
             deny.append(checkout_rule)
+        for item in extra_deny_paths:
+            rule = _write_file_rule(item, "git metadata path")
+            if rule not in deny:
+                deny.append(rule)
         deny.extend(rule for rule in ("command(*)", "mcp(*)") if rule not in deny)
     settings = {
-        "agentMode": "auto",
+        "agentMode": "" if read_only else "auto",
+        "toolPermission": "request-review",
         "enableTerminalSandbox": True,
         "permissions": {
             "allow": [artifact_rule],
@@ -541,9 +596,26 @@ def _merge_runtime_audit(runtime, audit):
     return merged
 
 
+def _readonly_git_write_paths(checkout):
+    """Resolve and validate repository-wide git metadata for a read-only launch."""
+    try:
+        root = contexts.canonical_checkout(checkout)
+    except RuntimeError as exc:
+        raise UnsupportedIntegration(
+            f"read-only execution requires a usable git checkout root: {exc}") from exc
+    if root != os.path.realpath(checkout):
+        raise UnsupportedIntegration(
+            "read-only execution checkout must be the git worktree root; "
+            f"run from {root!r} rather than subdirectory {checkout!r}")
+    try:
+        return contexts.git_write_paths(root)
+    except RuntimeError as exc:
+        raise UnsupportedIntegration(f"cannot resolve git metadata write paths: {exc}") from exc
+
+
 def _launch_devin(model, prompt, checkout, attempt_id, read_only, supervised,
                   verification, artifact_path, evidence_dir, instructions_path,
-                  pin_evidence_path, runner):
+                  pin_evidence_path, runner, extra_protected_paths=()):
     _validate_prompt(prompt)
     attempt = attempt_id or "worker"
     use_sandbox = read_only and not supervised and integrations.write_sandbox_available()
@@ -551,6 +623,7 @@ def _launch_devin(model, prompt, checkout, attempt_id, read_only, supervised,
         raise UnsupportedIntegration(
             "unattended Devin read-only execution requires the verified macOS "
             "sandbox-exec checkout-write boundary; run explicitly supervised instead")
+    git_write_paths = _readonly_git_write_paths(checkout) if read_only else []
     devin_cmd = [verification.get("devin_path") or "devin"]
     runtime_pin = {"method": "devin-session-db", "status": "pending", "pin": model}
     sandbox = None
@@ -559,9 +632,11 @@ def _launch_devin(model, prompt, checkout, attempt_id, read_only, supervised,
         stdout_path = os.path.realpath(os.path.join(evidence_dir, f"{attempt}.devin-stdout.log"))
         stderr_path = os.path.realpath(os.path.join(evidence_dir, f"{attempt}.devin-stderr.log"))
         sandbox_path = os.path.realpath(os.path.join(evidence_dir, f"{attempt}.devin-sandbox.sb"))
-        protected = [stdout_path, stderr_path, instructions_path, pin_evidence_path, sandbox_path]
+        protected = ([stdout_path, stderr_path, instructions_path, pin_evidence_path, sandbox_path] +
+                     list(extra_protected_paths or ()))
         _write_pin_evidence(pin_evidence_path, "devin", model, prompt, verification, checkout, attempt)
-        sandbox = _write_sandbox_profile(sandbox_path, checkout, protected)
+        sandbox = _write_sandbox_profile(sandbox_path, checkout, protected,
+                                         denied_subpaths=git_write_paths)
         devin_cmd.extend([
             "--process-model", "in-process",
             "--permission-mode", "dangerous",
@@ -611,13 +686,14 @@ def _launch_devin(model, prompt, checkout, attempt_id, read_only, supervised,
 
 def _launch_antigravity(model, prompt, checkout, attempt_id, read_only, supervised,
                         verification, artifact_path, evidence_dir, instructions_path,
-                        pin_evidence_path, runner):
+                        pin_evidence_path, runner, extra_protected_paths=()):
     _validate_prompt(prompt)
     cli_model = verification.get("cli_model")
     if not isinstance(cli_model, str) or not cli_model:
         raise PinVerificationError(
             "Antigravity catalog verification did not resolve an exact agy CLI model slug")
     attempt = attempt_id or "worker"
+    git_write_paths = _readonly_git_write_paths(checkout) if read_only else []
     stream_path = os.path.realpath(os.path.join(evidence_dir, f"{attempt}.agy-stream.jsonl"))
     stderr_path = os.path.realpath(os.path.join(evidence_dir, f"{attempt}.agy-stderr.log"))
     settings_path = os.path.realpath(os.path.join(evidence_dir, f"{attempt}.agy-settings.json"))
@@ -628,17 +704,17 @@ def _launch_antigravity(model, prompt, checkout, attempt_id, read_only, supervis
             "unattended Antigravity read-only execution requires the verified macOS "
             "sandbox-exec checkout-write boundary; run explicitly supervised instead")
     _write_pin_evidence(pin_evidence_path, "antigravity", model, prompt, verification, checkout, attempt)
-    protected = [stream_path, stderr_path, settings_path, instructions_path, pin_evidence_path,
-                 sandbox_path]
-    sandbox = (_write_sandbox_profile(sandbox_path, checkout, protected)
+    protected = ([stream_path, stderr_path, settings_path, instructions_path, pin_evidence_path,
+                  sandbox_path] + list(extra_protected_paths or ()))
+    sandbox = (_write_sandbox_profile(sandbox_path, checkout, protected,
+                                      denied_subpaths=git_write_paths)
                if use_sandbox else None)
     settings = _write_agy_settings(
-        settings_path, checkout, artifact_path, read_only, protected)
+        settings_path, checkout, artifact_path, read_only, protected,
+        extra_deny_paths=git_write_paths)
     agy_cmd = [verification.get("agy_path") or "agy"]
     if read_only:
         agy_cmd.append("--no-server")
-    if use_sandbox:
-        agy_cmd.extend(["--mode", "auto"])
     agy_cmd.extend([
         "--model", cli_model,
         "--output-format", "stream-json",
@@ -646,8 +722,16 @@ def _launch_antigravity(model, prompt, checkout, attempt_id, read_only, supervis
         "--print=" + prompt,
     ])
     launch_cmd = ([integrations.MACOS_SANDBOX_EXEC, "-f", sandbox_path] + agy_cmd) if sandbox is not None else agy_cmd
-    shell_command = (shlex.join(launch_cmd) + " < /dev/null > " + shlex.quote(stream_path) +
-                     " 2> " + shlex.quote(stderr_path))
+    if read_only and supervised and sandbox is None:
+        # A supervised fallback must be observable. Keep the stream-json events
+        # on the focused terminal and tee the same bytes into the protected
+        # runtime-pin evidence file. stderr remains in its evidence file so it
+        # cannot corrupt the newline-delimited JSON stream.
+        shell_command = (shlex.join(launch_cmd) + " < /dev/null 2> " + shlex.quote(stderr_path) +
+                         " | tee " + shlex.quote(stream_path))
+    else:
+        shell_command = (shlex.join(launch_cmd) + " < /dev/null > " + shlex.quote(stream_path) +
+                         " 2> " + shlex.quote(stderr_path))
     runtime_pin = {
         "method": "agy-stream-json-init",
         "status": "pending",
@@ -685,7 +769,7 @@ def _launch_antigravity(model, prompt, checkout, attempt_id, read_only, supervis
 def orca_launcher(agent, model, prompt, checkout, *, attempt_id=None, read_only=False,
                   supervised=False, artifact_path=None, evidence_dir=None,
                   instructions_path=None, pin_evidence_path=None,
-                  catalog_verifier=None, runner=None):
+                  protected_paths=None, catalog_verifier=None, runner=None):
     """Launch one worker and return structured dispatch evidence.
 
     ``runner``/``catalog_verifier`` are test seams. Production callers use the
@@ -710,10 +794,12 @@ def orca_launcher(agent, model, prompt, checkout, *, attempt_id=None, read_only=
     if agent == "devin":
         return _launch_devin(model, prompt, checkout, attempt_id, read_only, supervised,
                              verification, artifact_path, evidence_dir, instructions_path,
-                             pin_evidence_path, runner)
+                             pin_evidence_path, runner,
+                             extra_protected_paths=protected_paths)
     return _launch_antigravity(model, prompt, checkout, attempt_id, read_only, supervised,
                                verification, artifact_path, evidence_dir, instructions_path,
-                               pin_evidence_path, runner)
+                               pin_evidence_path, runner,
+                               extra_protected_paths=protected_paths)
 
 
 def _audit_agy_stream(runtime, checkout, expected_pin):
@@ -735,8 +821,8 @@ def _audit_agy_stream(runtime, checkout, expected_pin):
     except OSError as exc:
         return {"method": runtime.get("method"), "status": "pending", "pin": expected_pin,
                 "stream_log": path, "reason": f"stream-json log is unreadable: {exc}"}
-    init_event = next((e for e in events if isinstance(e, dict) and e.get("event") == "init"), None)
-    if init_event is None:
+    init_events = [e for e in events if isinstance(e, dict) and e.get("event") == "init"]
+    if not init_events:
         terminal = next((e.get("result") for e in events
                          if isinstance(e, dict) and e.get("event") == "result"
                          and isinstance(e.get("result"), dict)), None)
@@ -749,32 +835,37 @@ def _audit_agy_stream(runtime, checkout, expected_pin):
         return {"method": runtime.get("method"), "status": "pending", "pin": expected_pin,
                 "stream_log": path, "reason": "stream-json init event is not yet present",
                 "malformed_events": malformed}
-    init = init_event.get("init") if isinstance(init_event.get("init"), dict) else {}
-    actual = init.get("model")
-    if not actual:
-        return {"method": runtime.get("method"), "status": "unsupported", "pin": expected_pin,
-                "stream_log": path,
-                "reason": "stream-json init does not report the overridden model"}
-    if actual != expected_pin:
-        raise PinMismatchError(
-            f"Antigravity stream used model {actual!r}, not pinned CLI slug {expected_pin!r}")
-    cwd = init.get("cwd")
-    if not cwd:
-        return {"method": runtime.get("method"), "status": "unsupported", "pin": expected_pin,
-                "stream_log": path,
-                "reason": "stream-json init does not report the working directory"}
-    if not _same_path(cwd, checkout):
-        raise PinMismatchError(
-            f"Antigravity stream ran in {cwd!r}, not the task checkout {checkout!r}")
+    verified_inits = []
+    for init_event in init_events:
+        init = init_event.get("init") if isinstance(init_event.get("init"), dict) else {}
+        actual = init.get("model")
+        if not actual:
+            return {"method": runtime.get("method"), "status": "unsupported", "pin": expected_pin,
+                    "stream_log": path,
+                    "reason": "stream-json init does not report the overridden model"}
+        if actual != expected_pin:
+            raise PinMismatchError(
+                f"Antigravity stream used model {actual!r}, not pinned CLI slug {expected_pin!r}")
+        cwd = init.get("cwd")
+        if not cwd:
+            return {"method": runtime.get("method"), "status": "unsupported", "pin": expected_pin,
+                    "stream_log": path,
+                    "reason": "stream-json init does not report the working directory"}
+        if not _same_path(cwd, checkout):
+            raise PinMismatchError(
+                f"Antigravity stream ran in {cwd!r}, not the task checkout {checkout!r}")
+        verified_inits.append((init_event, init))
+    init_event, init = verified_inits[0]
     return {
         "method": runtime.get("method"),
         "status": "verified",
         "pin": expected_pin,
-        "observed_model": actual,
+        "observed_model": init.get("model"),
         "stream_log": path,
         "conversation_id": init_event.get("conversation_id"),
-        "cwd": cwd,
+        "cwd": init.get("cwd"),
         "permission_mode": init.get("permission_mode"),
+        "init_events": len(verified_inits),
         "malformed_events": malformed,
     }
 
@@ -782,7 +873,9 @@ def _audit_agy_stream(runtime, checkout, expected_pin):
 def _verified_runtime_binding_complete(runtime, method, checkout):
     """A persisted verified marker must still identify its independent evidence."""
     if method == "devin-session-db":
-        return isinstance(runtime.get("session_id"), str) and bool(runtime["session_id"])
+        return (isinstance(runtime.get("session_id"), str) and bool(runtime["session_id"]) and
+                isinstance(runtime.get("working_directory"), str) and
+                _same_path(runtime["working_directory"], checkout))
     if method == "agy-stream-json-init":
         return (isinstance(runtime.get("stream_log"), str) and bool(runtime["stream_log"]) and
                 isinstance(runtime.get("cwd"), str) and bool(runtime["cwd"]) and
@@ -804,6 +897,11 @@ def audit_runtime_pin(agent, model, prompt, checkout, runtime, expected_pin=None
         raise PinMismatchError(
             f"runtime pin evidence is for {runtime.get('pin')!r}, not {expected_pin!r}")
     method = runtime["method"]
+    expected_method = {"devin": "devin-session-db",
+                       "antigravity": "agy-stream-json-init"}.get(agent)
+    if method != expected_method:
+        return {"status": "unsupported", "method": method,
+                "reason": f"runtime evidence method {method!r} does not belong to agent {agent!r}"}
     if runtime.get("status") == "verified":
         observed = runtime.get("observed_model")
         if observed != expected_pin:
@@ -812,6 +910,10 @@ def audit_runtime_pin(agent, model, prompt, checkout, runtime, expected_pin=None
         if method == "agy-stream-json-init" and runtime.get("cwd") and not _same_path(runtime["cwd"], checkout):
             raise PinMismatchError(
                 f"recorded Antigravity stream ran in {runtime['cwd']!r}, not the task checkout {checkout!r}")
+        if (method == "devin-session-db" and runtime.get("working_directory") and
+                not _same_path(runtime["working_directory"], checkout)):
+            raise PinMismatchError(
+                f"recorded Devin session ran in {runtime['working_directory']!r}, not the task checkout {checkout!r}")
         if _verified_runtime_binding_complete(runtime, method, checkout):
             return runtime
     if method == "devin-session-db":
@@ -876,19 +978,24 @@ def _recover_terminal_by_title(recovery, checkout, runner):
     except OSError as exc:
         raise LaunchError(f"could not execute Orca CLI: {exc}") from exc
     payload, raw = _parse_payload(out)
-    if payload is None or getattr(out, "returncode", 1) != 0 or payload.get("ok") is not True:
+    if (payload is None or not isinstance(payload, dict) or
+            getattr(out, "returncode", 1) != 0 or payload.get("ok") is not True):
         raise AmbiguousLaunch("could not reconcile the lost terminal-create receipt",
-                              recovery=recovery, receipt=payload or raw[:200])
-    terminals = payload.get("result", {}).get("terminals")
+                              recovery=recovery, receipt=payload if payload is not None else raw[:200])
+    result = payload.get("result")
+    if not isinstance(result, dict):
+        raise AmbiguousLaunch("terminal inventory response was malformed",
+                              recovery=recovery, receipt=payload)
+    terminals = result.get("terminals")
     if not isinstance(terminals, list):
         raise AmbiguousLaunch("terminal inventory response was malformed",
                               recovery=recovery, receipt=payload)
-    title_handles = _visual_title_handles(payload.get("result", {}).get("visualLayouts"), title)
+    title_handles = _visual_title_handles(result.get("visualLayouts"), title)
     matches = []
     for terminal in terminals:
         if not isinstance(terminal, dict) or terminal.get("handle") not in title_handles:
             continue
-        path = terminal.get("worktreePath")
+        path = _terminal_worktree_path(terminal)
         if not path or not _same_path(path, checkout):
             continue
         matches.append(terminal)
