@@ -5,6 +5,7 @@ import os
 import sqlite3
 import sys
 import tempfile
+import threading
 import time
 import unittest
 
@@ -92,6 +93,26 @@ class TestCapacityMigration(CapacityCase):
         rows = self.db.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
         return {r["name"] for r in rows}
 
+    def connect_concurrently(self, count=2):
+        barrier = threading.Barrier(count)
+        errors = []
+
+        def worker():
+            try:
+                barrier.wait(timeout=5)
+                db = TS.connect()
+                db.close()
+            except Exception as exc:
+                errors.append(exc)
+
+        threads = [threading.Thread(target=worker) for _ in range(count)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=10)
+        self.assertFalse(any(thread.is_alive() for thread in threads))
+        return errors
+
     def test_fresh_database_is_latest_version_with_capacity_tables(self):
         version = self.db.execute(
             "SELECT value FROM meta WHERE key='schema_version'").fetchone()["value"]
@@ -110,12 +131,13 @@ class TestCapacityMigration(CapacityCase):
         CAP.record_admission(self.db, admission)
         now = time.time()
         with self.db:
-            self.db.execute("""INSERT INTO capacity_reservations
-                (id, admission_id, task_id, attempt_id, integration, quota_group, window,
-                 reserved_fraction, exclusive, status, created_ts, updated_ts, evidence)
-                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-                ("res-1", admission["id"], tid, "att-base", "antigravity", "third-party",
-                 "5h", 0.1, 0, "active", now, now, "{}"))
+            for window in ("5h", "weekly"):
+                self.db.execute("""INSERT INTO capacity_reservations
+                    (id, admission_id, task_id, attempt_id, integration, quota_group, window,
+                     reserved_fraction, exclusive, status, created_ts, updated_ts, evidence)
+                    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    ("res-" + window, admission["id"], tid, "att-base", "antigravity",
+                     "third-party", window, 0.1, 0, "active", now, now, "{}"))
             self.db.execute("""INSERT INTO quota_observations
                 (id, integration, quota_group, window, kind, observed_ts, reset_ts,
                  evidence, created_ts)
@@ -130,7 +152,74 @@ class TestCapacityMigration(CapacityCase):
                  "pending", "{}", now, now))
         counts = [self.db.execute(f"SELECT COUNT(*) c FROM {table}").fetchone()["c"]
                   for table in ("capacity_reservations", "quota_observations", "failover_lineage")]
-        self.assertEqual(counts, [1, 1, 1])
+        self.assertEqual(counts, [2, 1, 1])
+        with self.assertRaises(sqlite3.IntegrityError):
+            with self.db:
+                self.db.execute("""INSERT INTO capacity_reservations
+                    (id, admission_id, task_id, attempt_id, integration, quota_group, window,
+                     reserved_fraction, exclusive, status, created_ts, updated_ts, evidence)
+                    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    ("res-duplicate", admission["id"], tid, "att-base", "antigravity",
+                     "third-party", "5h", 0.1, 0, "active", now, now, "{}"))
+
+    def test_reservation_bounds_and_superseded_status_are_enforced(self):
+        repo = TS.resolve_repo(self.db, self.tmp)
+        tid = TS.create_task(self.db, repo, "reserve capacity")
+        TS.record_attempt(self.db, tid, "att-reserve", "review", "review",
+                          "antigravity", "claude-opus-5-5")
+        admission = valid_admission(tid, "att-reserve")
+        CAP.record_admission(self.db, admission)
+        now = time.time()
+
+        def insert(reservation_id, window, fraction, exclusive, status="active"):
+            with self.db:
+                self.db.execute("""INSERT INTO capacity_reservations
+                    (id, admission_id, task_id, attempt_id, integration, quota_group, window,
+                     reserved_fraction, exclusive, status, created_ts, updated_ts, evidence)
+                    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    (reservation_id, admission["id"], tid, "att-reserve", "antigravity",
+                     "third-party", window, fraction, exclusive, status, now, now, "{}"))
+
+        invalid = [
+            ("zero-nonexclusive", "w-zero", 0.0, 0),
+            ("null-nonexclusive", "w-null", None, 0),
+            ("negative-nonexclusive", "w-negative", -0.1, 0),
+            ("over-window", "w-over", 1.1, 0),
+            ("invalid-exclusive-flag", "w-flag", 0.1, 2),
+        ]
+        for reservation_id, window, fraction, exclusive in invalid:
+            with self.subTest(reservation_id=reservation_id):
+                with self.assertRaises(sqlite3.IntegrityError):
+                    insert(reservation_id, window, fraction, exclusive)
+        insert("exclusive-unbounded", "w-exclusive", None, 1)
+        insert("superseded", "w-superseded", 0.1, 0, status="superseded")
+        count = self.db.execute("SELECT COUNT(*) c FROM capacity_reservations").fetchone()["c"]
+        self.assertEqual(count, 2)
+
+    def test_failover_lineage_rejects_duplicate_exhausted_attempt_and_self_replacement(self):
+        repo = TS.resolve_repo(self.db, self.tmp)
+        tid = TS.create_task(self.db, repo, "fail over review")
+        for attempt in ("att-exhausted", "att-replacement"):
+            TS.record_attempt(self.db, tid, attempt, "review", "review",
+                              "antigravity", "claude-opus-5-5")
+        now = time.time()
+
+        def insert(row_id, exhausted, replacement, index):
+            with self.db:
+                self.db.execute("""INSERT INTO failover_lineage
+                    (id, task_id, phase, role, exhausted_attempt_id, replacement_attempt_id,
+                     failover_index, status, evidence, created_ts, updated_ts)
+                    VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
+                    (row_id, tid, "review", "review", exhausted, replacement, index,
+                     "pending", "{}", now, now))
+
+        insert("fo-1", "att-exhausted", None, 1)
+        with self.assertRaises(sqlite3.IntegrityError):
+            insert("fo-duplicate", "att-exhausted", "att-replacement", 2)
+        with self.assertRaises(sqlite3.IntegrityError):
+            insert("fo-self", "att-replacement", "att-replacement", 2)
+        count = self.db.execute("SELECT COUNT(*) c FROM failover_lineage").fetchone()["c"]
+        self.assertEqual(count, 1)
 
     def test_upgrade_from_v1_preserves_in_flight_task_state(self):
         self.db.close()
@@ -233,6 +322,50 @@ class TestCapacityMigration(CapacityCase):
             "SELECT value FROM meta WHERE key='schema_version'").fetchone()["value"]
         self.assertEqual(int(version), TS.SCHEMA_VERSION)
 
+    def test_concurrent_fresh_connects_do_not_replay_schema_creation(self):
+        self.db.close()
+        fresh_root = tempfile.mkdtemp()
+        os.environ["SUBR_HOME"] = fresh_root
+        original = TS.create_schema_v1
+
+        def slow_create(db):
+            time.sleep(0.2)
+            original(db)
+
+        TS.create_schema_v1 = slow_create
+        try:
+            errors = self.connect_concurrently()
+        finally:
+            TS.create_schema_v1 = original
+        self.assertFalse(errors, [str(exc) for exc in errors])
+        self.db = TS.connect()
+        version = self.db.execute(
+            "SELECT value FROM meta WHERE key='schema_version'").fetchone()["value"]
+        self.assertEqual(int(version), TS.SCHEMA_VERSION)
+
+    def test_concurrent_v1_upgrades_do_not_replay_capacity_migration(self):
+        self.db.close()
+        legacy_root = tempfile.mkdtemp()
+        write_v1_database(legacy_root)
+        os.environ["SUBR_HOME"] = legacy_root
+        original = TS.MIGRATIONS[2]
+
+        def slow_migration(db):
+            time.sleep(0.2)
+            original(db)
+
+        TS.MIGRATIONS[2] = slow_migration
+        try:
+            errors = self.connect_concurrently()
+        finally:
+            TS.MIGRATIONS[2] = original
+        self.assertFalse(errors, [str(exc) for exc in errors])
+        self.db = TS.connect()
+        version = self.db.execute(
+            "SELECT value FROM meta WHERE key='schema_version'").fetchone()["value"]
+        self.assertEqual(int(version), TS.SCHEMA_VERSION)
+        self.assertEqual(TS.get_task(self.db, "task-live")["state"], "implementing")
+
 
 def valid_admission(task_id, attempt_id):
     return {
@@ -259,7 +392,7 @@ def valid_admission(task_id, attempt_id):
             "output_reserve_tokens": 4096,
             "cost_class": "small",
             "quota_conversion": "unknown",
-            "estimated_quota_fraction": 0.1,
+            "estimated_quota_fractions": {"5h": 0.1, "weekly": 0.02},
             "weights": {"input_token": 1.0, "output_token": 1.0},
         },
         "alternatives": [{
@@ -310,17 +443,26 @@ class TestCapacityAdmission(CapacityCase):
         add("version below one", lambda r: r.update(version=0))
         add("empty windows", lambda r: r.update(windows={}))
         add("fraction above one", lambda r: r["windows"]["5h"].update(remaining_fraction=1.1))
+        add("huge integer fraction", lambda r: r["windows"]["5h"].update(remaining_fraction=10**400))
         add("negative probe timestamp", lambda r: r.update(probe_ts=-1))
         add("negative instruction tokens", lambda r: r["cost_estimate"].update(instruction_tokens=-1))
-        add("unknown conversion above cap", lambda r: r["cost_estimate"].update(estimated_quota_fraction=0.26))
+        add("unknown conversion above cap", lambda r: r["cost_estimate"].update(
+            estimated_quota_fractions={"5h": 0.26, "weekly": 0.02}))
         add("known conversion without fraction", lambda r: r["cost_estimate"].update(
-            quota_conversion="known", estimated_quota_fraction=None))
+            quota_conversion="known", estimated_quota_fractions={"5h": None, "weekly": 0.02}))
+        add("fraction missing admitted window", lambda r: r["cost_estimate"].update(
+            estimated_quota_fractions={"5h": 0.1}))
+        add("fraction for unadmitted window", lambda r: r["cost_estimate"].update(
+            estimated_quota_fractions={"5h": 0.1, "weekly": 0.02, "monthly": 0.01}))
         add("bad fingerprint", lambda r: r.update(instruction_fingerprint="not-a-sha256"))
         add("non-serializable window evidence", lambda r: r["windows"]["5h"].update(extra=object()))
         add("nan nested window evidence", lambda r: r["windows"]["5h"].update(extra=float("nan")))
         add("non-string nested window key", lambda r: r["windows"]["5h"].update({1: "bad"}))
         add("non-string blocker", lambda r: r.update(blockers=[{"reason": "bad"}]))
+        add("final admission with blocker", lambda r: r.update(blockers=["5h exhausted"]))
+        add("rejected admission without blocker", lambda r: r.update(status="rejected"))
         add("alternative missing reason", lambda r: r["alternatives"][0].pop("rejected_reason"))
+        add("alternative null agent", lambda r: r["alternatives"][0].update(agent=None))
         add("unknown top-level key", lambda r: r.update(unexpected=True))
         add("non-string top-level key", lambda r: r.update({1: True}))
         add("bad status", lambda r: r.update(status="launched"))
@@ -333,10 +475,29 @@ class TestCapacityAdmission(CapacityCase):
 
     def test_known_conversion_may_exceed_one_window_without_being_malformed(self):
         record = valid_admission(self.tid, "att-review")
-        record["cost_estimate"].update(quota_conversion="known", estimated_quota_fraction=1.4)
+        fractions = {"5h": 1.4, "weekly": 0.3}
+        record["cost_estimate"].update(quota_conversion="known",
+                                       estimated_quota_fractions=fractions)
         CAP.record_admission(self.db, record)
         stored = CAP.get_admission(self.db, record["id"])
-        self.assertEqual(stored["cost_estimate"]["estimated_quota_fraction"], 1.4)
+        self.assertEqual(stored["cost_estimate"]["estimated_quota_fractions"], fractions)
+
+    def test_unknown_conversion_may_leave_windows_unbounded_for_group_exclusive_handling(self):
+        record = valid_admission(self.tid, "att-review")
+        fractions = {"5h": None, "weekly": None}
+        record["cost_estimate"]["estimated_quota_fractions"] = fractions
+        CAP.record_admission(self.db, record)
+        stored = CAP.get_admission(self.db, record["id"])
+        self.assertEqual(stored["cost_estimate"]["estimated_quota_fractions"], fractions)
+
+    def test_alternatives_may_record_unmapped_family_or_group_as_null(self):
+        record = valid_admission(self.tid, "att-review")
+        record["alternatives"][0].update(family=None, quota_group=None,
+                                         rejected_reason="model has no resolvable quota group")
+        CAP.record_admission(self.db, record)
+        stored = CAP.get_admission(self.db, record["id"])
+        self.assertIsNone(stored["alternatives"][0]["family"])
+        self.assertIsNone(stored["alternatives"][0]["quota_group"])
 
     def test_unbound_and_mismatched_records_fail_closed(self):
         cases = []
@@ -371,6 +532,45 @@ class TestCapacityAdmission(CapacityCase):
             CAP.record_admission(self.db, duplicate)
         self.assertEqual(self.admission_count(), 1)
 
+    def test_record_admission_preserves_outer_transaction_ownership(self):
+        record = valid_admission(self.tid, "att-review")
+        self.db.execute("BEGIN IMMEDIATE")
+        CAP.record_admission(self.db, record)
+        self.assertTrue(self.db.in_transaction)
+        self.db.rollback()
+        self.assertEqual(self.admission_count(), 0)
+        CAP.record_admission(self.db, record)
+        self.assertFalse(self.db.in_transaction)
+        self.assertEqual(self.admission_count(), 1)
+
+    def test_single_final_admission_and_deferred_supersession_fk_are_enforced(self):
+        record = valid_admission(self.tid, "att-review")
+        CAP.record_admission(self.db, record)
+        second = copy.deepcopy(record)
+        second.update(id="adm-test-2", version=2)
+        with self.assertRaises(CAP.CapacityValidationError):
+            CAP.record_admission(self.db, second)
+        self.assertEqual(self.admission_count(), 1)
+
+        with self.assertRaises(sqlite3.IntegrityError):
+            with self.db:
+                self.db.execute("UPDATE capacity_admissions SET superseded_by=? WHERE id=?",
+                                (record["id"], record["id"]))
+        with self.assertRaises(sqlite3.IntegrityError):
+            with self.db:
+                self.db.execute(
+                    "UPDATE capacity_admissions SET status='superseded', superseded_by=? WHERE id=?",
+                    ("adm-missing", record["id"]))
+
+        with self.db:
+            self.db.execute(
+                "UPDATE capacity_admissions SET status='superseded', superseded_by=? WHERE id=?",
+                (second["id"], record["id"]))
+            CAP.record_admission(self.db, second)
+        rows = CAP.admissions_for_attempt(self.db, "att-review")
+        self.assertEqual([row["status"] for row in rows], ["superseded", "final"])
+        self.assertEqual(rows[0]["superseded_by"], second["id"])
+
 
 class TestCapacityPolicy(unittest.TestCase):
     def load(self, capacity=None):
@@ -399,10 +599,16 @@ class TestCapacityPolicy(unittest.TestCase):
         self.assertEqual(cap["artifact_settling_grace_seconds"], 30)
         self.assertEqual(P.validate_policy(pol), [])
 
+    def test_unknown_conversion_fraction_mapping_is_copied(self):
+        raw = {"5h": 0.1}
+        pol = self.load({"unknown_conversion_fractions": raw})
+        pol["capacity"]["unknown_conversion_fractions"]["5h"] = 0.2
+        self.assertEqual(raw["5h"], 0.1)
+
     def test_out_of_range_scalar_values_fail_validation(self):
         cases = [
             ("quota_freshness_seconds", -1), ("quota_freshness_seconds", 121),
-            ("quota_freshness_seconds", True),
+            ("quota_freshness_seconds", 10**400), ("quota_freshness_seconds", True),
             ("probe_timeout_seconds", 0), ("probe_timeout_seconds", 31),
             ("failover_count", -1), ("failover_count", 4), ("failover_count", 1.5),
             ("artifact_settling_grace_seconds", 0), ("artifact_settling_grace_seconds", 301),

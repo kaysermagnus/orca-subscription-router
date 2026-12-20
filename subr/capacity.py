@@ -26,7 +26,7 @@ ADMISSION_KEYS = {
 REQUIRED_ADMISSION_KEYS = set(ADMISSION_KEYS)
 COST_ESTIMATE_KEYS = {
     "instruction_tokens", "context_tokens", "diff_tokens", "output_reserve_tokens",
-    "cost_class", "quota_conversion", "estimated_quota_fraction", "weights",
+    "cost_class", "quota_conversion", "estimated_quota_fractions", "weights",
 }
 REQUIRED_COST_KEYS = set(COST_ESTIMATE_KEYS)
 ALTERNATIVE_KEYS = {
@@ -48,8 +48,12 @@ def _nonempty_str(value):
 
 
 def _finite_number(value):
-    return (isinstance(value, (int, float)) and not isinstance(value, bool)
-            and math.isfinite(value))
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    try:
+        return math.isfinite(value)
+    except OverflowError:
+        return False
 
 
 def _nonnegative_int(value):
@@ -60,7 +64,7 @@ def _jsonable(value):
     if value is None or isinstance(value, (str, bool)):
         return True
     if isinstance(value, (int, float)) and not isinstance(value, bool):
-        return math.isfinite(value)
+        return isinstance(value, int) or math.isfinite(value)
     if isinstance(value, list):
         return all(_jsonable(item) for item in value)
     if isinstance(value, dict):
@@ -105,7 +109,32 @@ def _validate_weights(weights, prefix):
     return problems
 
 
-def _validate_cost_estimate(cost):
+def _validate_quota_fractions(fractions, conversion, window_names):
+    if not isinstance(fractions, dict) or not fractions:
+        return ["cost_estimate.estimated_quota_fractions must be a non-empty object keyed by window name"]
+    problems = []
+    for name, fraction in fractions.items():
+        if not _nonempty_str(name):
+            problems.append("cost_estimate.estimated_quota_fractions keys must be non-empty window names")
+        elif window_names is not None and name not in window_names:
+            problems.append(f"cost_estimate.estimated_quota_fractions.{name} is not an admitted window")
+        if conversion == "known":
+            if not _finite_number(fraction) or fraction <= 0:
+                problems.append(
+                    f"cost_estimate.estimated_quota_fractions.{name} must be positive for known conversion")
+        elif conversion == "unknown" and fraction is not None:
+            if not _finite_number(fraction) or not 0 < fraction <= MAX_UNKNOWN_CONVERSION_FRACTION:
+                problems.append(
+                    f"cost_estimate.estimated_quota_fractions.{name} for unknown conversion must be null or in (0, {MAX_UNKNOWN_CONVERSION_FRACTION}]")
+    if window_names is not None:
+        missing = sorted(window_names - set(fractions), key=str)
+        if missing:
+            problems.append("cost_estimate.estimated_quota_fractions missing windows: "
+                            + ", ".join(map(str, missing)))
+    return problems
+
+
+def _validate_cost_estimate(cost, window_names=None):
     if not isinstance(cost, dict):
         return ["cost_estimate must be an object"]
     problems = []
@@ -123,13 +152,9 @@ def _validate_cost_estimate(cost):
     conversion = cost.get("quota_conversion")
     if conversion not in QUOTA_CONVERSIONS:
         problems.append("cost_estimate.quota_conversion must be known or unknown")
-    fraction = cost.get("estimated_quota_fraction")
-    if conversion == "known":
-        if not _finite_number(fraction) or fraction <= 0:
-            problems.append("cost_estimate.estimated_quota_fraction must be positive for known conversion")
-    elif conversion == "unknown" and fraction is not None:
-        if not _finite_number(fraction) or not 0 < fraction <= MAX_UNKNOWN_CONVERSION_FRACTION:
-            problems.append("cost_estimate.estimated_quota_fraction for unknown conversion must be in (0, 0.25]")
+    if "estimated_quota_fractions" in cost:
+        problems.extend(_validate_quota_fractions(
+            cost["estimated_quota_fractions"], conversion, window_names))
     if "weights" in cost:
         problems.extend(_validate_weights(cost["weights"], "cost_estimate.weights"))
     return problems
@@ -151,7 +176,11 @@ def _validate_alternatives(alternatives):
         if missing:
             problems.append(f"{prefix} is missing keys: " + ", ".join(missing))
         for key in sorted(ALTERNATIVE_KEYS & set(alternative)):
-            if not _nonempty_str(alternative[key]):
+            value = alternative[key]
+            if key in ("family", "quota_group"):
+                if value is not None and not _nonempty_str(value):
+                    problems.append(f"{prefix}.{key} must be null or a non-empty string")
+            elif not _nonempty_str(value):
                 problems.append(f"{prefix}.{key} must be a non-empty string")
     return problems
 
@@ -178,12 +207,15 @@ def validate_admission(record):
     probe_ts = record.get("probe_ts")
     if not _finite_number(probe_ts) or probe_ts <= 0:
         problems.append("probe_ts must be a positive finite number")
+    window_names = None
+    if isinstance(record.get("windows"), dict) and record["windows"]:
+        window_names = set(record["windows"])
     if "windows" in record:
         problems.extend(_validate_windows(record["windows"]))
         if not _jsonable(record["windows"]):
             problems.append("windows must be JSON serializable")
     if "cost_estimate" in record:
-        problems.extend(_validate_cost_estimate(record["cost_estimate"]))
+        problems.extend(_validate_cost_estimate(record["cost_estimate"], window_names))
         if not _jsonable(record["cost_estimate"]):
             problems.append("cost_estimate must be JSON serializable")
     if "alternatives" in record:
@@ -191,13 +223,20 @@ def validate_admission(record):
         if not _jsonable(record["alternatives"]):
             problems.append("alternatives must be JSON serializable")
     blockers = record.get("blockers")
-    if not isinstance(blockers, list) or any(not _nonempty_str(b) for b in blockers):
+    valid_blockers = (isinstance(blockers, list)
+                      and all(_nonempty_str(b) for b in blockers))
+    if not valid_blockers:
         problems.append("blockers must be a list of non-empty strings")
     fingerprint = record.get("instruction_fingerprint")
     if not isinstance(fingerprint, str) or not FINGERPRINT_RE.fullmatch(fingerprint):
         problems.append("instruction_fingerprint must be a lowercase sha256 hex digest")
-    if record.get("status") not in ADMISSION_STATUSES:
+    status = record.get("status")
+    if status not in ADMISSION_STATUSES:
         problems.append("status must be provisional, final, superseded or rejected")
+    elif valid_blockers and status == "final" and blockers:
+        problems.append("final admissions cannot have blockers")
+    elif valid_blockers and status == "rejected" and not blockers:
+        problems.append("rejected admissions must record at least one blocker")
     return problems
 
 
@@ -223,32 +262,45 @@ def _binding_problems(db, record):
     return problems
 
 
-def record_admission(db, record):
-    """Validate and persist one capacity-admission version atomically."""
+def _record_admission(db, record):
     problems = validate_admission(record)
     if not problems:
         problems = _binding_problems(db, record)
     if problems:
         raise CapacityValidationError(problems)
     try:
-        with db:
-            db.execute("""INSERT INTO capacity_admissions
-                (id, lineage_id, version, task_id, attempt_id, role, agent, model,
-                 family, integration, quota_group, windows, probe_ts, cost_estimate,
-                 alternatives, blockers, instruction_fingerprint, status, created_ts,
-                 superseded_by)
-                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-                (record["id"], record["lineage_id"], record["version"], record["task_id"],
-                 record["attempt_id"], record["role"], record["agent"], record["model"],
-                 record["family"], record["integration"], record["quota_group"],
-                 _canonical_json(record["windows"]), record["probe_ts"],
-                 _canonical_json(record["cost_estimate"]),
-                 _canonical_json(record["alternatives"]),
-                 _canonical_json(record["blockers"]),
-                 record["instruction_fingerprint"], record["status"], time.time(), None))
+        db.execute("""INSERT INTO capacity_admissions
+            (id, lineage_id, version, task_id, attempt_id, role, agent, model,
+             family, integration, quota_group, windows, probe_ts, cost_estimate,
+             alternatives, blockers, instruction_fingerprint, status, created_ts,
+             superseded_by)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (record["id"], record["lineage_id"], record["version"], record["task_id"],
+             record["attempt_id"], record["role"], record["agent"], record["model"],
+             record["family"], record["integration"], record["quota_group"],
+             _canonical_json(record["windows"]), record["probe_ts"],
+             _canonical_json(record["cost_estimate"]),
+             _canonical_json(record["alternatives"]),
+             _canonical_json(record["blockers"]),
+             record["instruction_fingerprint"], record["status"], time.time(), None))
     except sqlite3.IntegrityError as exc:
         raise CapacityValidationError([f"persistence rejected the admission: {exc}"]) from exc
     return record["id"]
+
+
+def record_admission(db, record):
+    """Validate and persist one capacity-admission version atomically."""
+    if db.in_transaction:
+        return _record_admission(db, record)
+    try:
+        db.execute("BEGIN IMMEDIATE")
+        result = _record_admission(db, record)
+        db.commit()
+        return result
+    except Exception:
+        if db.in_transaction:
+            db.rollback()
+        raise
 
 
 def _decode_admission(row):

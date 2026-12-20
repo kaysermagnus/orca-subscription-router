@@ -54,7 +54,10 @@ def load_capacity_policy(raw):
         cap["cost_weights"] = dict(DEFAULT_COST_WEIGHTS)
     elif isinstance(cap["cost_weights"], dict):
         cap["cost_weights"] = {**DEFAULT_COST_WEIGHTS, **cap["cost_weights"]}
-    cap.setdefault("unknown_conversion_fractions", {})
+    if "unknown_conversion_fractions" not in cap:
+        cap["unknown_conversion_fractions"] = {}
+    elif isinstance(cap["unknown_conversion_fractions"], dict):
+        cap["unknown_conversion_fractions"] = dict(cap["unknown_conversion_fractions"])
     if "review_conservation" not in cap:
         cap["review_conservation"] = dict(DEFAULT_REVIEW_CONSERVATION)
     elif isinstance(cap["review_conservation"], dict):
@@ -64,8 +67,12 @@ def load_capacity_policy(raw):
 
 
 def _finite_number(value):
-    return (isinstance(value, (int, float)) and not isinstance(value, bool)
-            and math.isfinite(value))
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    try:
+        return math.isfinite(value)
+    except OverflowError:
+        return False
 
 
 def validate_capacity_policy(capacity):

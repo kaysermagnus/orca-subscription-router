@@ -40,16 +40,26 @@ def db_path():
 
 
 def connect():
-    db = sqlite3.connect(db_path(), timeout=10)
-    db.row_factory = sqlite3.Row
-    db.execute("PRAGMA journal_mode=WAL")
-    db.execute("PRAGMA foreign_keys=ON")
-    try:
-        migrate(db)
-    except Exception:
-        db.close()
-        raise
-    return db
+    deadline = time.monotonic() + 10
+    while True:
+        db = sqlite3.connect(db_path(), timeout=10)
+        db.row_factory = sqlite3.Row
+        try:
+            db.execute("PRAGMA journal_mode=WAL")
+            db.execute("PRAGMA foreign_keys=ON")
+            migrate(db)
+        except sqlite3.OperationalError as exc:
+            db.close()
+            locked = getattr(exc, "sqlite_errorcode", None) in (
+                sqlite3.SQLITE_BUSY, getattr(sqlite3, "SQLITE_BUSY_SNAPSHOT", -1))
+            if locked and time.monotonic() < deadline:
+                time.sleep(0.05)
+                continue
+            raise
+        except Exception:
+            db.close()
+            raise
+        return db
 
 
 def create_schema_v1(db):
@@ -108,10 +118,17 @@ def migrate_1_to_2(db):
         created_ts REAL NOT NULL,
         superseded_by TEXT,
         UNIQUE (lineage_id, version),
+        CHECK (superseded_by IS NULL OR superseded_by != id),
         FOREIGN KEY (task_id) REFERENCES tasks(id),
-        FOREIGN KEY (attempt_id) REFERENCES attempts(id))""")
+        FOREIGN KEY (attempt_id) REFERENCES attempts(id),
+        FOREIGN KEY (superseded_by) REFERENCES capacity_admissions(id)
+            DEFERRABLE INITIALLY DEFERRED)""")
     db.execute("""CREATE INDEX capacity_admissions_attempt_idx
-        ON capacity_admissions (task_id, attempt_id, lineage_id, version)""")
+        ON capacity_admissions (attempt_id, lineage_id, version)""")
+    db.execute("""CREATE UNIQUE INDEX capacity_admissions_final_attempt_idx
+        ON capacity_admissions (attempt_id) WHERE status='final'""")
+    db.execute("""CREATE UNIQUE INDEX capacity_admissions_final_lineage_idx
+        ON capacity_admissions (lineage_id) WHERE status='final'""")
     db.execute("""CREATE TABLE capacity_reservations (
         id TEXT PRIMARY KEY,
         admission_id TEXT NOT NULL,
@@ -121,12 +138,14 @@ def migrate_1_to_2(db):
         quota_group TEXT NOT NULL,
         window TEXT NOT NULL,
         reserved_fraction REAL,
-        exclusive INTEGER NOT NULL DEFAULT 0,
-        status TEXT NOT NULL CHECK (status IN ('active','reconciled','released','human-resolved')),
+        exclusive INTEGER NOT NULL DEFAULT 0 CHECK (exclusive IN (0, 1)),
+        status TEXT NOT NULL CHECK (status IN ('active','reconciled','released','human-resolved','superseded')),
         created_ts REAL NOT NULL,
         updated_ts REAL NOT NULL,
         evidence TEXT NOT NULL DEFAULT '{}',
         resolution TEXT,
+        CHECK (reserved_fraction IS NULL OR (reserved_fraction > 0 AND reserved_fraction <= 1)),
+        CHECK (exclusive = 1 OR reserved_fraction IS NOT NULL),
         UNIQUE (integration, quota_group, window, attempt_id),
         FOREIGN KEY (admission_id) REFERENCES capacity_admissions(id),
         FOREIGN KEY (task_id) REFERENCES tasks(id),
@@ -158,12 +177,12 @@ def migrate_1_to_2(db):
         created_ts REAL NOT NULL,
         updated_ts REAL NOT NULL,
         UNIQUE (task_id, phase, failover_index),
+        UNIQUE (exhausted_attempt_id),
         UNIQUE (replacement_attempt_id),
+        CHECK (replacement_attempt_id IS NULL OR replacement_attempt_id != exhausted_attempt_id),
         FOREIGN KEY (task_id) REFERENCES tasks(id),
         FOREIGN KEY (exhausted_attempt_id) REFERENCES attempts(id),
         FOREIGN KEY (replacement_attempt_id) REFERENCES attempts(id))""")
-    db.execute("""CREATE INDEX failover_lineage_task_idx
-        ON failover_lineage (task_id, phase, failover_index)""")
 
 
 MIGRATIONS = {
@@ -184,33 +203,47 @@ def schema_write(db, write):
         raise RuntimeError("schema migration cannot run inside an outer transaction")
     try:
         db.execute("BEGIN IMMEDIATE")
-        write(db)
+        result = write(db)
         db.commit()
+        return result
     except Exception:
         if db.in_transaction:
             db.rollback()
         raise
 
 
-def migrate(db):
+def _migration_step(db):
+    """Apply at most one schema step after re-reading state inside the write lock."""
     row = db.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='meta'").fetchone()
     if row is None:
-        schema_write(db, create_schema_v1)
+        create_schema_v1(db)
+        return "created"
     version = schema_version(db)
-    while version < SCHEMA_VERSION:
-        migration = MIGRATIONS.get(version + 1)
-        if migration is None:
-            raise RuntimeError(f"unsupported schema version {version}; migration chain missing")
-
-        def write(inner, migration=migration, next_version=version + 1):
-            migration(inner)
-            inner.execute("UPDATE meta SET value=? WHERE key='schema_version'",
-                          (str(next_version),))
-
-        schema_write(db, write)
-        version = schema_version(db)
-    if version != SCHEMA_VERSION:
+    if version == SCHEMA_VERSION:
+        return "current"
+    if version > SCHEMA_VERSION:
+        raise RuntimeError(f"unsupported schema version {version}")
+    migration = MIGRATIONS.get(version + 1)
+    if migration is None:
         raise RuntimeError(f"unsupported schema version {version}; migration chain missing")
+    migration(db)
+    db.execute("UPDATE meta SET value=? WHERE key='schema_version'",
+               (str(version + 1),))
+    return "migrated"
+
+
+def migrate(db):
+    row = db.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='meta'").fetchone()
+    if row is not None:
+        version = schema_version(db)
+        if version == SCHEMA_VERSION:
+            return
+        if version > SCHEMA_VERSION:
+            raise RuntimeError(f"unsupported schema version {version}")
+    while True:
+        outcome = schema_write(db, _migration_step)
+        if outcome == "current":
+            return
 
 # --- repository identity ------------------------------------------------------
 
