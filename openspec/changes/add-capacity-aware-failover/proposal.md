@@ -13,11 +13,12 @@ repeated reviews can reread more context than necessary.
 ## What Changes
 
 - Require capacity admission evidence for every coordinator-initiated worker launch
-  that can consume subscription or hosted frontier capacity, including review,
-  escalation and other auxiliary launches.
+  that can consume metered subscription or hosted frontier capacity, including
+  review, escalation and other auxiliary launches.
 - Treat provider quota as shared-group, volatile evidence: refresh it close to
-  launch, exclude every model in an exhausted group, and let a high-confidence
-  provider exhaustion error override stale positive probe evidence.
+  launch, serialize or reserve concurrent admission against shared windows,
+  exclude every model in an exhausted group, and let a high-confidence provider
+  exhaustion error override stale positive probe evidence.
 - Reconcile terminal worker outcomes independently of result artifacts so a dead
   worker never leaves a task waiting forever and never triggers a blind duplicate.
 - Classify provider quota exhaustion separately from implementation failure, avoid

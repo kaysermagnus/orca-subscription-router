@@ -1,12 +1,13 @@
 ## ADDED Requirements
 
 ### Requirement: Capacity-governed launch admission
-Every coordinator-initiated worker launch that can consume subscription or hosted
-frontier capacity SHALL use the inventory/eligibility admission path before launch,
-including auxiliary review, escalation and diagnosis. Admission evidence SHALL be
-persisted before launch and bound to the attempt, role, model, family,
-integration, quota evidence, cost estimate, alternatives and blockers. Production
-metered launches without valid admission SHALL fail closed.
+Every coordinator-initiated worker launch that can consume metered subscription
+or hosted frontier capacity SHALL use the inventory/eligibility admission path
+before launch, including auxiliary review, escalation and diagnosis. Admission
+evidence SHALL be persisted before launch and bound to the attempt, role, model,
+family, integration, quota evidence, cost estimate, alternatives, blockers and
+instruction fingerprint. Production metered launches without valid admission
+SHALL fail closed.
 
 #### Scenario: Auxiliary review bypasses selection
 - **WHEN** a coordinator helper attempts to launch an independent review directly through the low-level launcher without a prior admission record
@@ -20,8 +21,9 @@ metered launches without valid admission SHALL fail closed.
 Hosted frontier admission SHALL resolve the exact shared provider quota group and
 use the lowest remaining fraction across applicable windows. Quota SHALL be
 refreshed within a bounded interval immediately before launch, after expensive
-prompt assembly. Missing, malformed or unavailable data is unverifiable capacity,
-never unlimited. An exhausted group window excludes every model in that group.
+prompt assembly. Missing, malformed, unavailable or unmapped data is
+unverifiable capacity, never unlimited or a model-scoped fallback. An exhausted
+group window excludes every model in that group.
 
 #### Scenario: Shared third-party group exhausted
 - **WHEN** Claude and GPT models hosted by Antigravity share a quota group whose five-hour window is exhausted but Gemini uses a separate group with eligible headroom
@@ -31,17 +33,25 @@ never unlimited. An exhausted group window excludes every model in that group.
 - **WHEN** the provider quota probe is unavailable or returns malformed data at admission time
 - **THEN** the coordinator reselects another verifiable candidate or defers rather than assuming capacity exists
 
+#### Scenario: Model group mapping unavailable
+- **WHEN** a configured model lacks a resolvable shared quota-group binding
+- **THEN** it is excluded or deferred rather than admitted as its own group
+
 #### Scenario: Stale positive probe
 - **WHEN** quota was probed before a large diff was assembled and the freshness interval elapsed before launch
 - **THEN** the coordinator probes again and recomputes admission instead of relying on the stale snapshot
 
+#### Scenario: Preview probes remain memory-only
+- **WHEN** `subr plan` reads or probes shared-quota evidence without launching a worker
+- **THEN** it does not persist admission, quarantine, usage or ledger mutations
+
 ### Requirement: Cost-aware admission estimate
 Before admission the coordinator SHALL estimate and record capacity cost class
 from instructions, included context or diff size, output reserve, role and
-optional provider cost weights. Estimates are evidence, not exact billing. Large
-noncritical frontier work SHALL NOT use critical-only or opt-in capacity without
-explicit approval. Unknown quota conversion SHALL be disclosed and handled
-conservatively.
+optional provider cost weights. Estimates are evidence, not exact billing, and
+SHALL feed eligibility/shortfall decisions. Large noncritical frontier work
+SHALL NOT use critical-only or opt-in capacity without explicit approval.
+Unknown quota conversion SHALL be disclosed and handled conservatively.
 
 #### Scenario: Large review in near-exhausted band
 - **WHEN** a full architectural review is estimated as large and the only eligible frontier group is in the opt-in band
@@ -51,12 +61,33 @@ conservatively.
 - **WHEN** token counts are measurable but the provider does not expose how they convert to quota consumption
 - **THEN** the admission record preserves the token estimate and marks quota conversion as unknown rather than claiming a proven fit
 
+### Requirement: Serialized capacity admission
+Capacity admission for the same integration, quota group and window SHALL
+serialize admit-and-launch or reserve estimated cost until launch outcome is
+known, preventing concurrent coordinators from spending the same headroom
+twice. Reservations SHALL be bounded, attempt-scoped and released or reconciled
+when launches terminate. Stale or malformed reservations SHALL fail closed or
+expire under validated policy.
+
+#### Scenario: Concurrent same-group admissions
+- **WHEN** two tasks concurrently seek frontier launches from the same near-empty shared group and window
+- **THEN** the second admission is serialized behind or charged against the first reservation and reselects or defers if insufficient headroom remains
+
+#### Scenario: Terminated launch reconciles reservation
+- **WHEN** a launch using reserved estimated capacity reaches a terminal outcome
+- **THEN** the reservation is released or replaced by actual usage evidence exactly once before later admission
+
+#### Scenario: Crash during admission
+- **WHEN** the coordinator crashes after persisting a reservation but before launch outcome is known
+- **THEN** the stale reservation is visible, bounded and reconciled or expired under validated policy rather than silently disappearing or blocking forever
+
 ### Requirement: Terminal outcome reconciliation
 Each integration SHALL normalize terminal outcomes as running, succeeded,
 failed, capacity-exhausted or ambiguous, with usage evidence when available. The
 coordinator SHALL reconcile this independently of result artifacts. Terminal
 completion or failure without a valid artifact SHALL NOT remain pending
-indefinitely. Ambiguous termination SHALL NOT trigger replacement.
+indefinitely. Ambiguous termination SHALL NOT trigger replacement. The
+artifact-settling grace period SHALL be bounded, configurable and validated.
 
 #### Scenario: Stream error after a verified init
 - **WHEN** an Antigravity stream verifies the pinned model and then ends with an ERROR result before any result artifact exists
@@ -64,7 +95,7 @@ indefinitely. Ambiguous termination SHALL NOT trigger replacement.
 
 #### Scenario: Successful process without artifact
 - **WHEN** terminal evidence proves a worker exited successfully but no valid result artifact appears after the artifact-settling grace period
-- **THEN** the attempt is closed as missing completion evidence and the task follows the missing-evidence recovery path instead of waiting forever
+- **THEN** the attempt is closed as missing completion evidence, the task blocks for reconciliation or human review instead of waiting forever, and no replacement launches merely because the process exited
 
 #### Scenario: Worker still active
 - **WHEN** terminal evidence shows the worker is still running and no artifact exists
@@ -75,12 +106,13 @@ indefinitely. Ambiguous termination SHALL NOT trigger replacement.
 - **THEN** the attempt remains launch-ambiguous or blocked for reconciliation and no replacement worker is launched
 
 ### Requirement: High-confidence exhaustion classification
-High-confidence structured or tightly patterned provider errors such as
-`RESOURCE_EXHAUSTED`, HTTP 429 or explicit usage-limit messages SHALL be
-classified as capacity exhaustion, preserving available provider, model, group,
-window and reset evidence. This outcome SHALL NOT increment correction or
-failure-signature counters. The affected shared group SHALL remain excluded
-until reset passes or fresh authoritative evidence shows capacity.
+High-confidence structured or tightly patterned provider errors SHALL be
+classified as capacity exhaustion when they contain `RESOURCE_EXHAUSTED` or
+explicit usage-limit/quota evidence. Bare HTTP 429 is transient/generic.
+Preserve available provider, model, group, window and reset evidence. This
+outcome SHALL NOT increment correction or failure-signature counters. The
+affected shared group SHALL remain excluded until reset passes or a later
+authoritative probe shows capacity.
 
 #### Scenario: Resource exhausted after launch
 - **WHEN** an Antigravity stream contains a terminal `RESOURCE_EXHAUSTED` usage-limit error for a Claude-family model
@@ -101,9 +133,10 @@ until reset passes or fresh authoritative evidence shows capacity.
 ### Requirement: Safe capacity failover
 Confirmed capacity exhaustion SHALL close the attempt distinctly and trigger
 fresh admission for an eligible replacement or deferral. Replacement SHALL use a
-new attempt, remain bounded, exclude the exhausted group and not weaken safety
-or independence. Automatic restart requires authoritative proof of no mutating
-action, externally visible effect or checkout change; otherwise use checkpointed
+new attempt, remain bounded per task/phase, exclude the exhausted group and not
+weaken safety or independence. Failover lineage/count SHALL survive resume.
+Automatic restart requires authoritative proof of no mutating action,
+externally visible effect or checkout change; otherwise use checkpointed
 handoff or human review.
 
 #### Scenario: Read-only review fails before effect
@@ -126,12 +159,21 @@ handoff or human review.
 - **WHEN** successive replacement candidates also fail for capacity reasons beyond the configured bounded failover count
 - **THEN** the task defers or waits for user input rather than continuously consuming more quota
 
+#### Scenario: Resume during a failover chain
+- **WHEN** the coordinator crashes or resumes after one or more capacity failovers for the same task and phase
+- **THEN** persisted failover lineage preserves the bounded count across resume instead of resetting it
+
+#### Scenario: Lost receipt remains ambiguous
+- **WHEN** a launch receipt is lost or malformed and host evidence cannot prove exactly one matching worker reached unambiguous terminal capacity exhaustion
+- **THEN** receipt recovery remains ambiguous and no failover replacement is launched
+
 ### Requirement: Failed-attempt usage accounting
-The coordinator SHALL persist provider usage evidence for successful and failed
-attempts when available, deduplicated by attempt and provider conversation or
-session. Raw counters SHALL be preserved separately from normalized estimates.
-Unknown provider quota conversion SHALL remain unconverted evidence rather than
-zero cost.
+Provider usage evidence SHALL be persisted for successful and failed attempts
+when available. Reapplying identical terminal evidence SHALL be a no-op, and
+terminal cumulative counters SHALL supersede partial observations for the same
+attempt/session. Raw counters SHALL be preserved separately from normalized
+estimates. Understood units SHALL update the ledger used for window admission;
+unknown conversion SHALL remain unconverted evidence rather than zero cost.
 
 #### Scenario: Failed review still consumed capacity
 - **WHEN** a review stream ends in capacity exhaustion after reporting input, output and total token usage
@@ -141,21 +183,34 @@ zero cost.
 - **WHEN** reconciliation runs again for the same terminal attempt
 - **THEN** usage is not appended a second time
 
+#### Scenario: Failed manual-evidence attempt affects admission
+- **WHEN** a failed metered worker on a manual-evidence subscription reports measurable token usage
+- **THEN** one normalized ledger event is recorded and subsequent admission sees the reduced remaining capacity
+
+#### Scenario: Partial usage before terminal cumulative usage
+- **WHEN** init or partial stream usage is observed before terminal cumulative usage for the same attempt/session
+- **THEN** normalized accounting uses the terminal cumulative counters and does not add the partial observations separately
+
 ### Requirement: Frontier review conservation
-Independent review SHALL use the smallest scope that still satisfies its
-assurance floor: full architectural, focused delta or lower-cost independent
-review. Prior artifacts count as coverage only when machine-readable and exactly
-bound to commit/range, findings, files and limitations. Delta reviews SHALL
-verify the delta and interactions without overstating coverage. Zero comments
-with empty or excluded production selection are not clean coverage.
+Independent review SHALL use the smallest scope satisfying the configured
+assurance floor. Scope reduction SHALL NOT skip re-review of changed revisions
+or weaken independence, evidence binding or blocking rules. Prior artifacts
+count only when machine-readable and exactly bound to commit/range, findings,
+files and limitations. Delta reviews SHALL verify the delta and interactions
+without overstating coverage. Empty or excluded production selections are not
+clean coverage.
 
 #### Scenario: Test-only final amendment
 - **WHEN** a final commit changes only tests after an exact architectural frontier review and execution evidence validates those tests
-- **THEN** the coordinator may rely on the documented review chain plus targeted independent evidence instead of automatically paying for another full architectural rereview
+- **THEN** the coordinator may rely on the documented review chain plus targeted independent review evidence bound to the final revision instead of automatically paying for another full architectural rereview
 
 #### Scenario: Small production delta
 - **WHEN** a final commit changes production code after a prior exact review
-- **THEN** the reviewer examines that production delta and its interactions even if the review is focused rather than full
+- **THEN** a new independent review bound to the final revision examines that production delta and its interactions even if the review is focused rather than full
+
+#### Scenario: Lower-cost reviewer would weaken independence
+- **WHEN** a critical task planned by one family has a lower-cost review candidate only within the same family
+- **THEN** conservation does not treat that candidate as satisfying critical-review family independence
 
 #### Scenario: Missing prior coverage
 - **WHEN** prior review artifacts are absent, malformed, unbound or do not cover the relevant production files

@@ -47,8 +47,12 @@ Non-goals:
    model family, hosting integration, quota group, probe timestamp, window
    fractions, estimated cost inputs, alternatives, blockers and a fingerprint
    of the instruction payload. Production launch helpers require that record
-   for metered frontier launches. Test seams inject fake admission explicitly;
-   they do not bypass validation accidentally.
+   for metered frontier launches. Admission for the same shared group/window
+   is serialized through admit-and-launch or backed by bounded attempt-scoped
+   reservations so two coordinators cannot spend the same headroom twice.
+   Test seams inject fake admission explicitly through dependency injection;
+   they are structurally unavailable as production config or environment
+   overrides.
 
 2. **Provider evidence is authoritative but hard errors override positive
    cache.** Live quota probes remain the preferred evidence because they see
@@ -58,7 +62,11 @@ Non-goals:
    the exact shared group. That observation excludes the group until reset
    passes or a later authoritative probe demonstrates capacity. This handles
    the common reality that demand-smoothed capacity can change faster than a
-   probe cadence.
+   probe cadence. A single admission pass may reuse one probe per group/window
+   to avoid probe storms, but not across the freshness boundary. Quarantine
+   lifting evidence must post-date the exhaustion observation. Preview paths
+   may read or probe capacity only in memory; they never persist admission,
+   quarantine, usage or ledger state.
 
 3. **Quota identity is the shared group, not the model id.** Antigravity's
    Claude and GPT labels may share one third-party group while Gemini uses
@@ -72,9 +80,11 @@ Non-goals:
    estimates input tokens, output reserve and review/diff size before launch.
    Provider-specific cost weights and token-to-quota conversion are optional
    configuration. If no calibrated conversion exists, the record says so and
-   conservative banding applies. This avoids pretending that token totals are
-   exact quota units while still preventing large noncritical work from using
-   near-empty capacity by default.
+   conservative banding applies. The estimate feeds the same eligibility and
+   shortfall decision as measured window capacity rather than becoming a
+   parallel advisory. This avoids pretending that token totals are exact quota
+   units while still preventing large noncritical work from using near-empty
+   capacity by default.
 
 5. **Terminal outcome is an integration-normalized contract.** Launch
    integrations expose `running`, `succeeded`, `failed`,
@@ -89,7 +99,8 @@ Non-goals:
    or correction counters. The task returns to the same phase, defers, or
    waits for user input according to failover availability. Generic provider
    errors remain generic failures unless high-confidence capacity evidence is
-   present.
+   present. Bare HTTP 429 without explicit usage-limit or quota evidence is
+   not sufficient classification evidence.
 
 7. **Failover is effect-aware.** Read-only review/research can be retried
    automatically only after the stream/process is unambiguously terminal, no
@@ -99,27 +110,35 @@ Non-goals:
    plus checkout evidence proves no mutating action or externally visible
    effect. Any edits or uncertain effects move recovery to checkpointed handoff
    or human review. Replacement attempts use new attempt IDs and a bounded
-   failover count.
+   failover count. Failover lineage and counts are durable per task and phase
+   across coordinator crashes and resume.
 
 8. **Usage reconciliation is deduplicated and raw-first.** Stream/session
    usage counters are stored as raw provider evidence keyed by attempt and
-   provider conversation/session. Normalized ledger entries are derived only
-   when units are understood; otherwise usage remains visible as unconverted
-   evidence. Reconciliation is idempotent across resumes. Failed attempts count
-   because providers consume capacity even when no artifact is produced.
+   provider conversation/session. Terminal cumulative counters supersede
+   partial observations for the same attempt/session, while reapplying
+   identical terminal evidence is a no-op. Normalized entries are derived only
+   when units are understood and update the same ledger used for window
+   admission; otherwise usage remains visible as unconverted evidence.
+   Reconciliation is idempotent across resumes. Failed attempts count because
+   providers consume capacity even when no artifact is produced.
 
 9. **Review scope is selected deliberately.** The coordinator builds a review
    coverage chain from exact prior artifacts. It chooses full architectural
    review for high-assurance or insufficiently covered work, focused delta
    review when a prior exact review plus a small delta is sufficient, and
-   lower-cost independent review when it meets the assurance floor. Every
-   artifact states what it did and did not cover. OCR-style zero selections
-   remain non-evidence for excluded production files.
+   lower-cost independent review when it meets the configured assurance floor.
+   Scope reduction never skips required re-review of a changed revision and
+   never weakens family independence, evidence binding or blocking rules. The
+   review that satisfies completion is bound to the final revision; prior
+   artifacts only reduce its scope. Every artifact states what it did and did
+   not cover. OCR-style zero selections remain non-evidence for excluded
+   production files.
 
 10. **Configuration is bounded and validated.** Freshness interval, failover
-    count, cost-estimate weights and review-assurance policy live in the
-    orchestration config. Invalid values fail validation rather than silently
-    disabling the safety contract.
+    count, artifact-settling grace period, cost-estimate weights and
+    review-assurance policy live in the orchestration config. Invalid values
+    fail validation rather than silently disabling the safety contract.
 
 ## Data and state
 
@@ -127,6 +146,7 @@ Expected durable additions are additive coordinator tables or versioned JSON
 evidence records for:
 
 - capacity admissions;
+- bounded capacity reservations keyed by integration, group, window and attempt;
 - quota observations/quarantines keyed by integration, group and window;
 - normalized terminal outcomes and raw usage evidence;
 - failover lineage linking the exhausted attempt to its replacement attempt;
@@ -148,6 +168,10 @@ and existing task databases must open without losing in-flight task state.
 - **Over-conservative capacity use:** unknown cost conversion may defer work
   that could have fit. This is intentional; silent exhaustion and repeated
   large retries are worse.
+- **Reservation complexity:** local serialization cannot prevent external
+  users of the same subscription from consuming capacity. It does prevent
+  coordinator-managed tasks from racing each other and keeps stale
+  reservations visible and bounded.
 - **Reduced review scope:** delta chaining can become self-referential if
   artifacts are weak. Exact commit binding, findings, limitations and file
   coverage are mandatory inputs.
@@ -157,6 +181,8 @@ and existing task databases must open without losing in-flight task state.
 Implement behind additive schema/config changes. Existing completed tasks are
 unchanged. In-flight attempts created before this feature use conservative
 legacy handling: they may wait or block for reconciliation, but are not
-retroactively reclassified without terminal evidence. Rollback means disabling
-automatic failover while preserving admission evidence and terminal outcome
-reporting; no launch safety gate is removed.
+retroactively reclassified without terminal evidence. Legacy review artifacts
+without machine-readable coverage manifests are treated as insufficient
+coverage evidence, not as corrupt completion artifacts. Rollback means
+disabling automatic failover while preserving admission evidence and terminal
+outcome reporting; no launch safety gate is removed.
