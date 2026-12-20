@@ -229,6 +229,34 @@ class TestCheckoutDiff(unittest.TestCase):
         self.assertIn("120000", diff)
         self.assertIn("symlink target:", diff)
 
+    def test_untracked_control_binary_is_marked_without_raw_control_bytes(self):
+        path = git_repo()
+        with open(os.path.join(path, "blob.bin"), "wb") as f:
+            f.write(b"\x00\x01binary-secret\n")
+        diff = C.checkout_diff(path)
+        self.assertIn("blob.bin", diff)
+        self.assertIn("binary or control-character content", diff)
+        self.assertNotIn("binary-secret", diff)
+        self.assertFalse(any(ord(c) < 32 and c not in "\n\t\r" for c in diff))
+
+    def test_untracked_non_utf8_filename_is_displayed_lossily_not_crashing_encode(self):
+        path = git_repo()
+        target_bytes = os.fsencode(path) + b"/bad-\xff-name.bin"
+        try:
+            fd = os.open(target_bytes, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+        except OSError as exc:
+            if exc.errno in (errno.EINVAL, errno.EILSEQ):
+                self.skipTest("filesystem does not permit invalid UTF-8 filenames")
+            raise
+        try:
+            os.write(fd, b"text\n")
+        finally:
+            os.close(fd)
+        diff = C.checkout_diff(path)
+        diff.encode("utf-8")
+        self.assertIn("bad-", diff)
+        self.assertNotIn("\udcff", diff)
+
 
 class TestBriefs(unittest.TestCase):
     TASK = {"request": "implement the parser", "level": "medium", "plan_revision": 2}

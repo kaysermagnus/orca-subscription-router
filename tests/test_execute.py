@@ -345,6 +345,23 @@ class TestArtifactIntegrity(ExecCase):
 
 
 class TestDispatchConcurrencyGuards(ExecCase):
+    def test_lost_optimistic_dispatch_race_closes_unlaunched_attempt(self):
+        real_transition = TS.transition
+
+        def losing_transition(db, task_id, version, actor, kind, data, **fields):
+            if kind == "dispatched":
+                raise TS.TransitionError("stale task version")
+            return real_transition(db, task_id, version, actor, kind, data, **fields)
+
+        with patch("subr.execute.TS.transition", side_effect=losing_transition):
+            with self.assertRaises(TS.TransitionError):
+                supervised_run(self.db, "implement feature", self.checkout,
+                               self.inv, self.pol, self.launcher)
+        row = self.db.execute("SELECT status FROM attempts").fetchone()
+        self.assertIsNotNone(row)
+        self.assertEqual(row["status"], "dispatch-superseded")
+        self.assertEqual(self.launched, [])
+
     def test_dispatch_refuses_to_start_a_second_worker_while_attempt_pending(self):
         tid, _, _ = self.start()
         task = TS.get_task(self.db, tid)

@@ -46,8 +46,11 @@ class LaunchCase(unittest.TestCase):
         self._sandbox_patch = patch(
             "subr.integrations.write_sandbox_available", return_value=True)
         self._sandbox_patch.start()
+        self._orca_patch = patch("subr.launch.providers.orca", return_value="orca")
+        self._orca_patch.start()
 
     def tearDown(self):
+        self._orca_patch.stop()
         self._sandbox_patch.stop()
         if self._old_db is None:
             os.environ.pop("SUBR_DEVIN_DB", None)
@@ -120,6 +123,16 @@ class TestEnforcementMatrix(unittest.TestCase):
 
 
 class TestModelPinResolution(unittest.TestCase):
+    def setUp(self):
+        self._devin_patch = patch("subr.launch.devin_executable", return_value="/test/bin/devin")
+        self._agy_patch = patch("subr.launch.antigravity_executable", return_value="/test/bin/agy")
+        self._devin_patch.start()
+        self._agy_patch.start()
+
+    def tearDown(self):
+        self._agy_patch.stop()
+        self._devin_patch.stop()
+
     def test_devin_capability_probe_requires_in_process_headless_flags(self):
         help_text = "--permission-mode --model --print --respect-workspace-trust"
         with patch("subr.launch.subprocess.run",

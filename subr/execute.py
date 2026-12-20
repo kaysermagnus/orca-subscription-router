@@ -357,12 +357,16 @@ def dispatch(db, task, checkout, inventory, pol, launcher, root=None, now=None,
     # Record the attempt BEFORE launching: a lost receipt never means lost state.
     TS.record_attempt(db, task_id, attempt_id, role, role, agent, model, evidence=base_evidence)
     state = active_state_for_role(role)
-    TS.transition(db, task_id, task["version"], "coordinator", "dispatched",
-                  {"attempt": attempt_id, "model": model, "agent": agent,
-                   "fingerprint": cp["fingerprint"], "read_only": read_only,
-                   "enforcement_mode": enforcement_mode},
-                  state=state, owner=agent,
-                  next_action=f"await result artifact for {attempt_id}")
+    try:
+        TS.transition(db, task_id, task["version"], "coordinator", "dispatched",
+                      {"attempt": attempt_id, "model": model, "agent": agent,
+                       "fingerprint": cp["fingerprint"], "read_only": read_only,
+                       "enforcement_mode": enforcement_mode},
+                      state=state, owner=agent,
+                      next_action=f"await result artifact for {attempt_id}")
+    except TS.TransitionError:
+        TS.finish_attempt(db, attempt_id, "dispatch-superseded")
+        raise
     try:
         receipt = invoke_launcher(launcher, agent, model, prompt, checkout,
                                   attempt_id=attempt_id, read_only=read_only,

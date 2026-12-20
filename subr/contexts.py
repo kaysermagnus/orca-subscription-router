@@ -41,6 +41,15 @@ def _ephemeral(relpath):
     return any(part in parts for part in EPHEMERAL_PREFIXES) or parts.endswith(".pyc")
 
 
+def _display_relpath(relpath):
+    """UTF-8-safe display form for a git path that may use surrogateescape."""
+    return os.fsencode(relpath).decode("utf-8", errors="replace")
+
+
+def _has_prompt_unsafe_control_bytes(content):
+    return any(byte < 32 and byte not in (9, 10, 13) for byte in content)
+
+
 def canonical_checkout(path):
     """Resolve a checkout or any subdirectory to its real git worktree root.
 
@@ -155,12 +164,13 @@ def checkout_diff(path):
         if _ephemeral(rel):
             continue
         full = os.path.join(path, rel)
+        display_rel = _display_relpath(rel)
         if os.path.islink(full):
             try:
                 target = os.readlink(full)
             except OSError:
                 continue
-            pieces.append(f"diff --git a/dev/null b/{rel}\nnew file mode 120000\n"
+            pieces.append(f"diff --git a/dev/null b/{display_rel}\nnew file mode 120000\n"
                           f"symlink target: {target!r}\n")
             continue
         if not os.path.isfile(full):
@@ -170,13 +180,17 @@ def checkout_diff(path):
                 content = f.read()
         except OSError:
             continue
+        if _has_prompt_unsafe_control_bytes(content):
+            pieces.append(f"diff --git a/dev/null b/{display_rel}\nnew file\n"
+                          f"(binary or control-character content, {len(content)} bytes; contents omitted)\n")
+            continue
         text = content.decode(errors="replace")
         lines = text.splitlines(keepends=True)
         if lines:
             pieces.append("".join(difflib.unified_diff(
-                [], lines, fromfile="/dev/null", tofile="b/" + rel)))
+                [], lines, fromfile="/dev/null", tofile="b/" + display_rel)))
         else:
-            pieces.append(f"diff --git a/dev/null b/{rel}\nnew file\n(empty file)\n")
+            pieces.append(f"diff --git a/dev/null b/{display_rel}\nnew file\n(empty file)\n")
     diff = "\n".join(piece for piece in pieces if piece.strip())
     return diff or "(no diff: checkout matches HEAD)"
 
