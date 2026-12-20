@@ -20,6 +20,7 @@ import uuid
 
 from . import capacity as CAP
 from . import contexts, integrations, launch as launchmod, plan as planmod
+from . import terminal as terminalmod
 from . import policy as P
 from . import taskstore as TS
 
@@ -138,7 +139,10 @@ def finish_terminal_attempt(db, attempt_id, status, usage=None, evidence=None,
     reconciliation still leaves durable zero-consumption evidence; the restart
     sweep never infers consumption outcomes from bare status strings.
     """
-    if zero_usage and proof is not None:
+    if evidence or (zero_usage and proof is not None):
+        # TS.finish_attempt writes evidence wholesale; closing an attempt must
+        # never erase the dispatch evidence chain, so new evidence is always
+        # merged over the durable record rather than replacing it.
         row = db.execute("SELECT evidence FROM attempts WHERE id=?", (attempt_id,)).fetchone()
         merged = {}
         if row is not None and row["evidence"]:
@@ -150,7 +154,8 @@ def finish_terminal_attempt(db, attempt_id, status, usage=None, evidence=None,
                 merged = {}
         if evidence:
             merged.update(evidence)
-        merged["capacity_zero_usage_proof"] = proof
+        if zero_usage and proof is not None:
+            merged["capacity_zero_usage_proof"] = proof
         evidence = merged
     TS.finish_attempt(db, attempt_id, status, usage=usage, evidence=evidence)
     try:
@@ -1422,11 +1427,51 @@ def block_pin_failure(db, task_id, attempt_id, status, detail, probe_cache=None)
     return status, detail
 
 
+TERMINAL_CLOSE_STATUSES = {
+    "succeeded": "missing-completion-evidence",
+    "failed": "terminal-failure",
+    "capacity-exhausted": "capacity-exhausted",
+}
+
+
+def close_terminal_outcome(db, task_id, row, outcome, pin, grace, probe_cache=None):
+    """Close a proven-terminal artifactless attempt and block for human review.
+
+    Closing never replaces the worker: replacement decisions belong to the
+    bounded-failover machinery, which additionally requires unambiguous
+    termination, zero-mutation evidence and checkout fingerprints. Capacity
+    exhaustion is a distinct outcome that never increments correction or
+    failure-signature counters.
+    """
+    status = TERMINAL_CLOSE_STATUSES[outcome["outcome"]]
+    usage = outcome.get("usage") if isinstance(outcome.get("usage"), dict) else None
+    pin_evidence = pin if isinstance(pin, dict) else None
+    evidence = {"terminal_outcome": outcome}
+    if pin_evidence:
+        evidence["terminal_pin_audit"] = pin_evidence
+    finish_terminal_attempt(db, row["id"], status, usage=usage, evidence=evidence,
+                            terminal_ts=outcome.get("terminal_ts"), probe_cache=probe_cache)
+    fresh = TS.get_task(db, task_id)
+    detail = outcome.get("detail") or "worker terminated without a result artifact"
+    if outcome["outcome"] == "succeeded":
+        detail = ("worker exited successfully but no valid result artifact appeared within "
+                  f"the {grace}s artifact-settling grace period")
+    elif outcome["outcome"] == "capacity-exhausted" and outcome.get("reset_evidence"):
+        detail += f" ({outcome['reset_evidence']})"
+    TS.transition(db, task_id, fresh["version"], "coordinator", status,
+                  {"detail": detail, "outcome": outcome["outcome"]},
+                  state="blocked", owner=None,
+                  next_action="human review required: " + detail[:120])
+    return status, detail
+
+
 def resume(db, task, checkout, inventory, pol, launcher, root=None, now=None,
            allow_supervised_read_only=False, recovery_launcher=None, pin_auditor=None,
-           capacity_probe=None, quota_probe_cache=None):
+           capacity_probe=None, quota_probe_cache=None, terminal_probe=None,
+           session_probe=None):
     """Reconcile finished phases and dispatch the next one. Returns (action, detail)."""
     root = root or TS.orch_root()
+    now = time.time() if now is None else now
     checkout = contexts.canonical_checkout(checkout)
     pin_auditor = pin_auditor or launchmod.audit_runtime_pin
     task_id = task["id"]
@@ -1485,14 +1530,45 @@ def resume(db, task, checkout, inventory, pol, launcher, root=None, now=None,
                     return "waiting", detail + "; no result artifact yet"
                 return action, detail
             if evidence.get("receipt"):
+                # Terminal evidence is consulted before the artifact-wait path:
+                # a dead worker's close reason is its terminal outcome, never a
+                # missing pin audit, and ambiguous evidence never duplicates.
+                outcome = terminalmod.normalize_terminal_outcome(
+                    row["agent"], row, evidence, checkout,
+                    process_probe=terminal_probe, session_probe=session_probe, now=now,
+                    prior_observation=evidence.get("terminal_observation"))
+                observation = dict(evidence.get("terminal_observation") or {})
+                obs_patch = {}
+                if outcome["outcome"] in TERMINAL_CLOSE_STATUSES and not observation.get("terminal_first_observed_ts"):
+                    obs_patch["terminal_first_observed_ts"] = now
+                if outcome.get("exit_observed_ts") and not observation.get("exit_observed_ts"):
+                    obs_patch["exit_observed_ts"] = outcome["exit_observed_ts"]
+                if obs_patch:
+                    observation.update(obs_patch)
+                    TS.update_attempt_evidence(db, row["id"], {"terminal_observation": observation})
                 try:
                     pin = completion_pin_status(row, evidence, checkout, pin_auditor)
                 except launchmod.PinMismatchError as exc:
+                    # Integrity evidence dominates any terminal classification.
                     return block_pin_failure(db, task_id, row["id"], "pin-mismatch", str(exc),
                                   probe_cache=quota_probe_cache)
+                if outcome["outcome"] in TERMINAL_CLOSE_STATUSES:
+                    grace = pol["capacity"]["artifact_settling_grace_seconds"]
+                    if outcome["outcome"] == "succeeded":
+                        terminal_ts = outcome.get("terminal_ts")
+                        if not isinstance(terminal_ts, (int, float)) or isinstance(terminal_ts, bool):
+                            terminal_ts = observation.get("terminal_first_observed_ts") or now
+                        if terminal_ts + grace > now:
+                            return "waiting", (f"worker exited successfully; waiting up to {grace}s "
+                                               f"for the result artifact to settle for {row['id']}")
+                    return close_terminal_outcome(db, task_id, row, outcome, pin, grace,
+                                                  probe_cache=quota_probe_cache)
                 if pin["status"] == "unsupported":
                     return block_pin_failure(db, task_id, row["id"], "pin-unverified", pin["detail"],
                                   probe_cache=quota_probe_cache)
+                if outcome["outcome"] == "ambiguous":
+                    return "waiting", (f"terminal evidence is ambiguous for {row['id']}; "
+                                       "not dispatching a duplicate: " + outcome.get("detail", ""))
             return "waiting", f"no result artifact yet for {row['id']}"
 
         # A result artifact is completion evidence only when bound to a recorded
