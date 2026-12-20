@@ -39,6 +39,57 @@ def db_path():
     return os.path.join(orch_root(), "orchestrator.sqlite3")
 
 
+class _write_transaction:
+    """Composable immediate write transaction.
+
+    sqlite3's ``with conn:`` commits even when nested inside an outer
+    transaction, and a nested BEGIN is an error — neither composes. This
+    helper opens BEGIN IMMEDIATE/COMMIT at the outermost level and composes
+    nested units as SAVEPOINTs, so inner work stays atomic even when the
+    outer transaction commits around it. A failed COMMIT still rolls back:
+    deferred-constraint violations surface at commit time with the
+    transaction still active, and leaving it open would poison every later
+    composition on the connection.
+    """
+
+    def __init__(self, db):
+        self.db = db
+
+    def __enter__(self):
+        self.nested = self.db.in_transaction
+        self.savepoint = None
+        if self.nested:
+            self.savepoint = f"subr_sp_{id(self)}"
+            self.db.execute(f"SAVEPOINT {self.savepoint}")
+        else:
+            self.db.execute("BEGIN IMMEDIATE")
+        return self.db
+
+    def __exit__(self, exc_type, exc, tb):
+        if self.nested:
+            try:
+                if exc_type is not None:
+                    self.db.execute(f"ROLLBACK TO {self.savepoint}")
+            finally:
+                self.db.execute(f"RELEASE {self.savepoint}")
+            return False
+        if exc_type is not None:
+            if self.db.in_transaction:
+                self.db.rollback()
+            return False
+        try:
+            self.db.commit()
+        except Exception:
+            if self.db.in_transaction:
+                self.db.rollback()
+            raise
+        return False
+
+
+def write_transaction(db):
+    return _write_transaction(db)
+
+
 def connect():
     deadline = time.monotonic() + 10
     while True:
@@ -351,8 +402,8 @@ def transition(db, task_id, expected_version, actor, kind, data=None, **fields):
                "failure_counts", "post_diagnosis_used", "level", "return_phase"}
     updates = {k: v for k, v in fields.items() if k in allowed}
     now = time.time()
-    db.execute("BEGIN IMMEDIATE")
-    try:
+
+    def work():
         row = db.execute("SELECT version FROM tasks WHERE id=?", (task_id,)).fetchone()
         if row is None:
             raise TransitionError(f"unknown task {task_id}")
@@ -364,10 +415,9 @@ def transition(db, task_id, expected_version, actor, kind, data=None, **fields):
         db.execute(f"UPDATE tasks SET {sets} WHERE id=?", vals)
         db.execute("INSERT INTO events (task_id, ts, kind, actor, data) VALUES (?,?,?,?,?)",
                    (task_id, now, kind, actor, json.dumps(data or {})))
-        db.execute("COMMIT")
-    except Exception:
-        db.execute("ROLLBACK")
-        raise
+
+    with write_transaction(db):
+        work()
     return expected_version + 1
 
 
@@ -398,7 +448,7 @@ def record_attempt(db, task_id, attempt_id, phase, role, agent, model, evidence=
 
 def update_attempt_evidence(db, attempt_id, patch):
     """Merge evidence keys into an attempt without erasing prior evidence."""
-    with db:
+    with write_transaction(db):
         row = db.execute("SELECT evidence FROM attempts WHERE id=?", (attempt_id,)).fetchone()
         if row is None:
             raise KeyError(f"unknown attempt {attempt_id}")
@@ -412,13 +462,13 @@ def update_attempt_evidence(db, attempt_id, patch):
 
 
 def set_attempt_status(db, attempt_id, status):
-    with db:
+    with write_transaction(db):
         db.execute("UPDATE attempts SET status=? WHERE id=?", (status, attempt_id))
 
 
 def finish_attempt(db, attempt_id, status, usage=None, evidence=None):
     """Close an attempt. Never erases previously recorded dispatch evidence."""
-    with db:
+    with write_transaction(db):
         db.execute("""UPDATE attempts SET ended_ts=?, status=?,
                       usage=COALESCE(?, usage), evidence=COALESCE(?, evidence) WHERE id=?""",
                    (time.time(), status,

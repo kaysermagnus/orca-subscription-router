@@ -22,7 +22,7 @@ from subr import inventory as invmod
 from subr import launch as launchmod
 from subr import policy as P
 from subr import taskstore as TS
-from tests.test_plan import frontier, full_inventory
+from tests.test_plan import frontier, full_inventory, swe
 
 
 
@@ -1943,6 +1943,439 @@ class TestLostLaunchReceipts(ExecCase):
                                    allow_supervised_read_only=True, **capacity_kwargs())
         self.assertEqual(action, "ambiguous-launch")
         self.assertEqual(TS.get_task(self.db, tid)["state"], "researching")
+
+
+REAL_EXHAUSTION_ERROR = ("5-hour third-party usage limit reached. Switch to Gemini models "
+                         "or wait for your limit to reset. Resets in 4h47m24s. "
+                         "(response may be truncated)")
+
+
+def agy_init_event(checkout, model="gemini-4-neon-high"):
+    return {"event": "init", "conversation_id": "conv-test",
+            "init": {"cwd": checkout, "model": model, "permission_mode": "request-review",
+                     "tools": []}}
+
+
+def agy_result_error(error):
+    return {"event": "result", "result": {
+        "conversation_id": "conv-test", "status": "ERROR", "error": error,
+        "finished_reason": "error", "response": "", "num_turns": 1, "duration_seconds": 10.0,
+        "usage": {"input_tokens": 500, "output_tokens": 10, "thinking_tokens": 0,
+                  "cache_read_tokens": 0, "total_tokens": 510}}}
+
+
+def agy_result_success():
+    return {"event": "result", "result": {
+        "conversation_id": "conv-test", "status": "SUCCESS", "response": "done",
+        "num_turns": 2, "duration_seconds": 30.0,
+        "usage": {"input_tokens": 900, "output_tokens": 100, "thinking_tokens": 0,
+                  "cache_read_tokens": 0, "total_tokens": 1000}}}
+
+
+def probe_state(state, **extra):
+    def probe(receipt, evidence, checkout):
+        return {"state": state, **extra}
+    return probe
+
+
+class TestTerminalOutcomeResume(ExecCase):
+    """3.3: terminal outcomes are reconciled before the artifact-wait path."""
+
+    def start_agy(self):
+        inv = [frontier("antigravity", "gemini-4-neon", "google", 0.9, ctx=1000000)]
+        tid, action, detail = EX.run_task(self.db, "implement a small feature", self.checkout,
+                                          inv, self.pol, self.launcher,
+                                          allow_supervised_read_only=True, **capacity_kwargs())
+        self.assertEqual(action, "dispatched", detail)
+        row = self.db.execute(
+            "SELECT id, evidence FROM attempts WHERE task_id=?", (tid,)).fetchone()
+        evidence = json.loads(row["evidence"])
+        return tid, inv, row, evidence
+
+    def start_devin(self):
+        inv = [swe("swe-2-1-high", "high")]
+        tid, action, detail = EX.run_task(self.db, "implement a small feature", self.checkout,
+                                          inv, self.pol, self.launcher,
+                                          allow_supervised_read_only=True, **capacity_kwargs())
+        self.assertEqual(action, "dispatched", detail)
+        row = self.db.execute(
+            "SELECT id, evidence FROM attempts WHERE task_id=?", (tid,)).fetchone()
+        return tid, inv, row, json.loads(row["evidence"])
+
+    def write_stream(self, row, evidence, events, age_seconds=None):
+        path = evidence["receipt"]["runtime_pin"]["stream_log"]
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as f:
+            for event in events:
+                f.write(json.dumps(event) + "\n")
+        if age_seconds:
+            old = time.time() - age_seconds
+            os.utime(path, (old, old))
+        return path
+
+    def resume(self, tid, inv, **extra):
+        task = TS.get_task(self.db, tid)
+        kwargs = {**capacity_kwargs(), **extra}
+        return EX.resume(self.db, task, self.checkout, inv, self.pol, self.launcher,
+                         allow_supervised_read_only=True, **kwargs)
+
+    def attempt_row(self, tid):
+        return self.db.execute(
+            "SELECT id, status, usage, evidence FROM attempts WHERE task_id=?", (tid,)).fetchone()
+
+    def test_active_worker_without_artifact_waits_without_duplicate(self):
+        tid, inv, row, evidence = self.start_agy()
+        self.write_stream(row, evidence, [agy_init_event(self.checkout)])
+        action, detail = self.resume(tid, inv, terminal_probe=probe_state("running"))
+        self.assertEqual(action, "waiting")
+        self.assertEqual(len(self.launched), 1)
+        action, _ = self.resume(tid, inv, terminal_probe=probe_state("running"))
+        self.assertEqual(action, "waiting")
+        self.assertEqual(len(self.launched), 1)
+        self.assertEqual(self.attempt_row(tid)["status"], "dispatched")
+
+    def test_terminal_failure_without_artifact_closes_and_blocks(self):
+        tid, inv, row, evidence = self.start_agy()
+        self.write_stream(row, evidence, [agy_init_event(self.checkout),
+                                          agy_result_error("provider exploded")])
+        action, detail = self.resume(tid, inv, terminal_probe=probe_state("running"))
+        self.assertEqual(action, "terminal-failure")
+        task = TS.get_task(self.db, tid)
+        self.assertEqual(task["state"], "blocked")
+        self.assertIn("provider exploded", task["next_action"])
+        attempt = self.attempt_row(tid)
+        self.assertEqual(attempt["status"], "terminal-failure")
+        self.assertEqual(task["corrections_total"], 0)
+        # never replaced, never re-closed
+        action, _ = self.resume(tid, inv, terminal_probe=probe_state("running"))
+        self.assertEqual(len(self.launched), 1)
+
+    def test_observed_exhaustion_shape_closes_capacity_exhausted_without_corrections(self):
+        """Regression: verified init, then usage-limit ERROR, no artifact — must not wait forever."""
+        tid, inv, row, evidence = self.start_agy()
+        self.write_stream(row, evidence, [agy_init_event(self.checkout),
+                                          agy_result_error(REAL_EXHAUSTION_ERROR)])
+        action, detail = self.resume(tid, inv, terminal_probe=probe_state("running"))
+        self.assertEqual(action, "capacity-exhausted", detail)
+        self.assertIn("Resets in 4h47m24s", detail)
+        task = TS.get_task(self.db, tid)
+        self.assertEqual(task["state"], "blocked")
+        self.assertEqual(task["corrections_total"], 0)
+        attempt = self.attempt_row(tid)
+        self.assertEqual(attempt["status"], "capacity-exhausted")
+        usage = json.loads(attempt["usage"] or "{}")
+        self.assertEqual(usage.get("input_tokens"), 500)
+        # consumption is conservatively counted: the reservation is reconciled, not released
+        reservations = self.db.execute(
+            "SELECT status FROM capacity_reservations WHERE attempt_id=?", (attempt["id"],)).fetchall()
+        self.assertTrue(reservations)
+        self.assertTrue(all(r["status"] == "reconciled" for r in reservations),
+                        [r["status"] for r in reservations])
+        self.assertEqual(len(self.launched), 1)
+
+    def test_terminal_success_within_grace_waits_for_artifact(self):
+        tid, inv, row, evidence = self.start_agy()
+        self.write_stream(row, evidence, [agy_init_event(self.checkout), agy_result_success()])
+        action, detail = self.resume(tid, inv, terminal_probe=probe_state("exited"))
+        self.assertEqual(action, "waiting")
+        self.assertIn("settle", detail)
+        self.assertEqual(self.attempt_row(tid)["status"], "dispatched")
+
+    def test_terminal_success_past_grace_blocks_without_replacement(self):
+        tid, inv, row, evidence = self.start_agy()
+        self.write_stream(row, evidence, [agy_init_event(self.checkout), agy_result_success()],
+                          age_seconds=120)
+        action, detail = self.resume(tid, inv, terminal_probe=probe_state("exited"))
+        self.assertEqual(action, "missing-completion-evidence", detail)
+        task = TS.get_task(self.db, tid)
+        self.assertEqual(task["state"], "blocked")
+        self.assertIn("grace", task["next_action"])
+        self.assertEqual(len(self.launched), 1)
+        # and a later resume still does not replace the worker
+        self.resume(tid, inv, terminal_probe=probe_state("exited"))
+        self.assertEqual(len(self.launched), 1)
+
+    def test_grace_period_uses_configured_value(self):
+        pol = dict(self.pol)
+        pol["capacity"] = dict(pol["capacity"])
+        pol["capacity"]["artifact_settling_grace_seconds"] = 300
+        tid, inv, row, evidence = self.start_agy()
+        self.write_stream(row, evidence, [agy_init_event(self.checkout), agy_result_success()],
+                          age_seconds=120)
+        task = TS.get_task(self.db, tid)
+        action, detail = EX.resume(self.db, task, self.checkout, inv, pol, self.launcher,
+                                   allow_supervised_read_only=True,
+                                   terminal_probe=probe_state("exited"), **capacity_kwargs())
+        self.assertEqual(action, "waiting")
+        self.assertEqual(self.attempt_row(tid)["status"], "dispatched")
+
+    def test_ambiguous_termination_never_dispatches_duplicate(self):
+        tid, inv, row, evidence = self.start_agy()
+        self.write_stream(row, evidence, [agy_init_event(self.checkout)])
+        for _ in range(3):
+            action, detail = self.resume(tid, inv, terminal_probe=probe_state(
+                "unknown", reason="terminal handle missing"))
+            self.assertEqual(action, "waiting")
+            self.assertIn("ambiguous", detail)
+        self.assertEqual(len(self.launched), 1)
+        self.assertEqual(self.attempt_row(tid)["status"], "dispatched")
+
+    def test_unwitnessed_process_exit_closes_terminal_failure(self):
+        tid, inv, row, evidence = self.start_agy()
+        self.write_stream(row, evidence, [agy_init_event(self.checkout)])
+        action, detail = self.resume(tid, inv, terminal_probe=probe_state("exited"))
+        self.assertEqual(action, "terminal-failure", detail)
+        stored = json.loads(self.attempt_row(tid)["evidence"])
+        self.assertEqual(stored["terminal_outcome"]["error_class"], "unwitnessed-exit")
+        self.assertEqual(len(self.launched), 1)
+
+    def test_dead_before_init_closes_terminal_not_pin_unverified(self):
+        tid, inv, row, evidence = self.start_agy()
+        self.write_stream(row, evidence, [agy_result_error(REAL_EXHAUSTION_ERROR)])
+        action, detail = self.resume(tid, inv, terminal_probe=probe_state("running"))
+        self.assertEqual(action, "capacity-exhausted", detail)
+        self.assertNotEqual(self.attempt_row(tid)["status"], "pin-unverified")
+
+    def test_pin_mismatch_dominates_terminal_classification(self):
+        tid, inv, row, evidence = self.start_agy()
+        # a still-pending runtime pin is re-audited from the stream; a wrong-model
+        # init there is an integrity violation that dominates the terminal outcome
+        evidence["receipt"]["runtime_pin"] = dict(evidence["receipt"]["runtime_pin"])
+        evidence["receipt"]["runtime_pin"]["status"] = "pending"
+        self.db.execute("UPDATE attempts SET evidence=? WHERE id=?",
+                        (json.dumps(evidence), row["id"]))
+        self.db.commit()
+        wrong = agy_init_event(self.checkout, model="gemini-4-neon-low")
+        self.write_stream(row, evidence, [wrong, agy_result_error(REAL_EXHAUSTION_ERROR)])
+        action, detail = self.resume(tid, inv, terminal_probe=probe_state("running"))
+        self.assertEqual(action, "pin-mismatch", detail)
+
+    def test_terminal_close_preserves_dispatch_evidence_chain(self):
+        tid, inv, row, evidence = self.start_agy()
+        self.write_stream(row, evidence, [agy_init_event(self.checkout),
+                                          agy_result_error(REAL_EXHAUSTION_ERROR)])
+        before = set(evidence.keys())
+        self.resume(tid, inv, terminal_probe=probe_state("running"))
+        stored = json.loads(self.attempt_row(tid)["evidence"])
+        missing = before - set(stored.keys())
+        self.assertFalse(missing, f"terminal close erased dispatch evidence: {sorted(missing)}")
+        self.assertIn("receipt", stored)
+        self.assertIn("capacity_admission", stored)
+        self.assertIn("terminal_outcome", stored)
+
+    def test_close_and_block_are_atomic_when_transition_fails(self):
+        tid, inv, row, evidence = self.start_agy()
+        self.write_stream(row, evidence, [agy_init_event(self.checkout),
+                                          agy_result_error(REAL_EXHAUSTION_ERROR)])
+        original = TS.transition
+        def boom(db, task_id, version, actor, kind, *args, **kwargs):
+            if kind == "capacity-exhausted":
+                raise TS.TransitionError("forced stale version")
+            return original(db, task_id, version, actor, kind, *args, **kwargs)
+        TS.transition = boom
+        try:
+            with self.assertRaises(TS.TransitionError):
+                self.resume(tid, inv, terminal_probe=probe_state("running"))
+        finally:
+            TS.transition = original
+        # the attempt close must have rolled back with the failed transition
+        self.assertEqual(self.attempt_row(tid)["status"], "dispatched")
+        task = TS.get_task(self.db, tid)
+        self.assertNotEqual(task["state"], "blocked")
+        # the reservation reconciliation must have rolled back with it: rows
+        # stay active rather than partially reconciled
+        rows = self.db.execute(
+            "SELECT status FROM capacity_reservations WHERE attempt_id=?",
+            (row["id"],)).fetchall()
+        self.assertTrue(rows)
+        self.assertTrue(all(r["status"] == "active" for r in rows),
+                        [r["status"] for r in rows])
+        # and the next resume retries the close cleanly
+        action, detail = self.resume(tid, inv, terminal_probe=probe_state("running"))
+        self.assertEqual(action, "capacity-exhausted", detail)
+        self.assertEqual(TS.get_task(self.db, tid)["state"], "blocked")
+        rows = self.db.execute(
+            "SELECT status FROM capacity_reservations WHERE attempt_id=?",
+            (row["id"],)).fetchall()
+        self.assertTrue(all(r["status"] == "reconciled" for r in rows),
+                        [r["status"] for r in rows])
+
+    def test_unwitnessed_exit_reservation_terminal_ts_is_observation(self):
+        tid, inv, row, evidence = self.start_agy()
+        path = self.write_stream(row, evidence, [agy_init_event(self.checkout)])
+        ancient = time.time() - 7200
+        os.utime(path, (ancient, ancient))
+        observed = time.time() - 5
+        def probe(receipt, ev, checkout):
+            return {"state": "exited", "observed_ts": observed}
+        action, detail = self.resume(tid, inv, terminal_probe=probe)
+        self.assertEqual(action, "terminal-failure", detail)
+        rows = self.db.execute(
+            "SELECT evidence FROM capacity_reservations WHERE attempt_id=?",
+            (row["id"],)).fetchall()
+        self.assertTrue(rows)
+        for r in rows:
+            ev = json.loads(r["evidence"])
+            self.assertEqual(ev.get("terminal_ts"), observed,
+                             "reservation must not anchor terminal_ts at the stale stream mtime")
+
+    def _make_devin_db(self, session_id, last_activity_at):
+        import sqlite3
+        path = os.path.join(self.tmp, "devin-sessions.db")
+        db = sqlite3.connect(path)
+        db.execute("CREATE TABLE sessions (id TEXT PRIMARY KEY, last_activity_at INTEGER)")
+        db.execute("INSERT INTO sessions (id, last_activity_at) VALUES (?,?)",
+                   (session_id, last_activity_at))
+        db.commit()
+        db.close()
+        return path
+
+    def _pending_pin_devin_receipt(self, row):
+        evidence = json.loads(row["evidence"])
+        receipt = dict(evidence["receipt"])
+        receipt["runtime_pin"] = {"method": "devin-session-db", "status": "pending",
+                                  "pin": "swe-2-1-high"}
+        evidence["receipt"] = receipt
+        TS.update_attempt_evidence(self.db, row["id"], {"receipt": receipt})
+        return evidence
+
+    def verified_devin_auditor(self, agent, model, prompt, checkout, runtime, expected_pin=None):
+        return {"method": "devin-session-db", "status": "verified", "pin": model,
+                "observed_model": model, "session_id": "sess-real",
+                "working_directory": checkout, "timestamp": 1}
+
+    def test_devin_writeback_binds_session_and_detects_contradiction(self):
+        """F5: a pending launch-time pin gains its session binding from the
+        verified audit writeback, enabling post-exit activity contradiction."""
+        tid, inv, row, evidence = self.start_devin()
+        self._pending_pin_devin_receipt(row)
+        exit_ts = time.time() - 30
+        activity = exit_ts + 20  # session activity AFTER the observed exit
+        dbpath = self._make_devin_db("sess-real", activity)
+        old_env = os.environ.get("SUBR_DEVIN_DB")
+        os.environ["SUBR_DEVIN_DB"] = dbpath
+        try:
+            def probe(receipt, ev, checkout):
+                return {"state": "exited", "observed_ts": exit_ts}
+            action, detail = self.resume(tid, inv, terminal_probe=probe,
+                                         pin_auditor=self.verified_devin_auditor)
+        finally:
+            if old_env is None:
+                os.environ.pop("SUBR_DEVIN_DB", None)
+            else:
+                os.environ["SUBR_DEVIN_DB"] = old_env
+        self.assertEqual(action, "waiting", detail)
+        # Q7: 'waiting' alone is non-discriminating — prove the outcome was the
+        # contradiction ambiguity rather than any other non-close path.
+        self.assertIn("ambiguous", detail, detail)
+        self.assertIn("postdates the observed process exit", detail, detail)
+        attempt = self.attempt_row(tid)
+        self.assertEqual(attempt["status"], "dispatched")
+        stored = json.loads(attempt["evidence"])
+        self.assertEqual(stored["receipt"]["runtime_pin"].get("session_id"), "sess-real",
+                         "verified audit must be written back into the receipt binding")
+        self.assertEqual(stored["receipt"]["runtime_pin"].get("status"), "verified")
+
+    def test_devin_writeback_binding_allows_clean_close_when_activity_precedes_exit(self):
+        tid, inv, row, evidence = self.start_devin()
+        self._pending_pin_devin_receipt(row)
+        exit_ts = time.time() - 30
+        activity = exit_ts - 20  # all session activity precedes the exit: no contradiction
+        dbpath = self._make_devin_db("sess-real", activity)
+        old_env = os.environ.get("SUBR_DEVIN_DB")
+        os.environ["SUBR_DEVIN_DB"] = dbpath
+        try:
+            def probe(receipt, ev, checkout):
+                return {"state": "exited", "observed_ts": exit_ts}
+            action, detail = self.resume(tid, inv, terminal_probe=probe,
+                                         pin_auditor=self.verified_devin_auditor)
+        finally:
+            if old_env is None:
+                os.environ.pop("SUBR_DEVIN_DB", None)
+            else:
+                os.environ["SUBR_DEVIN_DB"] = old_env
+        self.assertEqual(action, "terminal-failure", detail)
+        self.assertEqual(TS.get_task(self.db, tid)["state"], "blocked")
+
+    def test_terminal_close_is_idempotent_across_resumes(self):
+        tid, inv, row, evidence = self.start_agy()
+        self.write_stream(row, evidence, [agy_init_event(self.checkout),
+                                          agy_result_error(REAL_EXHAUSTION_ERROR)])
+        self.resume(tid, inv, terminal_probe=probe_state("running"))
+        first = self.attempt_row(tid)
+        self.resume(tid, inv, terminal_probe=probe_state("running"))
+        second = self.attempt_row(tid)
+        self.assertEqual(first["status"], second["status"])
+        self.assertEqual(len(self.launched), 1)
+
+    def no_session(self, receipt, evidence):
+        return None
+
+    def test_devin_live_process_waits(self):
+        tid, inv, row, evidence = self.start_devin()
+        action, detail = self.resume(tid, inv, terminal_probe=probe_state("running"),
+                                     session_probe=self.no_session)
+        self.assertEqual(action, "waiting")
+        self.assertEqual(len(self.launched), 1)
+
+    def test_devin_exited_process_without_artifact_closes_terminal_failure(self):
+        tid, inv, row, evidence = self.start_devin()
+        action, detail = self.resume(tid, inv, terminal_probe=probe_state("exited"),
+                                     session_probe=self.no_session)
+        self.assertEqual(action, "terminal-failure", detail)
+        self.assertEqual(TS.get_task(self.db, tid)["state"], "blocked")
+        self.assertEqual(len(self.launched), 1)
+
+    def test_devin_session_contradiction_detected_across_resumes(self):
+        """Activity postdating the durable exit stamp is contradictory on every
+        resume; re-stamping would erase the contradiction, so persistence matters."""
+        tid, inv, row, evidence = self.start_devin()
+        base = time.time() - 100
+        session = {"session_id": "fake-session", "last_activity_at": base + 50}
+
+        def exited_probe(receipt, ev, checkout):
+            return {"state": "exited"}
+
+        def session_probe(receipt, ev):
+            return session
+
+        # first exit observation at base: activity at base+50 postdates it -> ambiguous
+        task = TS.get_task(self.db, tid)
+        action, detail = EX.resume(self.db, task, self.checkout, inv, self.pol, self.launcher,
+                                   allow_supervised_read_only=True, now=base,
+                                   terminal_probe=exited_probe, session_probe=session_probe,
+                                   **capacity_kwargs())
+        self.assertEqual(action, "waiting", detail)
+        self.assertIn("ambiguous", detail)
+        # much later, activity now predates wall-clock — but the durable exit stamp
+        # at base still makes it contradictory; re-stamping would close it as failed
+        task = TS.get_task(self.db, tid)
+        action, detail = EX.resume(self.db, task, self.checkout, inv, self.pol, self.launcher,
+                                   allow_supervised_read_only=True, now=base + 500,
+                                   terminal_probe=exited_probe, session_probe=session_probe,
+                                   **capacity_kwargs())
+        self.assertEqual(action, "waiting", detail)
+        self.assertIn("ambiguous", detail)
+        self.assertEqual(self.attempt_row(tid)["status"], "dispatched")
+        self.assertEqual(len(self.launched), 1)
+
+    def test_devin_consistent_exit_closes_on_first_observation(self):
+        tid, inv, row, evidence = self.start_devin()
+        base = time.time() - 100
+        session = {"session_id": "fake-session", "last_activity_at": base - 50}
+
+        def exited_probe(receipt, ev, checkout):
+            return {"state": "exited"}
+
+        task = TS.get_task(self.db, tid)
+        action, detail = EX.resume(self.db, task, self.checkout, inv, self.pol, self.launcher,
+                                   allow_supervised_read_only=True, now=base,
+                                   terminal_probe=exited_probe,
+                                   session_probe=lambda r, e: session,
+                                   **capacity_kwargs())
+        self.assertEqual(action, "terminal-failure", detail)
+        self.assertEqual(len(self.launched), 1)
+
 
 
 if __name__ == "__main__":

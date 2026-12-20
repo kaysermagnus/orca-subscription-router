@@ -14,9 +14,9 @@
 
 ## 3. Terminal outcome reconciliation
 
-- [ ] 3.1 Implement the normalized terminal-outcome contract for Antigravity stream-json, including terminal result events after init, mutating-action evidence, usage counters, malformed events and high-confidence `RESOURCE_EXHAUSTED`/429/usage-limit classification. Regression-test the observed failure shape: verified init followed by ERROR and no artifact must not wait forever.
-- [ ] 3.2 Implement the strongest available Devin terminal/process/session reconciliation and preserve ambiguous outcomes when evidence disagrees. Test live-process, exited-process, missing-artifact and contradictory-evidence cases with fake evidence.
-- [ ] 3.3 Integrate terminal outcomes into resume before the `no result artifact yet` path. Test terminal success without artifact after a bounded configured grace period blocking without replacement, terminal failure without artifact, active worker without artifact, and ambiguous termination never dispatching a duplicate.
+- [x] 3.1 Implement the normalized terminal-outcome contract for Antigravity stream-json, including terminal result events after init, mutating-action evidence, usage counters, malformed events and high-confidence `RESOURCE_EXHAUSTED`/429/usage-limit classification. Regression-test the observed failure shape: verified init followed by ERROR and no artifact must not wait forever.
+- [x] 3.2 Implement the strongest available Devin terminal/process/session reconciliation and preserve ambiguous outcomes when evidence disagrees. Test live-process, exited-process, missing-artifact and contradictory-evidence cases with fake evidence.
+- [x] 3.3 Integrate terminal outcomes into resume before the `no result artifact yet` path. Test terminal success without artifact after a bounded configured grace period blocking without replacement, terminal failure without artifact, active worker without artifact, and ambiguous termination never dispatching a duplicate.
 
 ## 4. Capacity failure classification and failover
 

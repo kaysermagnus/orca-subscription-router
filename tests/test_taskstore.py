@@ -1,4 +1,6 @@
 """Tests for the SQLite task store: identity, transitions, interactions."""
+
+import sqlite3
 import os
 import sys
 import tempfile
@@ -175,6 +177,79 @@ class TestIdentity(StoreCase):
         TS.resolve_repo(self.db, clone)  # clone independently registered first
         with self.assertRaises(ValueError):
             TS.associate_clone(self.db, canonical, clone)
+
+
+
+class TestComposableWriteTransactions(unittest.TestCase):
+    """DF1/DF2: savepoint composition and commit-failure cleanup."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self._old = os.environ.get("SUBR_HOME")
+        os.environ["SUBR_HOME"] = self.tmp
+        self.db = TS.connect()
+
+    def tearDown(self):
+        self.db.close()
+        if self._old is None:
+            os.environ.pop("SUBR_HOME", None)
+        else:
+            os.environ["SUBR_HOME"] = self._old
+
+    def test_nested_inner_failure_rolls_back_only_inner_work(self):
+        with TS.write_transaction(self.db):
+            self.db.execute("INSERT OR IGNORE INTO meta (key, value) VALUES ('outer', '1')")
+            try:
+                with TS.write_transaction(self.db):
+                    self.db.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('inner', '1')")
+                    raise ValueError("inner failure")
+            except ValueError:
+                pass
+        row = self.db.execute("SELECT value FROM meta WHERE key='outer'").fetchone()
+        self.assertIsNotNone(row, "outer work must survive an inner failure it chose to absorb")
+        row = self.db.execute("SELECT value FROM meta WHERE key='inner'").fetchone()
+        self.assertIsNone(row, "inner work must roll back with the inner savepoint")
+
+    def test_outer_failure_rolls_back_committed_inner_units(self):
+        try:
+            with TS.write_transaction(self.db):
+                with TS.write_transaction(self.db):
+                    self.db.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('inner', '1')")
+                raise ValueError("outer failure after inner success")
+        except ValueError:
+            pass
+        row = self.db.execute("SELECT value FROM meta WHERE key='inner'").fetchone()
+        self.assertIsNone(row, "outer rollback must dominate inner savepoint releases")
+        self.assertFalse(self.db.in_transaction)
+
+    def test_commit_failure_rolls_back_and_cleans_connection(self):
+        class CommitFailingProxy:
+            def __init__(self, real):
+                self._real = real
+                self._fail = False
+            @property
+            def in_transaction(self):
+                return self._real.in_transaction
+            def execute(self, *a):
+                return self._real.execute(*a)
+            def commit(self):
+                if self._fail:
+                    raise sqlite3.OperationalError("simulated commit failure")
+                return self._real.commit()
+            def rollback(self):
+                return self._real.rollback()
+        proxy = CommitFailingProxy(self.db)
+        proxy._fail = True
+        with self.assertRaises(sqlite3.OperationalError):
+            with TS.write_transaction(proxy):
+                proxy.execute("INSERT OR IGNORE INTO meta (key, value) VALUES ('x', '1')")
+        self.assertFalse(self.db.in_transaction,
+                         "a failed commit must still roll back so later compositions are clean")
+        proxy._fail = False
+        with TS.write_transaction(proxy):
+            proxy.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('y', '1')")
+        row = self.db.execute("SELECT value FROM meta WHERE key='y'").fetchone()
+        self.assertIsNotNone(row, "the connection must stay usable after a cleaned-up commit failure")
 
 
 if __name__ == "__main__":

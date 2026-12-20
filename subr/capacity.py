@@ -13,6 +13,7 @@ import sqlite3
 import time
 
 from . import contexts, providers
+from .taskstore import write_transaction
 
 ADMISSION_STATUSES = {"provisional", "final", "superseded", "rejected"}
 COST_CLASSES = {"small", "medium", "large"}
@@ -484,17 +485,8 @@ def _record_admission(db, record):
 
 def record_admission(db, record):
     """Validate and persist one capacity-admission version atomically."""
-    if db.in_transaction:
+    with write_transaction(db):
         return _record_admission(db, record)
-    try:
-        db.execute("BEGIN IMMEDIATE")
-        result = _record_admission(db, record)
-        db.commit()
-        return result
-    except Exception:
-        if db.in_transaction:
-            db.rollback()
-        raise
 
 
 
@@ -519,17 +511,8 @@ class CapacityReservationError(ValueError):
 
 
 def _write_transaction(db, work):
-    if db.in_transaction:
+    with write_transaction(db):
         return work()
-    db.execute("BEGIN IMMEDIATE")
-    try:
-        result = work()
-        db.commit()
-        return result
-    except Exception:
-        if db.in_transaction:
-            db.rollback()
-        raise
 
 
 def _decode_row_evidence(row, row_kind="reservation"):
