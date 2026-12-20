@@ -1,0 +1,162 @@
+## Context
+
+The phase-orchestration safety work made launches fail closed: exact model pins,
+read-only boundaries, artifact binding and lost-receipt recovery are now in
+place. The remaining operational gap is capacity. A launcher can be perfectly
+pinned and still waste a large amount of hosted frontier quota if admission
+bypasses inventory, if provider quota changes after planning, or if the worker
+dies in a way the coordinator does not normalize. The observed Claude Opus
+review failure is the canonical case: the stream preserved exact evidence, but
+the attempt consumed shared third-party capacity, ended in `RESOURCE_EXHAUSTED`,
+and produced no result artifact.
+
+This change is deliberately additive. It does not weaken the phase matrix,
+independence rules, read-only enforcement, artifact validation or checkpoint
+semantics. It adds a capacity contract around those gates.
+
+## Goals / Non-Goals
+
+Goals:
+
+- make every coordinator-initiated metered worker launch pass through explicit
+  capacity admission;
+- treat hosted provider quota as volatile shared-group evidence rather than a
+  per-model static budget;
+- reconcile dead workers without artifacts instead of waiting forever;
+- distinguish capacity exhaustion from implementation failure;
+- fail over only when replacement cannot duplicate externally visible or
+  checkout effects;
+- account for usage consumed by failed attempts;
+- reduce repeated frontier review cost without reducing required independent
+  coverage.
+
+Non-goals:
+
+- perfectly predicting provider quota or provider-side demand smoothing;
+- paid API fallback, automatic overage or purchase suggestions;
+- weakening critical-review family independence to gain capacity;
+- automatic rewriting or discarding of a mutable worker's partial edits;
+- treating local zero-comment reviews as coverage when their file selection was
+  empty or excluded the relevant production files.
+
+## Decisions
+
+1. **Admission is a first-class pre-launch object.** Selection produces a
+   durable `capacity_admission` record before launch. It contains a stable
+   admission ID, task/review identity, attempt, role, agent, catalog model,
+   model family, hosting integration, quota group, probe timestamp, window
+   fractions, estimated cost inputs, alternatives, blockers and a fingerprint
+   of the instruction payload. Production launch helpers require that record
+   for metered frontier launches. Test seams inject fake admission explicitly;
+   they do not bypass validation accidentally.
+
+2. **Provider evidence is authoritative but hard errors override positive
+   cache.** Live quota probes remain the preferred evidence because they see
+   shared provider windows. They are cached only for a short configurable
+   freshness interval, defaulting to seconds rather than minutes. A structured
+   high-confidence exhaustion error creates a durable quota observation for
+   the exact shared group. That observation excludes the group until reset
+   passes or a later authoritative probe demonstrates capacity. This handles
+   the common reality that demand-smoothed capacity can change faster than a
+   probe cadence.
+
+3. **Quota identity is the shared group, not the model id.** Antigravity's
+   Claude and GPT labels may share one third-party group while Gemini uses
+   another. Admission, quarantine and failover therefore key capacity by
+   `(integration, provider group, window)`. Family independence remains a
+   separate constraint: excluding a shared group can remove multiple families
+   at once, but using a different group never by itself proves family
+   independence.
+
+4. **Cost is represented as evidence, not false precision.** The coordinator
+   estimates input tokens, output reserve and review/diff size before launch.
+   Provider-specific cost weights and token-to-quota conversion are optional
+   configuration. If no calibrated conversion exists, the record says so and
+   conservative banding applies. This avoids pretending that token totals are
+   exact quota units while still preventing large noncritical work from using
+   near-empty capacity by default.
+
+5. **Terminal outcome is an integration-normalized contract.** Launch
+   integrations expose `running`, `succeeded`, `failed`,
+   `capacity-exhausted` or `ambiguous`, plus raw evidence references and usage
+   counters when available. Antigravity parses terminal stream-json result
+   events after init as well as before init. Devin uses terminal/process and
+   session evidence. The reconciler consults this contract before deciding
+   that an artifact-less attempt is merely waiting.
+
+6. **Capacity exhaustion is not a correction.** A distinct terminal attempt
+   outcome records quota exhaustion. It does not increment failure signatures
+   or correction counters. The task returns to the same phase, defers, or
+   waits for user input according to failover availability. Generic provider
+   errors remain generic failures unless high-confidence capacity evidence is
+   present.
+
+7. **Failover is effect-aware.** Read-only review/research can be retried
+   automatically only after the stream/process is unambiguously terminal, no
+   valid artifact exists, action evidence shows no externally visible mutation
+   and the coordinator fingerprint proves the checkout is unchanged. Mutable
+   implementation can be restarted automatically only when authoritative action
+   plus checkout evidence proves no mutating action or externally visible
+   effect. Any edits or uncertain effects move recovery to checkpointed handoff
+   or human review. Replacement attempts use new attempt IDs and a bounded
+   failover count.
+
+8. **Usage reconciliation is deduplicated and raw-first.** Stream/session
+   usage counters are stored as raw provider evidence keyed by attempt and
+   provider conversation/session. Normalized ledger entries are derived only
+   when units are understood; otherwise usage remains visible as unconverted
+   evidence. Reconciliation is idempotent across resumes. Failed attempts count
+   because providers consume capacity even when no artifact is produced.
+
+9. **Review scope is selected deliberately.** The coordinator builds a review
+   coverage chain from exact prior artifacts. It chooses full architectural
+   review for high-assurance or insufficiently covered work, focused delta
+   review when a prior exact review plus a small delta is sufficient, and
+   lower-cost independent review when it meets the assurance floor. Every
+   artifact states what it did and did not cover. OCR-style zero selections
+   remain non-evidence for excluded production files.
+
+10. **Configuration is bounded and validated.** Freshness interval, failover
+    count, cost-estimate weights and review-assurance policy live in the
+    orchestration config. Invalid values fail validation rather than silently
+    disabling the safety contract.
+
+## Data and state
+
+Expected durable additions are additive coordinator tables or versioned JSON
+evidence records for:
+
+- capacity admissions;
+- quota observations/quarantines keyed by integration, group and window;
+- normalized terminal outcomes and raw usage evidence;
+- failover lineage linking the exhausted attempt to its replacement attempt;
+- review coverage-chain references.
+
+The exact schema is implementation detail, but migrations must be versioned
+and existing task databases must open without losing in-flight task state.
+
+## Risks / Trade-offs
+
+- **Probe inaccuracy:** provider quota can change after even a fresh probe.
+  The design accepts this and treats hard runtime evidence as authoritative
+  for subsequent admission.
+- **Extra probe latency:** refreshing before launch adds a read-only provider
+  call. The interval is short and configurable, but correctness beats speed.
+- **False terminal classification:** integrations must only return terminal
+  states from strong evidence. Ambiguity remains blocking rather than
+  encouraging duplicate workers.
+- **Over-conservative capacity use:** unknown cost conversion may defer work
+  that could have fit. This is intentional; silent exhaustion and repeated
+  large retries are worse.
+- **Reduced review scope:** delta chaining can become self-referential if
+  artifacts are weak. Exact commit binding, findings, limitations and file
+  coverage are mandatory inputs.
+
+## Migration Plan
+
+Implement behind additive schema/config changes. Existing completed tasks are
+unchanged. In-flight attempts created before this feature use conservative
+legacy handling: they may wait or block for reconciliation, but are not
+retroactively reclassified without terminal evidence. Rollback means disabling
+automatic failover while preserving admission evidence and terminal outcome
+reporting; no launch safety gate is removed.
