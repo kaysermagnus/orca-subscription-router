@@ -126,6 +126,87 @@ reported in the brief.
 - **WHEN** the mandatory brief exceeds remaining input capacity
 - **THEN** the coordinator reselects an eligible larger-context model or blocks with a size explanation
 
+### Requirement: Read-only worker enforcement
+Research and review workers SHALL be read-only. A documented per-agent matrix
+SHALL distinguish verified enforcement, supervised-only operation and
+unsupported integrations. Unattended dispatch SHALL require verified prevention
+of checkout writes while permitting the result artifact; otherwise explicit
+supervision is required. Unsupported integrations SHALL NOT launch.
+
+#### Scenario: Unsupported review integration
+- **WHEN** review is assigned to an agent without a verified launch and read-only integration
+- **THEN** the coordinator blocks or reselects a supported integration rather than launching it
+
+#### Scenario: No enforcement boundary
+- **WHEN** a supported agent has no verified write-enforcement boundary on the current host
+- **THEN** the coordinator waits for explicit supervised-read-only approval instead of unattended dispatch
+
+### Requirement: Repository metadata write boundary
+Verified unattended checkout-write prevention SHALL cover repository metadata
+as well as files in the visible worktree, including external gitdir and
+git-common-dir locations used by linked worktrees.
+
+#### Scenario: Linked worktree metadata
+- **WHEN** a read-only worker runs in a linked git worktree whose gitdir or common directory is outside the visible checkout
+- **THEN** verified unattended enforcement denies writes to those metadata locations as well as the visible checkout
+
+### Requirement: Read-only checkpoint integrity
+Read-only result evidence SHALL live outside the checkout. The coordinator
+SHALL fingerprint the checkout at dispatch and SHALL treat a post-phase
+mismatch as a blocking integrity violation. Checkout fingerprints SHALL be
+repository-wide; invocation from a subdirectory SHALL be canonicalized to the
+git worktree root rather than narrowing the fingerprint to that subdirectory.
+
+#### Scenario: Read-only checkout modification
+- **WHEN** a research or review artifact arrives after the checkout fingerprint changed
+- **THEN** the attempt is closed as an integrity violation and the task blocks for human review
+
+#### Scenario: Subdirectory invocation
+- **WHEN** the coordinator is invoked from a subdirectory of a git worktree
+- **THEN** it fingerprints and launches against the repository-wide worktree root
+
+### Requirement: Pinned launch evidence
+Before launch the coordinator SHALL verify the exact selected model against
+the live integration catalog and persist pin evidence bound to the attempt,
+instructions, checkout and agent. Unsupported or unverifiable integrations
+SHALL fail closed and SHALL NEVER fall back to an unpinned default model.
+
+#### Scenario: Catalog pin unavailable
+- **WHEN** the exact selected model cannot be verified in the live catalog at dispatch time
+- **THEN** the coordinator reselects an eligible pinned worker or defers without launching
+
+### Requirement: Completion pin evidence
+Completion SHALL require a valid result artifact bound to the task, attempt,
+phase, role and launch receipt, plus runtime evidence consistent with the
+pinned model and checkout. Contradictory runtime evidence SHALL block the
+attempt; inconclusive evidence SHALL NOT count as verified completion.
+
+#### Scenario: Runtime model mismatch
+- **WHEN** runtime evidence reports a different model than the pinned launch model
+- **THEN** the coordinator rejects completion and blocks the task for human review
+
+#### Scenario: Pending runtime evidence
+- **WHEN** a result artifact exists but runtime pin evidence has not appeared yet
+- **THEN** the task remains waiting rather than completing or dispatching another worker
+
+#### Scenario: Invalid completion evidence
+- **WHEN** a result artifact is malformed, predates dispatch or is bound to the wrong attempt, phase or role
+- **THEN** the task blocks for human review rather than silently retrying or dispatching another worker
+
+### Requirement: Lost launch receipt recovery
+A terminal or process creation receipt SHALL NOT count as completion. Lost or
+malformed receipts SHALL be reconciled using stable host evidence and the
+exact checkout binding. Zero, multiple or wrong-checkout matches SHALL remain
+ambiguous. Recovery SHALL NOT start a replacement worker.
+
+#### Scenario: Unique recovered terminal
+- **WHEN** exactly one live terminal matches the stable per-attempt identity and exact checkout
+- **THEN** the coordinator restores the receipt evidence and continues waiting for the result artifact
+
+#### Scenario: Ambiguous recovered terminal
+- **WHEN** no terminal or multiple terminals match the stable per-attempt identity
+- **THEN** the task remains blocked for reconciliation and no duplicate worker is launched
+
 ### Requirement: User interaction surface
 The coordinator SHALL provide explicit commands for every required user
 action: `subr approve ID` approves the current plan revision, `subr abandon ID`

@@ -61,7 +61,7 @@ pre-commit install --hook-type pre-commit --hook-type pre-push
 | Stage | Gates |
 |---|---|
 | commit | secret scan, py_compile, no-live-worker guard |
-| push | 124-test suite, strict OpenSpec validation, plan `--json` purity, review evidence |
+| push | full unittest suite, strict OpenSpec validation, plan `--json` purity, review evidence |
 
 Pushes require an independent review artifact covering HEAD — see `AGENTS.md`
 for the OCR-native-over-local procedure (zero cost, independent model family)
@@ -73,15 +73,64 @@ Behavioral contracts live in OpenSpec, validated strictly in CI-equivalent
 hooks:
 
 - `openspec/changes/add-phase-orchestration/` — routing, task continuity,
-  supervised execution (implemented, 124 tests)
+  supervised execution
 - `openspec/changes/add-orchestrator-memory/` — four-scope memory hierarchy,
   consolidation, optional Hindsight (specification complete, unimplemented)
 
-## Safety status
+## Execution safety gates
 
-Live unattended agent execution is gated behind two open tasks in
-`tasks.md`: the per-agent read-only enforcement matrix (4.1) and pinned-model
-verification (4.3). Everything else is exercised against fake launchers only.
+Only Devin and Antigravity currently have verified launch, receipt, artifact
+and pinned-model integrations. Claude, Codex, Copilot and unknown agents are
+unsupported for execution and fail closed rather than launching through an
+unverified path.
+
+For read-only research/review on macOS, enforcement is a process-wide
+`/usr/bin/sandbox-exec` checkout-write boundary around the whole agent process
+tree. “Checkout” is repository-wide and includes git metadata: invocation from
+a subdirectory is canonicalized to the worktree root, and external
+gitdir/git-common-dir paths used by linked worktrees are explicitly denied:
+
+- **Devin** runs headless with `--process-model in-process` so the shared
+  daemon cannot escape the boundary. Bypass permissions are used only inside
+  that boundary so the coordinator-chosen artifact can be written without an
+  interactive approval.
+- **Antigravity** runs headless with `--no-server`, an exact `--model` slug,
+  stream-json evidence and session-scoped permissions pinned to default mode
+  plus request-review. The rules deny checkout writes, all shell commands and
+  all MCP tools. Writes are allowed only to the result artifact; explicit
+  read-file permission is limited to that artifact and coordinator-supplied
+  input references such as oversized review diffs.
+- On hosts without the verified OS write boundary, read-only phases are not
+  unattended: they require explicit `--supervised-read-only` and a focused
+  terminal. Antigravity's fallback keeps stream-json visible in that terminal
+  while `tee` captures the same bytes as protected runtime-pin evidence.
+
+The enforcement boundary is **local checkout integrity**, not total machine or
+network confinement. Antigravity's browser/web/subagent built-ins are outside
+that network scope, but on macOS they cannot escape the process-wide local
+checkout-write denial; schedules are conversation-scoped and the one-shot
+headless process exits, while command and MCP bypasses are denied. Result
+evidence must live outside
+the checkout; the coordinator verifies the post-phase fingerprint against its
+own dispatch fingerprint and treats any difference as a blocking integrity
+violation. Pinned models are verified against live catalogs before launch and
+against runtime selection evidence before completion.
+
+Terminal creates explicitly target `--worktree path:<checkout>`. An unknown
+or unmanaged checkout fails before a terminal is created; Orca must never fall
+back to the active workspace. A terminal creation receipt never counts as
+completion. Lost or malformed receipts are reconciled by the stable visual
+terminal-tab title and checkout binding; zero or multiple matches remain
+ambiguous and no replacement worker is started. Malformed or wrongly bound
+result artifacts block for human review rather than silently retrying.
+Automated tests use fake launchers only.
+
+Runtime pin evidence verifies the CLI-selected model from client-generated
+stream/session journals. Live smoke runs on 2026-12-20 completed bound result
+artifacts with exact runtime pins and unchanged checkout fingerprints for both
+Devin and Antigravity. This is strong operational selection evidence, not a
+cryptographic attestation of the provider's internal serving deployment or a
+hardened defense against a deliberately malicious worker with host access.
 
 ## License
 

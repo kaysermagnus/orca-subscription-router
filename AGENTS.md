@@ -144,6 +144,10 @@ files or git history.
 
 ## Safety gates before live execution
 
-Tasks 4.1 (read-only enforcement matrix per agent) and 4.3 (pinned-model
-verification) in `openspec/changes/add-phase-orchestration/tasks.md` are open
-deliberately. Do not run unattended live agent execution until 4.1 is closed.
+The read-only enforcement matrix is implemented in `subr/integrations.py`.
+Unattended research/review is permitted only for supported integrations on
+hosts with the verified macOS sandbox-exec checkout-write boundary. Otherwise
+read-only work requires explicit `--supervised-read-only`; unsupported agents
+fail closed. Pinned-model, completion-evidence and lost-receipt requirements
+are implemented in `subr/launch.py` and `subr/execute.py`; do not weaken their
+fail-closed behavior when changing launch or resume logic.

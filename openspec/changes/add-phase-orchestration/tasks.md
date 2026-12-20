@@ -22,9 +22,9 @@
 
 ## 4. Supervised execution
 
-- [ ] 4.1 Establish the per-agent read-only enforcement matrix (flags, fingerprint verification, supervised fallback) and document it. Block unattended review where no enforcement exists.
+- [x] 4.1 Establish the per-agent read-only enforcement matrix (flags, fingerprint verification, supervised fallback) and document it. Block unattended review where no enforcement exists.
 - [x] 4.2 Add opt-in `run` and `resume` with asynchronous dispatch, approval gates and pre-dispatch eligibility rechecks. Test with fake Orca and provider responses.
-- [ ] 4.3 Verify pinned model selection, completion evidence and recovery from lost launch receipts. Block unsupported integrations.
+- [x] 4.3 Verify pinned model selection, completion evidence and recovery from lost launch receipts. Block unsupported integrations.
 - [x] 4.4 Implement validation, `review`, `escalate`, normalized failure signatures, no-op detection, correction caps and revision-bound approvals. Exercise repeated failures, cap exhaustion, quota loss and stale reviews end to end.
 
 ## 5. Release checks

@@ -18,6 +18,7 @@ import sys
 import time
 
 from . import execute as execmod
+from . import integrations
 from . import inventory as invmod
 from . import launch as launchmod
 from . import taskstore
@@ -229,8 +230,8 @@ def cmd_plan(args):
     if args.smart:
         advice = router.local_level_advice(args.task, cfg.get("local", {}))
     try:
-        preview = planmod.build_preview(args.task, inventory, pol, local_advice=advice,
-                                        opt_in=args.opt_in)
+        preview = planmod.build_preview(args.task, integrations.execution_inventory(inventory), pol,
+                                        local_advice=advice, opt_in=args.opt_in)
     except (KeyError, ValueError, TypeError) as exc:
         print(f"planning failed: {exc}", file=sys.stderr)
         return 1
@@ -332,7 +333,8 @@ def cmd_run(args):
     checkout = os.getcwd()
     try:
         tid, action, detail = execmod.run_task(
-            db, args.task, checkout, inventory, pol, launchmod.orca_launcher)
+            db, args.task, checkout, inventory, pol, launchmod.orca_launcher,
+            allow_supervised_read_only=args.supervised_read_only)
     except RuntimeError as exc:
         print(f"cannot start: {exc}", file=sys.stderr)
         return 1
@@ -353,8 +355,10 @@ def cmd_resume(args):
     if task is None:
         print(f"error: unknown task {args.id}", file=sys.stderr)
         return 2
-    action, detail = execmod.resume(db, task, os.getcwd(), inventory, pol,
-                                    launchmod.orca_launcher)
+    action, detail = execmod.resume(
+        db, task, os.getcwd(), inventory, pol, launchmod.orca_launcher,
+        allow_supervised_read_only=args.supervised_read_only,
+        recovery_launcher=launchmod.orca_recovery)
     print(f"{args.id}: {action} — {detail}")
     return 0
 
@@ -371,12 +375,18 @@ def cmd_review(args):
     if task["state"] in taskstore.TERMINAL_STATES:
         print(f"error: task already {task['state']}", file=sys.stderr)
         return 2
+    pending = execmod.pending_attempt(db, args.id)
+    if pending is not None:
+        print(f"error: attempt {pending['id']} is still pending or launch-ambiguous; "
+              "reconcile it with `subr resume` before requesting another worker", file=sys.stderr)
+        return 2
     taskstore.transition(db, args.id, task["version"], "user", "review-requested",
                          {"frontier": args.frontier}, state="reviewing", phase="review",
                          owner=None, next_action="dispatch review")
     task = taskstore.get_task(db, args.id)
-    ok, detail = execmod.dispatch(db, task, os.getcwd(), inventory, pol,
-                                  launchmod.orca_launcher)
+    ok, detail = execmod.dispatch(
+        db, task, os.getcwd(), inventory, pol, launchmod.orca_launcher,
+        allow_supervised_read_only=args.supervised_read_only)
     print(f"{args.id}: {'dispatched' if ok else 'deferred'} — {detail}")
     return 0 if ok else 2
 
@@ -389,6 +399,14 @@ def cmd_escalate(args):
     task = taskstore.get_task(db, args.id)
     if task is None:
         print(f"error: unknown task {args.id}", file=sys.stderr)
+        return 2
+    if task["state"] in taskstore.TERMINAL_STATES:
+        print(f"error: task already {task['state']}", file=sys.stderr)
+        return 2
+    pending = execmod.pending_attempt(db, args.id)
+    if pending is not None:
+        print(f"error: attempt {pending['id']} is still pending or launch-ambiguous; "
+              "reconcile it with `subr resume` before requesting another worker", file=sys.stderr)
         return 2
     taskstore.transition(db, args.id, task["version"], "user", "escalation-requested",
                          {}, state="diagnosing", phase="diagnose",
@@ -560,15 +578,21 @@ def main(argv=None):
 
     sp = sub.add_parser("run", help="create a task and start supervised multi-phase execution")
     sp.add_argument("--task", required=True)
+    sp.add_argument("--supervised-read-only", action="store_true",
+                    help="confirm you will watch an unsandboxed research/review worker")
     sp.set_defaults(fn=cmd_run)
 
     sp = sub.add_parser("resume", help="reconcile finished phases and continue a task")
     sp.add_argument("id")
+    sp.add_argument("--supervised-read-only", action="store_true",
+                    help="confirm you will watch an unsandboxed research/review worker")
     sp.set_defaults(fn=cmd_resume)
 
     sp = sub.add_parser("review", help="request independent review of the current diff")
     sp.add_argument("id")
     sp.add_argument("--frontier", action="store_true", help="require a frontier reviewer")
+    sp.add_argument("--supervised-read-only", action="store_true",
+                    help="confirm you will watch an unsandboxed review worker")
     sp.set_defaults(fn=cmd_review)
 
     sp = sub.add_parser("escalate", help="request frontier diagnosis for a stuck task")

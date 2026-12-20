@@ -1,4 +1,5 @@
 """Tests for checkpoints, briefs and result artifacts."""
+import errno
 import os
 import subprocess
 import sys
@@ -29,6 +30,15 @@ class TestCheckpoints(unittest.TestCase):
         ok, detail = C.verify_checkpoint(path, cp)
         self.assertTrue(ok, detail)
 
+    def test_subdirectory_checkout_is_normalized_to_repo_root(self):
+        path = git_repo()
+        subdir = os.path.join(path, "pkg")
+        os.makedirs(subdir)
+        root_cp = C.checkpoint(path)
+        sub_cp = C.checkpoint(subdir)
+        self.assertEqual(sub_cp, root_cp)
+        self.assertEqual(C.canonical_checkout(subdir), os.path.realpath(path))
+
     def test_edit_invalidates(self):
         path = git_repo()
         cp = C.checkpoint(path)
@@ -58,6 +68,112 @@ class TestCheckpoints(unittest.TestCase):
         ok, _ = C.verify_checkpoint(path, cp)
         self.assertFalse(ok)
 
+    def test_binary_tracked_content_change_invalidates(self):
+        path = git_repo()
+        target = os.path.join(path, "blob.bin")
+        with open(target, "wb") as f:
+            f.write(b"\x00\x01\x00\x02")
+        subprocess.run(["git", "-C", path, "add", "blob.bin"], check=True)
+        subprocess.run(["git", "-C", path, "commit", "-qm", "binary"], check=True)
+        cp = C.checkpoint(path)
+        with open(target, "wb") as f:
+            f.write(b"\x00\x03\x00\x04")
+        ok, _ = C.verify_checkpoint(path, cp)
+        self.assertFalse(ok)
+
+    def test_non_utf8_tracked_change_is_fingerprinted_not_a_crash(self):
+        path = git_repo()
+        target = os.path.join(path, "latin.txt")
+        with open(target, "wb") as f:
+            f.write(b"value=\xff\n")
+        subprocess.run(["git", "-C", path, "add", "latin.txt"], check=True)
+        subprocess.run(["git", "-C", path, "commit", "-qm", "nonutf8"], check=True)
+        cp = C.checkpoint(path)
+        with open(target, "wb") as f:
+            f.write(b"value=\xfe\n")
+        ok, detail = C.verify_checkpoint(path, cp)
+        self.assertFalse(ok)
+        self.assertIn("differs", detail)
+
+    def test_external_diff_cannot_blind_checkpoint(self):
+        path = git_repo()
+        script = os.path.join(path, "constant-diff.sh")
+        with open(script, "w") as f:
+            f.write("#!/bin/sh\nprintf 'constant\\n'\n")
+        os.chmod(script, 0o755)
+        old = os.environ.get("GIT_EXTERNAL_DIFF")
+        os.environ["GIT_EXTERNAL_DIFF"] = script
+        try:
+            with open(os.path.join(path, "a.py"), "a") as f:
+                f.write("y = 2\n")
+            cp = C.checkpoint(path)
+            with open(os.path.join(path, "a.py"), "a") as f:
+                f.write("z = 3\n")
+            ok, _ = C.verify_checkpoint(path, cp)
+        finally:
+            if old is None:
+                os.environ.pop("GIT_EXTERNAL_DIFF", None)
+            else:
+                os.environ["GIT_EXTERNAL_DIFF"] = old
+        self.assertFalse(ok)
+
+    def test_untracked_mode_change_invalidates(self):
+        path = git_repo()
+        target = os.path.join(path, "script.py")
+        with open(target, "w") as f:
+            f.write("print('x')\n")
+        cp = C.checkpoint(path)
+        os.chmod(target, 0o755)
+        ok, _ = C.verify_checkpoint(path, cp)
+        self.assertFalse(ok)
+
+    def test_untracked_leading_space_path_is_hashed_exactly(self):
+        path = git_repo()
+        target = os.path.join(path, " leading.txt")
+        with open(target, "w") as f:
+            f.write("one\n")
+        cp = C.checkpoint(path)
+        ok, detail = C.verify_checkpoint(path, cp)
+        self.assertTrue(ok, detail)
+        with open(target, "w") as f:
+            f.write("two\n")
+        ok, _ = C.verify_checkpoint(path, cp)
+        self.assertFalse(ok)
+
+    def test_untracked_non_utf8_filename_is_hashed_exactly(self):
+        path = git_repo()
+        target_bytes = os.fsencode(path) + b"/bad-\xff-name.txt"
+        try:
+            fd = os.open(target_bytes, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+        except OSError as exc:
+            if exc.errno in (errno.EINVAL, errno.EILSEQ):
+                self.skipTest("filesystem does not permit invalid UTF-8 filenames")
+            raise
+        try:
+            os.write(fd, b"one\n")
+        finally:
+            os.close(fd)
+        cp = C.checkpoint(path)
+        ok, detail = C.verify_checkpoint(path, cp)
+        self.assertTrue(ok, detail)
+        with os.fdopen(os.open(target_bytes, os.O_WRONLY), "wb") as f:
+            f.write(b"two\n")
+        ok, _ = C.verify_checkpoint(path, cp)
+        self.assertFalse(ok)
+
+    def test_untracked_symlink_retarget_invalidates(self):
+        path = git_repo()
+        for name in ("one.txt", "two.txt"):
+            with open(os.path.join(path, name), "w") as f:
+                f.write("same\n")
+        link = os.path.join(path, "link.txt")
+        os.symlink("one.txt", link)
+        cp = C.checkpoint(path)
+        os.unlink(link)
+        os.symlink("two.txt", link)
+        ok, _ = C.verify_checkpoint(path, cp)
+        self.assertFalse(ok)
+
     def test_gitignored_files_excluded(self):
         path = git_repo()
         with open(os.path.join(path, ".gitignore"), "w") as f:
@@ -80,6 +196,72 @@ class TestCheckpoints(unittest.TestCase):
         ok, detail = C.verify_checkpoint(path, cp)
         self.assertFalse(ok)
         self.assertIn("HEAD", detail)
+
+
+class TestCheckoutDiff(unittest.TestCase):
+    def test_diff_includes_tracked_edits_and_untracked_files(self):
+        path = git_repo()
+        with open(os.path.join(path, "a.py"), "a") as f:
+            f.write("feature = True\n")
+        with open(os.path.join(path, "new_module.py"), "w") as f:
+            f.write("new_value = 3\n")
+        diff = C.checkout_diff(path)
+        self.assertIn("+feature = True", diff)
+        self.assertIn("new_module.py", diff)
+        self.assertIn("+new_value = 3", diff)
+
+    def test_empty_untracked_file_is_represented(self):
+        path = git_repo()
+        open(os.path.join(path, "empty.py"), "w").close()
+        diff = C.checkout_diff(path)
+        self.assertIn("empty.py", diff)
+        self.assertIn("empty", diff.lower())
+
+    def test_untracked_symlink_diff_does_not_embed_target_contents(self):
+        path = git_repo()
+        outside = os.path.join(tempfile.mkdtemp(), "outside-secret")
+        with open(outside, "w") as f:
+            f.write("SECRET_CANARY\n")
+        os.symlink(outside, os.path.join(path, "linked-secret"))
+        diff = C.checkout_diff(path)
+        self.assertNotIn("SECRET_CANARY", diff)
+        self.assertIn("linked-secret", diff)
+        self.assertIn("120000", diff)
+        self.assertIn("symlink target:", diff)
+
+    def test_untracked_control_binary_is_marked_without_raw_control_bytes(self):
+        path = git_repo()
+        with open(os.path.join(path, "blob.bin"), "wb") as f:
+            f.write(b"\x00\x01binary-secret\n")
+        diff = C.checkout_diff(path)
+        self.assertIn("blob.bin", diff)
+        self.assertIn("binary or control-character content", diff)
+        self.assertNotIn("binary-secret", diff)
+        self.assertFalse(any(ord(c) < 32 and c not in "\n\t\r" for c in diff))
+
+    def test_display_relpath_is_utf8_inverse_and_lossy(self):
+        self.assertEqual(C._display_relpath("cafe\u0301.py"), "cafe\u0301.py")
+        display = C._display_relpath("bad-\udcff-name.bin")
+        self.assertEqual(display, "bad-�-name.bin")
+        display.encode("utf-8")
+
+    def test_untracked_non_utf8_filename_is_displayed_lossily_not_crashing_encode(self):
+        path = git_repo()
+        target_bytes = os.fsencode(path) + b"/bad-\xff-name.bin"
+        try:
+            fd = os.open(target_bytes, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+        except OSError as exc:
+            if exc.errno in (errno.EINVAL, errno.EILSEQ):
+                self.skipTest("filesystem does not permit invalid UTF-8 filenames")
+            raise
+        try:
+            os.write(fd, b"text\n")
+        finally:
+            os.close(fd)
+        diff = C.checkout_diff(path)
+        diff.encode("utf-8")
+        self.assertIn("bad-", diff)
+        self.assertNotIn("\udcff", diff)
 
 
 class TestBriefs(unittest.TestCase):
@@ -148,6 +330,18 @@ class TestResultArtifacts(unittest.TestCase):
         a = self.valid()
         a["status"] = "done"
         self.assertTrue(C.validate_result_artifact(a))
+
+    def test_json_valid_wrong_types_are_problems_not_crashes(self):
+        cases = []
+        a = self.valid(); a["status"] = ["success"]; cases.append(("status-list", a))
+        a = self.valid(); a["checks"] = None; cases.append(("checks-null", a))
+        a = self.valid(); a["findings"] = 123; cases.append(("findings-int", a))
+        a = self.valid(); a["checks"] = [{"name": None, "result": "fail"}]; cases.append(("check-name-null", a))
+        for name, artifact in cases:
+            with self.subTest(name=name):
+                problems = C.validate_result_artifact(artifact)
+                self.assertTrue(problems)
+                self.assertIsInstance(problems, list)
 
     def test_bad_check_shape(self):
         a = self.valid()
