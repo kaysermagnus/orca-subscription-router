@@ -86,7 +86,8 @@ class TestEnforcementMatrix(unittest.TestCase):
         self.assertIn("write_file(<checkout>)", flags)
         self.assertIn("command(*)", flags)
         self.assertIn("mcp(*)", flags)
-        self.assertIn("write_file(<result-artifact>)", "\n".join(agy["enforcement_flags"]))
+        self.assertIn("write_file/read_file(<result-artifact>)", "\n".join(agy["enforcement_flags"]))
+        self.assertIn("read_file(<coordinator-input-references>)", "\n".join(agy["enforcement_flags"]))
         self.assertIn("agy --no-server --settings", flags)
         self.assertIn("agentMode default", flags)
         self.assertIn("sandbox-exec", flags)
@@ -366,6 +367,7 @@ class TestLauncherReceipts(LaunchCase):
         deny = settings["permissions"]["deny"]
         artifact = self.artifact.replace("att-1", "att-2")
         self.assertIn(f"write_file({os.path.realpath(artifact)})", allow)
+        self.assertIn(f"read_file({os.path.realpath(artifact)})", allow)
         self.assertIn(f"write_file({os.path.realpath(self.checkout)})", deny)
         self.assertIn("command(*)", deny)
         self.assertIn("mcp(*)", deny)
@@ -448,6 +450,7 @@ class TestLauncherReceipts(LaunchCase):
         real = os.path.realpath(protected_input)
         self.assertIn(f'(literal "{real}")', profile)
         self.assertIn(f"write_file({real})", settings["permissions"]["deny"])
+        self.assertIn(f"read_file({real})", settings["permissions"]["allow"])
 
     def test_mutable_antigravity_does_not_deny_checkout_or_commands(self):
         launchmod.orca_launcher(

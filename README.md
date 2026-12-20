@@ -97,7 +97,9 @@ gitdir/git-common-dir paths used by linked worktrees are explicitly denied:
 - **Antigravity** runs headless with `--no-server`, an exact `--model` slug,
   stream-json evidence and session-scoped permissions pinned to default mode
   plus request-review. The rules deny checkout writes, all shell commands and
-  all MCP tools while allowing only the result artifact.
+  all MCP tools. Writes are allowed only to the result artifact; explicit
+  read-file permission is limited to that artifact and coordinator-supplied
+  input references such as oversized review diffs.
 - On hosts without the verified OS write boundary, read-only phases are not
   unattended: they require explicit `--supervised-read-only` and a focused
   terminal. Antigravity's fallback keeps stream-json visible in that terminal

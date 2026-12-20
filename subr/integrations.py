@@ -103,7 +103,8 @@ AGENT_INTEGRATIONS = {
                 "agy --no-server --settings <attempt-settings.json> (session-scoped)",
                 "agentMode default ('') and toolPermission=request-review; enableTerminalSandbox=true",
                 "permissions.deny: write_file(<checkout>), write_file(<git-metadata>), command(*), mcp(*)",
-                "permissions.allow: write_file(<result-artifact>)",
+                "permissions.allow: write_file/read_file(<result-artifact>) plus "
+                "read_file(<coordinator-input-references>)",
                 "permissions.deny: write_file(<stream/settings/pin-evidence>)",
             ],
             "supervised_flags": ["orca terminal create --focus",
@@ -154,6 +155,9 @@ AGENT_INTEGRATIONS = {
                 "A controlled default-mode write guard probe on 2026-12-20 showed write_file to "
                 "the checkout denied by the user-configured recursive write_file rule while the "
                 "exact result artifact remained writable and no probe file was created.",
+                "A hidden-home evidence probe on 2026-12-20 showed explicit read_file allow rules "
+                "are required for coordinator input references outside the checkout; with those "
+                "rules the worker read the protected input and wrote only the result artifact.",
                 "The boundary is practical checkout-write enforcement for agent tools and child "
                 "processes, not a hardened adversarial confinement or network boundary.",
             ],

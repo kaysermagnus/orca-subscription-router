@@ -540,9 +540,18 @@ def _write_file_rule(path, description):
     return f"write_file({_permission_path(path, description)})"
 
 
+def _read_file_rule(path, description):
+    return f"read_file({_permission_path(path, description)})"
+
+
 def _write_agy_settings(path, checkout, artifact_path, read_only, protected_paths,
-                        extra_deny_paths=()):
+                        extra_deny_paths=(), readable_paths=()):
     artifact_rule = _write_file_rule(artifact_path, "result artifact path")
+    allow = [artifact_rule, _read_file_rule(artifact_path, "result artifact path")]
+    for item in readable_paths or ():
+        rule = _read_file_rule(item, "coordinator input path")
+        if rule not in allow:
+            allow.append(rule)
     protected = []
     for item in protected_paths:
         if item and os.path.realpath(item) != os.path.realpath(artifact_path):
@@ -564,7 +573,7 @@ def _write_agy_settings(path, checkout, artifact_path, read_only, protected_path
         "toolPermission": "request-review",
         "enableTerminalSandbox": True,
         "permissions": {
-            "allow": [artifact_rule],
+            "allow": allow,
             "deny": deny,
         },
     }
@@ -711,7 +720,7 @@ def _launch_antigravity(model, prompt, checkout, attempt_id, read_only, supervis
                if use_sandbox else None)
     settings = _write_agy_settings(
         settings_path, checkout, artifact_path, read_only, protected,
-        extra_deny_paths=git_write_paths)
+        extra_deny_paths=git_write_paths, readable_paths=extra_protected_paths)
     agy_cmd = [verification.get("agy_path") or "agy"]
     if read_only:
         agy_cmd.append("--no-server")
