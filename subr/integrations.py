@@ -20,7 +20,7 @@ READ_ONLY_ROLES = {"research", "review"}
 MACOS_SANDBOX_EXEC = "/usr/bin/sandbox-exec"
 
 
-def antigravity_write_sandbox_available():
+def write_sandbox_available():
     """Whether this host has the verified checkout-write sandbox primitive."""
     return (sys.platform == "darwin" and os.path.isfile(MACOS_SANDBOX_EXEC)
             and os.access(MACOS_SANDBOX_EXEC, os.X_OK))
@@ -41,17 +41,31 @@ AGENT_INTEGRATIONS = {
             "recovery": "unique per-attempt terminal title reconciliation",
         },
         "read_only": {
-            "mode": SUPERVISED,
-            "enforcement_flags": [],
+            "mode": ENFORCED,
+            "enforcement_flags": [
+                "sandbox-exec -f <attempt-profile> with deny file-write*(subpath <checkout>)",
+                "devin --process-model in-process --permission-mode dangerous "
+                "--respect-workspace-trust false -p",
+            ],
             "supervised_flags": ["devin --permission-mode normal", "orca terminal create --focus"],
             "fingerprint": "required",
             "evidence": [
-                "Devin CLI 3000.17.20 exposes permission modes normal, accept-edits, smart, "
-                "dangerous and autonomous; none is a read-only mode.",
-                "Devin --sandbox is documented as Research Preview sandboxing for exec-tool "
-                "processes, not as a path-scoped write boundary for edit/write tools.",
-                "No verified mode can deny checkout writes while permitting only the "
-                "coordinator's result artifact.",
+                "Devin CLI 3000.17.20 documents --process-model in-process as the alternative "
+                "to the shared background daemon, so the whole worker process tree can inherit "
+                "the macOS checkout-write denial.",
+                "dangerous/bypass mode is used only inside that OS-enforced boundary so direct "
+                "edit/write tools can write the coordinator artifact without interactive approval; "
+                "it is not itself the enforcement mechanism.",
+                "The macOS sandbox-exec profile wraps the entire CLI process, covering direct "
+                "edit/write tools, hooks, plugins, MCP/server children and shell commands rather "
+                "than relying only on the agent permission engine.",
+                "sandbox-exec is a Darwin-only primitive; on hosts without it Devin read-only "
+                "work is supervised rather than unattended.",
+                "The enforcement boundary is local checkout integrity: the artifact itself must "
+                "be outside the checkout, while writes elsewhere remain outside the fingerprint's scope.",
+                "macOS probes on 2026-12-20 verified that file-write* literal denials block append, "
+                "create, unlink and rename of coordinator evidence files; inherited stdout/stderr "
+                "streams are diagnostic evidence, not tamper-proof audit channels.",
             ],
         },
     },
@@ -91,6 +105,13 @@ AGENT_INTEGRATIONS = {
                 "read-only work is supervised rather than unattended.",
                 "The enforcement boundary is checkout integrity: the artifact itself must be "
                 "outside the checkout, while writes elsewhere remain outside the fingerprint's scope.",
+                "macOS probes on 2026-12-20 verified that file-write* literal denials block append, "
+                "create, unlink and rename of coordinator evidence files; inherited stdout/stderr "
+                "streams are diagnostic evidence, not tamper-proof audit channels.",
+                "Official headless documentation says a valid --model override is reported as the "
+                "model in use and an unknown override exits instead of silently falling back. This "
+                "verifies CLI model selection; it is not a cryptographic attestation of the provider's "
+                "internal serving deployment.",
                 "Headless auto mode soft-denies unapproved actions; the exact artifact path is "
                 "explicitly allowed so the result channel remains usable.",
             ],
@@ -164,7 +185,7 @@ def launch_supported(agent):
 
 def readonly_mode(agent):
     mode = integration(agent).get("read_only", {}).get("mode", UNSUPPORTED)
-    if agent == "antigravity" and mode == ENFORCED and not antigravity_write_sandbox_available():
+    if agent in ("antigravity", "devin") and mode == ENFORCED and not write_sandbox_available():
         return SUPERVISED
     return mode
 
@@ -185,7 +206,7 @@ def readonly_enforcement_evidence(agent):
     launch = entry.get("launch", {})
     mode = readonly_mode(agent)
     basis = list(ro.get("evidence", []))
-    if agent == "antigravity" and ro.get("mode") == ENFORCED and mode != ENFORCED:
+    if agent in ("antigravity", "devin") and ro.get("mode") == ENFORCED and mode != ENFORCED:
         basis.append("host lacks the verified sandbox-exec checkout-write boundary")
     return {
         "agent": agent,

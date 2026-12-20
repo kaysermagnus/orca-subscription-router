@@ -76,7 +76,7 @@ class ExecCase(unittest.TestCase):
         self.pol = P.load_policy({"orchestration": {}})
         self.launched = []
         self._sandbox_patch = patch(
-            "subr.integrations.antigravity_write_sandbox_available", return_value=True)
+            "subr.integrations.write_sandbox_available", return_value=True)
         self._sandbox_patch.start()
 
     def tearDown(self):
@@ -408,7 +408,21 @@ class TestReadOnlySupervisionGate(ExecCase):
         self.assertTrue(self.launched[0]["metadata"]["read_only"])
         self.assertFalse(self.launched[0]["metadata"]["supervised"])
 
-    def test_unsandboxed_research_does_not_launch_without_explicit_supervision(self):
+    def test_enforced_devin_research_launches_without_explicit_supervision(self):
+        with patch("subr.integrations.write_sandbox_available", return_value=True):
+            tid, action, detail = EX.run_task(self.db, "implement a small feature", self.checkout,
+                                              self.inv, self.pol, self.launcher)
+        self.assertIsNotNone(tid)
+        self.assertEqual(action, "dispatched", detail)
+        self.assertEqual(self.launched[0]["agent"], "devin")
+        self.assertTrue(self.launched[0]["metadata"]["read_only"])
+        self.assertFalse(self.launched[0]["metadata"]["supervised"])
+        row = self.db.execute("SELECT evidence FROM attempts WHERE task_id=?", (tid,)).fetchone()
+        enforcement = json.loads(row["evidence"])["enforcement"]
+        self.assertEqual(enforcement["mode"], "enforced")
+
+    @patch("subr.integrations.write_sandbox_available", return_value=False)
+    def test_unsandboxed_research_does_not_launch_without_explicit_supervision(self, _sandbox):
         tid, action, detail = EX.run_task(self.db, "implement a small feature", self.checkout,
                                           self.inv, self.pol, self.launcher)
         self.assertIsNotNone(tid)

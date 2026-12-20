@@ -291,13 +291,26 @@ def _path_within(path, parent):
         return False
 
 
+def _terminal_worktree_path(terminal):
+    """Best-effort canonical checkout binding from current Orca receipt shapes."""
+    direct = terminal.get("worktreePath")
+    if isinstance(direct, str) and direct:
+        return direct
+    worktree_id = terminal.get("worktreeId")
+    if isinstance(worktree_id, str) and "::" in worktree_id:
+        candidate = worktree_id.split("::", 1)[1]
+        if candidate:
+            return candidate
+    return None
+
+
 def _validate_terminal_success(obj, title, checkout, recovery):
     result = obj.get("result") if isinstance(obj, dict) else None
     terminal = result.get("terminal") if isinstance(result, dict) else None
     if not isinstance(terminal, dict) or not isinstance(terminal.get("handle"), str) or not terminal["handle"]:
         raise AmbiguousLaunch("Orca terminal-create response has no usable terminal handle",
                               recovery=recovery, receipt=obj)
-    worktree_path = terminal.get("worktreePath")
+    worktree_path = _terminal_worktree_path(terminal)
     if not worktree_path or not _same_path(worktree_path, checkout):
         raise AmbiguousLaunch(
             f"terminal was created without a verified binding to checkout {checkout!r}",
@@ -433,12 +446,12 @@ def _write_text_once(path, text, description):
         raise LaunchError(f"could not write {description}: {exc}") from exc
 
 
-def _write_agy_sandbox_profile(path, checkout, protected_paths=()):
+def _write_sandbox_profile(path, checkout, protected_paths=()):
     """Write a process-wide macOS checkout-write denial profile.
 
     The profile intentionally uses ``allow default`` plus a path-scoped write
     denial: read-only enforcement guarantees checkout integrity, not confinement
-    of every write anywhere on the machine. Child processes, hooks and the agy
+    of every write anywhere on the machine. Child processes, hooks and the agent
     host process all inherit the denial.
     """
     real = os.path.realpath(checkout)
@@ -453,7 +466,7 @@ def _write_agy_sandbox_profile(path, checkout, protected_paths=()):
     for _, item in paths[1:]:
         profile += f"(deny file-write*\n  (literal \"{item}\"))\n"
     profile += f"(deny file-write*\n  (subpath \"{real}\"))\n"
-    _write_text_once(path, profile, "agy sandbox-exec profile")
+    _write_text_once(path, profile, "sandbox-exec profile")
     return {
         "path": path,
         "sha256": hashlib.sha256(profile.encode()).hexdigest(),
@@ -524,19 +537,49 @@ def _merge_runtime_audit(runtime, audit):
 
 
 def _launch_devin(model, prompt, checkout, attempt_id, read_only, supervised,
-                  verification, pin_evidence_path, runner):
+                  verification, artifact_path, evidence_dir, instructions_path,
+                  pin_evidence_path, runner):
     _validate_prompt(prompt)
-    devin_cmd = [verification.get("devin_path") or "devin", "--model", model]
-    if read_only and supervised:
-        devin_cmd.extend(["--permission-mode", "normal"])
-    devin_cmd.extend(["--", prompt])
-    title = f"subr-{attempt_id}" if attempt_id else "subr-worker"
-    shell_command = shlex.join(devin_cmd)
+    attempt = attempt_id or "worker"
+    use_sandbox = read_only and not supervised and integrations.write_sandbox_available()
+    if read_only and not supervised and not use_sandbox:
+        raise UnsupportedIntegration(
+            "unattended Devin read-only execution requires the verified macOS "
+            "sandbox-exec checkout-write boundary; run explicitly supervised instead")
+    devin_cmd = [verification.get("devin_path") or "devin"]
     runtime_pin = {"method": "devin-session-db", "status": "pending", "pin": model}
+    sandbox = None
+    stdout_path = stderr_path = None
+    if use_sandbox:
+        stdout_path = os.path.realpath(os.path.join(evidence_dir, f"{attempt}.devin-stdout.log"))
+        stderr_path = os.path.realpath(os.path.join(evidence_dir, f"{attempt}.devin-stderr.log"))
+        sandbox_path = os.path.realpath(os.path.join(evidence_dir, f"{attempt}.devin-sandbox.sb"))
+        protected = [stdout_path, stderr_path, instructions_path, pin_evidence_path, sandbox_path]
+        _write_pin_evidence(pin_evidence_path, "devin", model, prompt, verification)
+        sandbox = _write_sandbox_profile(sandbox_path, checkout, protected)
+        devin_cmd.extend([
+            "--process-model", "in-process",
+            "--permission-mode", "dangerous",
+            "--respect-workspace-trust", "false",
+            "--model", model,
+            "-p", "--", prompt,
+        ])
+        launch_cmd = [integrations.MACOS_SANDBOX_EXEC, "-f", sandbox_path] + devin_cmd
+        shell_command = (shlex.join(launch_cmd) + " < /dev/null > " + shlex.quote(stdout_path) +
+                         " 2> " + shlex.quote(stderr_path))
+        runtime_pin.update(stdout_log=stdout_path, stderr_log=stderr_path,
+                           sandbox_profile=sandbox_path)
+    else:
+        devin_cmd.extend(["--model", model])
+        if read_only and supervised:
+            devin_cmd.extend(["--permission-mode", "normal"])
+        devin_cmd.extend(["--", prompt])
+        shell_command = shlex.join(devin_cmd)
+        _write_pin_evidence(pin_evidence_path, "devin", model, prompt, verification)
+    title = f"subr-{attempt_id}" if attempt_id else "subr-worker"
     recovery = _copy_launch_evidence(
         {"kind": "terminal-title", "title": title, "command": None},
         verification, runtime_pin)
-    _write_pin_evidence(pin_evidence_path, "devin", model, prompt, verification)
     cmd = _terminal_create_command(title, shell_command, supervised=read_only and supervised)
     recovery["command"] = cmd
     out = _run_orca(cmd, checkout, runner, recovery)
@@ -548,6 +591,15 @@ def _launch_devin(model, prompt, checkout, attempt_id, read_only, supervised,
     receipt["model_verification"] = verification
     receipt["runtime_pin"] = runtime_pin
     recovery["runtime_pin"] = runtime_pin
+    if use_sandbox:
+        receipt["permission_evidence"] = {
+            "sandbox_profile": sandbox,
+            "stdout_log": stdout_path,
+            "stderr_log": stderr_path,
+            "boundary": ("the sandboxed in-process CLI cannot write the checkout; bypass "
+                         "permissions are used only so the coordinator artifact can be "
+                         "written without interactive approval"),
+        }
     receipt["recovery"] = recovery
     return receipt
 
@@ -565,7 +617,7 @@ def _launch_antigravity(model, prompt, checkout, attempt_id, read_only, supervis
     stderr_path = os.path.realpath(os.path.join(evidence_dir, f"{attempt}.agy-stderr.log"))
     settings_path = os.path.realpath(os.path.join(evidence_dir, f"{attempt}.agy-settings.json"))
     sandbox_path = os.path.realpath(os.path.join(evidence_dir, f"{attempt}.agy-sandbox.sb"))
-    use_sandbox = read_only and integrations.antigravity_write_sandbox_available()
+    use_sandbox = read_only and integrations.write_sandbox_available()
     if read_only and not supervised and not use_sandbox:
         raise UnsupportedIntegration(
             "unattended Antigravity read-only execution requires the verified macOS "
@@ -573,7 +625,7 @@ def _launch_antigravity(model, prompt, checkout, attempt_id, read_only, supervis
     _write_pin_evidence(pin_evidence_path, "antigravity", model, prompt, verification)
     protected = [stream_path, stderr_path, settings_path, instructions_path, pin_evidence_path,
                  sandbox_path]
-    sandbox = (_write_agy_sandbox_profile(sandbox_path, checkout, protected)
+    sandbox = (_write_sandbox_profile(sandbox_path, checkout, protected)
                if use_sandbox else None)
     settings = _write_agy_settings(
         settings_path, checkout, artifact_path, read_only, protected)
@@ -640,17 +692,18 @@ def orca_launcher(agent, model, prompt, checkout, *, attempt_id=None, read_only=
     if read_only:
         _validate_readonly_evidence_outside(
             checkout, [artifact_path, evidence_dir, instructions_path, pin_evidence_path])
-    if (agent == "antigravity" and read_only and not supervised
-            and not integrations.antigravity_write_sandbox_available()):
+    if (agent in LAUNCHABLE and read_only and not supervised
+            and not integrations.write_sandbox_available()):
         raise UnsupportedIntegration(
-            "unattended Antigravity read-only execution requires the verified macOS "
+            f"unattended {agent} read-only execution requires the verified macOS "
             "sandbox-exec checkout-write boundary; run explicitly supervised instead")
     runner = runner or subprocess.run
     catalog_verifier = catalog_verifier or verify_model_pin
     verification = catalog_verifier(agent, model)
     if agent == "devin":
         return _launch_devin(model, prompt, checkout, attempt_id, read_only, supervised,
-                             verification, pin_evidence_path, runner)
+                             verification, artifact_path, evidence_dir, instructions_path,
+                             pin_evidence_path, runner)
     return _launch_antigravity(model, prompt, checkout, attempt_id, read_only, supervised,
                                verification, artifact_path, evidence_dir, instructions_path,
                                pin_evidence_path, runner)
@@ -764,11 +817,50 @@ def audit_runtime_pin(agent, model, prompt, checkout, runtime, expected_pin=None
             "reason": f"unknown runtime pin evidence method {method!r}"}
 
 
+def _visual_pane_handles(node):
+    """Yield terminal handles from Orca's visual-layout pane tree."""
+    if not isinstance(node, dict):
+        return
+    if node.get("type") in ("split", "pane-split"):
+        yield from _visual_pane_handles(node.get("first"))
+        yield from _visual_pane_handles(node.get("second"))
+        return
+    handle = node.get("handle")
+    if isinstance(handle, str) and handle:
+        yield handle
+
+
+def _visual_groups(node):
+    if not isinstance(node, dict):
+        return
+    if node.get("type") in ("split", "pane-split"):
+        yield from _visual_groups(node.get("first"))
+        yield from _visual_groups(node.get("second"))
+        return
+    if isinstance(node.get("tabs"), list):
+        yield node
+
+
+def _visual_title_handles(layouts, title):
+    """Handles under stable visual tab titles (not agent-repaintable pane titles)."""
+    handles = set()
+    if not isinstance(layouts, list):
+        return handles
+    for layout in layouts:
+        if not isinstance(layout, dict):
+            continue
+        for group in _visual_groups(layout.get("root")):
+            for tab in group["tabs"]:
+                if isinstance(tab, dict) and tab.get("title") == title:
+                    handles.update(_visual_pane_handles(tab.get("panes")))
+    return handles
+
+
 def _recover_terminal_by_title(recovery, checkout, runner):
     title = recovery.get("title")
     if not title:
         raise AmbiguousLaunch("the terminal recovery record has no unique title", recovery=recovery)
-    cmd = [providers.orca(), "terminal", "list", "--json"]
+    cmd = [providers.orca(), "terminal", "list", "--include-visual-layouts", "--json"]
     try:
         out = runner(cmd, capture_output=True, timeout=20, cwd=checkout)
     except subprocess.TimeoutExpired as exc:
@@ -784,9 +876,10 @@ def _recover_terminal_by_title(recovery, checkout, runner):
     if not isinstance(terminals, list):
         raise AmbiguousLaunch("terminal inventory response was malformed",
                               recovery=recovery, receipt=payload)
+    title_handles = _visual_title_handles(payload.get("result", {}).get("visualLayouts"), title)
     matches = []
     for terminal in terminals:
-        if not isinstance(terminal, dict) or terminal.get("title") != title:
+        if not isinstance(terminal, dict) or terminal.get("handle") not in title_handles:
             continue
         path = terminal.get("worktreePath")
         if not path or not _same_path(path, checkout):

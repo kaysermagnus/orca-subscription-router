@@ -43,7 +43,7 @@ class LaunchCase(unittest.TestCase):
         os.environ["SUBR_DEVIN_DB"] = os.path.join(self.checkout, "absent-devin.db")
         self.commands = []
         self._sandbox_patch = patch(
-            "subr.integrations.antigravity_write_sandbox_available", return_value=True)
+            "subr.integrations.write_sandbox_available", return_value=True)
         self._sandbox_patch.start()
 
     def tearDown(self):
@@ -67,15 +67,18 @@ class LaunchCase(unittest.TestCase):
         return fake
 
     def terminal_success(self, title="subr-att-1"):
+        # Orca 1.x terminal-create receipts carry the canonical worktreeId but
+        # omit the denormalized worktreePath present in terminal show/list.
         return {"ok": True, "result": {"terminal": {
-            "handle": "term-1", "title": title, "worktreePath": self.checkout,
+            "handle": "term-1", "title": title,
+            "worktreeId": "repo-test::" + self.checkout,
         }}}
 
 
 class TestEnforcementMatrix(unittest.TestCase):
     def test_matrix_is_fail_closed_and_artifact_compatible(self):
-        with patch("subr.integrations.antigravity_write_sandbox_available", return_value=True):
-            self.assertEqual(integrations.readonly_mode("devin"), integrations.SUPERVISED)
+        with patch("subr.integrations.write_sandbox_available", return_value=True):
+            self.assertEqual(integrations.readonly_mode("devin"), integrations.ENFORCED)
             self.assertEqual(integrations.readonly_mode("antigravity"), integrations.ENFORCED)
             agy = integrations.readonly_enforcement_evidence("antigravity")
         flags = "\n".join(agy["enforcement_flags"])
@@ -86,25 +89,30 @@ class TestEnforcementMatrix(unittest.TestCase):
         self.assertIn("sandbox-exec", flags)
         self.assertEqual(agy["fingerprint"], "required")
         devin = integrations.readonly_enforcement_evidence("devin")
-        self.assertEqual(devin["enforcement_flags"], [])
-        self.assertTrue(devin["supervised_flags"])
+        self.assertIn("sandbox-exec", "\n".join(devin["enforcement_flags"]))
+        self.assertEqual(devin["supervised_flags"], [])
         for agent in ("claude", "codex", "copilot", "unknown"):
             self.assertFalse(integrations.launch_supported(agent))
             self.assertEqual(integrations.readonly_mode(agent), integrations.UNSUPPORTED)
 
-    def test_antigravity_enforcement_requires_a_verified_os_write_sandbox(self):
-        with patch("subr.integrations.antigravity_write_sandbox_available", return_value=False):
+    def test_cli_enforcement_requires_a_verified_os_write_sandbox(self):
+        with patch("subr.integrations.write_sandbox_available", return_value=False):
             self.assertEqual(integrations.readonly_mode("antigravity"), integrations.SUPERVISED)
+            self.assertEqual(integrations.readonly_mode("devin"), integrations.SUPERVISED)
             evidence = integrations.readonly_enforcement_evidence("antigravity")
         self.assertEqual(evidence["mode"], integrations.SUPERVISED)
         self.assertTrue(evidence["supervised_flags"])
 
     def test_matrix_documentation_names_receipt_recovery(self):
-        text = integrations.matrix_markdown()
+        with patch("subr.integrations.write_sandbox_available", return_value=True):
+            text = integrations.matrix_markdown()
         self.assertIn("terminal title", text)
         self.assertIn("write_file(<checkout>)", text)
         self.assertIn("stream-json init", text)
-        self.assertIn("none verified; fingerprint mandatory", text)
+        self.assertIn("devin --process-model in-process", text)
+        with patch("subr.integrations.write_sandbox_available", return_value=False):
+            fallback_text = integrations.matrix_markdown()
+        self.assertIn("unavailable on this host; fingerprint mandatory", fallback_text)
 
 
 class TestModelPinResolution(unittest.TestCase):
@@ -204,6 +212,13 @@ class TestLauncherReceipts(LaunchCase):
             pin = json.load(f)
         self.assertEqual(pin["verification"]["model"], "swe-2-1-high")
 
+    def test_terminal_receipt_uses_canonical_worktree_id_when_path_is_denormalized(self):
+        receipt = launchmod.orca_launcher(
+            "devin", "swe-2-1-high", "inspect the diff", self.checkout,
+            catalog_verifier=catalog_ok, runner=self.runner(self.terminal_success()),
+            **self.metadata())
+        self.assertEqual(receipt["handle"], "term-1")
+
     def test_terminal_receipt_without_checkout_binding_is_ambiguous(self):
         payload = {"ok": True, "result": {"terminal": {
             "handle": "term-unbound", "title": "subr-att-1", "worktreePath": "",
@@ -212,6 +227,73 @@ class TestLauncherReceipts(LaunchCase):
             launchmod.orca_launcher(
                 "devin", "swe-2-1-high", "inspect the diff", self.checkout,
                 catalog_verifier=catalog_ok, runner=self.runner(payload), **self.metadata())
+
+    def test_enforced_devin_readonly_uses_in_process_headless_cli_and_write_boundary(self):
+        receipt = launchmod.orca_launcher(
+            "devin", "swe-2-1-high", "inspect the diff", self.checkout,
+            read_only=True, supervised=False,
+            catalog_verifier=catalog_ok, runner=self.runner(self.terminal_success("subr-att-2")),
+            **self.metadata("att-2"))
+        cmd, kwargs = self.commands[0]
+        self.assertNotIn("--focus", cmd)
+        self.assertEqual(kwargs.get("cwd"), self.checkout)
+        parts = shlex.split(cmd[cmd.index("--command") + 1])
+        self.assertEqual(parts[:2], ["/usr/bin/sandbox-exec", "-f"])
+        profile_path = parts[2]
+        self.assertEqual(parts[3], "/test/bin/devin")
+        self.assertEqual(parts[parts.index("--process-model") + 1], "in-process")
+        self.assertEqual(parts[parts.index("--permission-mode") + 1], "dangerous")
+        self.assertEqual(parts[parts.index("--respect-workspace-trust") + 1], "false")
+        self.assertEqual(parts[parts.index("--model") + 1], "swe-2-1-high")
+        self.assertIn("-p", parts)
+        self.assertEqual(parts[parts.index("--") + 1], "inspect the diff")
+        stdout_path = receipt["runtime_pin"]["stdout_log"]
+        stderr_path = receipt["runtime_pin"]["stderr_log"]
+        self.assertEqual(parts[parts.index(">") + 1], stdout_path)
+        self.assertEqual(parts[-1], stderr_path)
+        with open(profile_path) as f:
+            profile = f.read()
+        self.assertIn(f'(subpath "{os.path.realpath(self.checkout)}")', profile)
+        for protected in (stdout_path, stderr_path,
+                          self.instructions.replace("att-1", "att-2"),
+                          self.pin_evidence.replace("att-1", "att-2"), profile_path):
+            self.assertIn(f'(literal "{os.path.realpath(protected)}")', profile)
+        artifact = self.artifact.replace("att-1", "att-2")
+        self.assertNotIn(f'(literal "{os.path.realpath(artifact)}")', profile)
+        self.assertEqual(receipt["runtime_pin"]["method"], "devin-session-db")
+        self.assertEqual(receipt["runtime_pin"]["pin"], "swe-2-1-high")
+
+    def test_mutable_devin_does_not_use_the_readonly_process_sandbox(self):
+        launchmod.orca_launcher(
+            "devin", "swe-2-1-high", "implement the diff", self.checkout,
+            read_only=False, catalog_verifier=catalog_ok,
+            runner=self.runner(self.terminal_success()), **self.metadata())
+        cmd, _ = self.commands[0]
+        parts = shlex.split(cmd[cmd.index("--command") + 1])
+        self.assertEqual(parts[0], "/test/bin/devin")
+        self.assertNotIn("--process-model", parts)
+        self.assertNotIn("dangerous", parts)
+
+    def test_unattended_devin_readonly_requires_os_write_sandbox(self):
+        with patch("subr.integrations.write_sandbox_available", return_value=False):
+            with self.assertRaises(launchmod.UnsupportedIntegration):
+                launchmod.orca_launcher(
+                    "devin", "swe-2-1-high", "inspect the diff", self.checkout,
+                    read_only=True, supervised=False, catalog_verifier=catalog_ok,
+                    runner=self.runner(self.terminal_success()), **self.metadata())
+        self.assertEqual(self.commands, [])
+
+    def test_supervised_devin_readonly_may_launch_without_os_write_sandbox(self):
+        with patch("subr.integrations.write_sandbox_available", return_value=False):
+            launchmod.orca_launcher(
+                "devin", "swe-2-1-high", "inspect the diff", self.checkout,
+                read_only=True, supervised=True, catalog_verifier=catalog_ok,
+                runner=self.runner(self.terminal_success()), **self.metadata())
+        cmd, _ = self.commands[0]
+        self.assertIn("--focus", cmd)
+        parts = shlex.split(cmd[cmd.index("--command") + 1])
+        self.assertEqual(parts[0], "/test/bin/devin")
+        self.assertNotIn("--process-model", parts)
 
     def test_antigravity_launch_uses_direct_headless_cli_and_write_boundary(self):
         receipt = launchmod.orca_launcher(
@@ -290,7 +372,7 @@ class TestLauncherReceipts(LaunchCase):
         self.assertNotIn("mcp(*)", deny)
 
     def test_unattended_readonly_requires_os_write_sandbox(self):
-        with patch("subr.integrations.antigravity_write_sandbox_available", return_value=False):
+        with patch("subr.integrations.write_sandbox_available", return_value=False):
             with self.assertRaises(launchmod.UnsupportedIntegration):
                 launchmod.orca_launcher(
                     "antigravity", "gemini-4-neon", "review this", self.checkout,
@@ -299,7 +381,7 @@ class TestLauncherReceipts(LaunchCase):
         self.assertEqual(self.commands, [])
 
     def test_supervised_readonly_may_launch_without_os_write_sandbox(self):
-        with patch("subr.integrations.antigravity_write_sandbox_available", return_value=False):
+        with patch("subr.integrations.write_sandbox_available", return_value=False):
             launchmod.orca_launcher(
                 "antigravity", "gemini-4-neon", "review this", self.checkout,
                 read_only=True, supervised=True, catalog_verifier=catalog_ok,
@@ -485,22 +567,56 @@ class TestRuntimePinAudit(LaunchCase):
 
 
 class TestRecovery(LaunchCase):
-    def test_terminal_title_reconciliation_recovers_unique_handle(self):
-        payload = {"ok": True, "result": {"terminals": [
+    def pane_tree(self, handles):
+        nodes = [{"type": "pane", "handle": handle, "tabId": "tab-1",
+                  "leafId": "leaf-" + handle} for handle in handles]
+        while len(nodes) > 1:
+            second = nodes.pop()
+            first = nodes.pop()
+            nodes.append({"type": "pane-split", "direction": "horizontal",
+                          "first": first, "second": second})
+        return nodes[0]
+
+    def visual_layout(self, title, handles, worktree=None):
+        return {"worktreePath": worktree or self.checkout,
+                "root": {"type": "group", "groupId": "group-1", "tabs": [
+                    {"tabId": "tab-1", "title": title, "panes": self.pane_tree(handles)},
+                ]}}
+
+    def list_payload(self, terminals, layouts):
+        return {"ok": True, "result": {"terminals": terminals, "visualLayouts": layouts}}
+
+    def test_terminal_title_reconciliation_recovers_unique_handle_by_visual_tab_title(self):
+        payload = self.list_payload([
             {"handle": "wrong-checkout", "title": "subr-att-9", "worktreePath": "/elsewhere"},
-            {"handle": "term-9", "title": "subr-att-9", "worktreePath": self.checkout},
-        ]}}
+            # Agent CLIs may repaint terminals[].title; the stable recovery key is
+            # the visual tab title set by terminal create.
+            {"handle": "term-9", "title": "agent-controlled-title", "worktreePath": self.checkout},
+        ], [self.visual_layout("subr-att-9", ["term-9"])])
         receipt = launchmod.orca_recovery({"kind": "terminal-title", "title": "subr-att-9"},
                                           self.checkout, runner=self.runner(payload))
         cmd, _ = self.commands[0]
         self.assertEqual(cmd[:3], ["orca", "terminal", "list"])
+        self.assertIn("--include-visual-layouts", cmd)
         self.assertEqual(receipt["handle"], "term-9")
         self.assertTrue(receipt["recovered"])
 
+    def test_terminal_title_reconciliation_handles_nested_visual_layouts(self):
+        layout = self.visual_layout("subr-att-9", ["term-9"])
+        nested = {"type": "split", "direction": "horizontal",
+                  "first": {"type": "group", "groupId": "empty", "tabs": []},
+                  "second": layout["root"]}
+        payload = self.list_payload([
+            {"handle": "term-9", "title": "repainted", "worktreePath": self.checkout},
+        ], [{"worktreePath": self.checkout, "root": nested}])
+        receipt = launchmod.orca_recovery({"kind": "terminal-title", "title": "subr-att-9"},
+                                          self.checkout, runner=self.runner(payload))
+        self.assertEqual(receipt["handle"], "term-9")
+
     def test_terminal_recovery_preserves_pin_and_runtime_evidence(self):
-        payload = {"ok": True, "result": {"terminals": [
-            {"handle": "term-9", "title": "subr-att-9", "worktreePath": self.checkout},
-        ]}}
+        payload = self.list_payload([
+            {"handle": "term-9", "title": "repainted", "worktreePath": self.checkout},
+        ], [self.visual_layout("subr-att-9", ["term-9"])])
         runtime = {"method": "agy-stream-json-init", "status": "pending",
                    "pin": "gemini-4-neon-high", "stream_log": "/tmp/stream"}
         verification = {"method": "fake-catalog", "model": "gemini-4-neon",
@@ -512,19 +628,25 @@ class TestRecovery(LaunchCase):
         self.assertEqual(receipt["model_verification"], verification)
 
     def test_terminal_without_checkout_binding_is_not_accepted(self):
-        payload = {"ok": True, "result": {"terminals": [
-            {"handle": "term-unbound", "title": "subr-att-9", "worktreePath": ""},
-        ]}}
+        payload = self.list_payload([
+            {"handle": "term-unbound", "title": "repainted", "worktreePath": ""},
+        ], [self.visual_layout("subr-att-9", ["term-unbound"])])
         with self.assertRaises(launchmod.AmbiguousLaunch):
             launchmod.orca_recovery({"kind": "terminal-title", "title": "subr-att-9"},
                                     self.checkout, runner=self.runner(payload))
 
     def test_terminal_title_conflict_or_absence_remains_ambiguous(self):
-        for terminals in ([], [
-                {"handle": "a", "title": "subr-att-9", "worktreePath": self.checkout},
-                {"handle": "b", "title": "subr-att-9", "worktreePath": self.checkout}]):
+        cases = [
+            ([], []),
+            ([{"handle": "a", "title": "one", "worktreePath": self.checkout},
+              {"handle": "b", "title": "two", "worktreePath": self.checkout}],
+             [self.visual_layout("subr-att-9", ["a", "b"])]),
+            ([{"handle": "a", "title": "one", "worktreePath": self.checkout}],
+             []),
+        ]
+        for terminals, layouts in cases:
             self.commands.clear()
-            payload = {"ok": True, "result": {"terminals": terminals}}
+            payload = self.list_payload(terminals, layouts)
             with self.assertRaises(launchmod.AmbiguousLaunch):
                 launchmod.orca_recovery({"kind": "terminal-title", "title": "subr-att-9"},
                                         self.checkout, runner=self.runner(payload))
