@@ -44,7 +44,9 @@ _USAGE_LIMIT_PATTERNS = tuple(re.compile(p, re.IGNORECASE) for p in (
     r"insufficient_quota",
 ))
 _RESET_PATTERN = re.compile(
-    r"resets in ((?:\d+\s*(?:hours?|days?|minutes?|seconds?|[dhms](?![a-z]))\s*)+)",
+    # horizontal whitespace only: multi-unit durations are single-line evidence,
+    # and newline-separated numbers belong to unrelated text
+    r"resets in ((?:\d+[ \t]*(?:hours?|days?|minutes?|seconds?|[dhms](?![a-z]))[ \t]*)+)",
     re.IGNORECASE)
 _WINDOW_PATTERN = re.compile(r"(\d+)[ -](hour|day|week)(?:ly)?\b", re.IGNORECASE)
 _RATE_LIMIT_PATTERN = re.compile(
