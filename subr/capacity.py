@@ -57,11 +57,20 @@ def _nonnegative_int(value):
 
 
 def _jsonable(value):
-    try:
-        json.dumps(value)
-    except (TypeError, ValueError):
-        return False
-    return True
+    if value is None or isinstance(value, (str, bool)):
+        return True
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return math.isfinite(value)
+    if isinstance(value, list):
+        return all(_jsonable(item) for item in value)
+    if isinstance(value, dict):
+        return all(isinstance(key, str) and _jsonable(item)
+                   for key, item in value.items())
+    return False
+
+
+def _canonical_json(value):
+    return json.dumps(value, sort_keys=True, allow_nan=False)
 
 
 def _validate_windows(windows):
@@ -232,10 +241,10 @@ def record_admission(db, record):
                 (record["id"], record["lineage_id"], record["version"], record["task_id"],
                  record["attempt_id"], record["role"], record["agent"], record["model"],
                  record["family"], record["integration"], record["quota_group"],
-                 json.dumps(record["windows"], sort_keys=True), record["probe_ts"],
-                 json.dumps(record["cost_estimate"], sort_keys=True),
-                 json.dumps(record["alternatives"], sort_keys=True),
-                 json.dumps(record["blockers"], sort_keys=True),
+                 _canonical_json(record["windows"]), record["probe_ts"],
+                 _canonical_json(record["cost_estimate"]),
+                 _canonical_json(record["alternatives"]),
+                 _canonical_json(record["blockers"]),
                  record["instruction_fingerprint"], record["status"], time.time(), None))
     except sqlite3.IntegrityError as exc:
         raise CapacityValidationError([f"persistence rejected the admission: {exc}"]) from exc

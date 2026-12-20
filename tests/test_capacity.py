@@ -317,6 +317,8 @@ class TestCapacityAdmission(CapacityCase):
             quota_conversion="known", estimated_quota_fraction=None))
         add("bad fingerprint", lambda r: r.update(instruction_fingerprint="not-a-sha256"))
         add("non-serializable window evidence", lambda r: r["windows"]["5h"].update(extra=object()))
+        add("nan nested window evidence", lambda r: r["windows"]["5h"].update(extra=float("nan")))
+        add("non-string nested window key", lambda r: r["windows"]["5h"].update({1: "bad"}))
         add("non-string blocker", lambda r: r.update(blockers=[{"reason": "bad"}]))
         add("alternative missing reason", lambda r: r["alternatives"][0].pop("rejected_reason"))
         add("unknown top-level key", lambda r: r.update(unexpected=True))
