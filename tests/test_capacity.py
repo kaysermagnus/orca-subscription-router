@@ -166,6 +166,73 @@ class TestCapacityMigration(CapacityCase):
                       "quota_observations", "failover_lineage"):
             self.assertIn(table, self.table_names())
 
+    def test_interrupted_capacity_migration_rolls_back_and_can_retry(self):
+        self.db.close()
+        legacy_root = tempfile.mkdtemp()
+        write_v1_database(legacy_root)
+        os.environ["SUBR_HOME"] = legacy_root
+        original = TS.MIGRATIONS[2]
+
+        def interrupted(db):
+            db.execute("CREATE TABLE capacity_admissions (id TEXT PRIMARY KEY)")
+            raise RuntimeError("simulated migration crash")
+
+        TS.MIGRATIONS[2] = interrupted
+        try:
+            with self.assertRaisesRegex(RuntimeError, "simulated migration crash"):
+                TS.connect()
+        finally:
+            TS.MIGRATIONS[2] = original
+
+        raw = sqlite3.connect(TS.db_path())
+        try:
+            version = raw.execute(
+                "SELECT value FROM meta WHERE key='schema_version'").fetchone()[0]
+            self.assertEqual(version, "1")
+            partial = raw.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name='capacity_admissions'"
+            ).fetchone()
+            self.assertIsNone(partial)
+        finally:
+            raw.close()
+
+        self.db = TS.connect()
+        version = self.db.execute(
+            "SELECT value FROM meta WHERE key='schema_version'").fetchone()["value"]
+        self.assertEqual(int(version), TS.SCHEMA_VERSION)
+        self.assertIn("capacity_admissions", self.table_names())
+        self.assertEqual(TS.get_task(self.db, "task-live")["state"], "implementing")
+
+    def test_interrupted_fresh_schema_creation_rolls_back_and_can_retry(self):
+        self.db.close()
+        fresh_root = tempfile.mkdtemp()
+        os.environ["SUBR_HOME"] = fresh_root
+        original = TS.create_schema_v1
+
+        def interrupted(db):
+            db.execute("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT)")
+            raise RuntimeError("simulated fresh-schema crash")
+
+        TS.create_schema_v1 = interrupted
+        try:
+            with self.assertRaisesRegex(RuntimeError, "simulated fresh-schema crash"):
+                TS.connect()
+        finally:
+            TS.create_schema_v1 = original
+
+        raw = sqlite3.connect(TS.db_path())
+        try:
+            partial = raw.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name='meta'").fetchone()
+            self.assertIsNone(partial)
+        finally:
+            raw.close()
+
+        self.db = TS.connect()
+        version = self.db.execute(
+            "SELECT value FROM meta WHERE key='schema_version'").fetchone()["value"]
+        self.assertEqual(int(version), TS.SCHEMA_VERSION)
+
 
 def valid_admission(task_id, attempt_id):
     return {

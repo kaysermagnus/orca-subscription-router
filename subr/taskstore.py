@@ -44,7 +44,11 @@ def connect():
     db.row_factory = sqlite3.Row
     db.execute("PRAGMA journal_mode=WAL")
     db.execute("PRAGMA foreign_keys=ON")
-    migrate(db)
+    try:
+        migrate(db)
+    except Exception:
+        db.close()
+        raise
     return db
 
 
@@ -174,20 +178,36 @@ def schema_version(db):
     return int(row[0])
 
 
+def schema_write(db, write):
+    """Run schema DDL and its version update in one explicit transaction."""
+    if db.in_transaction:
+        raise RuntimeError("schema migration cannot run inside an outer transaction")
+    try:
+        db.execute("BEGIN IMMEDIATE")
+        write(db)
+        db.commit()
+    except Exception:
+        if db.in_transaction:
+            db.rollback()
+        raise
+
+
 def migrate(db):
     row = db.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='meta'").fetchone()
     if row is None:
-        with db:
-            create_schema_v1(db)
+        schema_write(db, create_schema_v1)
     version = schema_version(db)
     while version < SCHEMA_VERSION:
         migration = MIGRATIONS.get(version + 1)
         if migration is None:
             raise RuntimeError(f"unsupported schema version {version}; migration chain missing")
-        with db:
-            migration(db)
-            db.execute("UPDATE meta SET value=? WHERE key='schema_version'",
-                       (str(version + 1),))
+
+        def write(inner, migration=migration, next_version=version + 1):
+            migration(inner)
+            inner.execute("UPDATE meta SET value=? WHERE key='schema_version'",
+                          (str(next_version),))
+
+        schema_write(db, write)
         version = schema_version(db)
     if version != SCHEMA_VERSION:
         raise RuntimeError(f"unsupported schema version {version}; migration chain missing")
