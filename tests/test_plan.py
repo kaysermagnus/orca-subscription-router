@@ -37,6 +37,9 @@ def full_inventory():
         frontier("claude", "claude-opus-4-5", "anthropic", 0.9),
         frontier("codex", "gpt-5.5", "openai", 0.9),
         frontier("antigravity", "gemini-4-neon", "google", 0.9, ctx=1000000),
+        # Hosted frontier capacity is launchable through the antigravity
+        # integration even when the standalone Claude/Codex integrations are not.
+        frontier("antigravity", "claude-opus-5-5", "anthropic", 0.9),
     ]
 
 

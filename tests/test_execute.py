@@ -11,9 +11,20 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from subr import execute as EX
 from subr import inventory as invmod
+from subr import launch as launchmod
 from subr import policy as P
 from subr import taskstore as TS
 from tests.test_plan import full_inventory
+
+
+def supervised_run(db, task_text, checkout, inventory, pol, launcher):
+    return EX.run_task(db, task_text, checkout, inventory, pol, launcher,
+                       allow_supervised_read_only=True)
+
+
+def supervised_resume(db, task, checkout, inventory, pol, launcher):
+    return EX.resume(db, task, checkout, inventory, pol, launcher,
+                     allow_supervised_read_only=True)
 
 
 def git_repo():
@@ -63,7 +74,7 @@ class ExecCase(unittest.TestCase):
             json.dump(data, f)
 
     def start(self, task_text="implement a small feature", level_task=None):
-        tid, action, detail = EX.run_task(self.db, task_text, self.checkout,
+        tid, action, detail = supervised_run(self.db, task_text, self.checkout,
                                           self.inv, self.pol, self.launcher)
         return tid, action, detail
 
@@ -80,14 +91,14 @@ class TestHappyPath(ExecCase):
         for expected_role in ("research", "plan", "implement"):
             task = TS.get_task(self.db, tid)
             self.artifact(task, expected_role)
-            EX.resume(self.db, task, self.checkout, self.inv, self.pol, self.launcher)
+            supervised_resume(self.db, task, self.checkout, self.inv, self.pol, self.launcher)
         task = TS.get_task(self.db, tid)
         # after implement artifact: validation has no commands -> advances past checks
         # medium level ends with review
         self.assertIn(task["state"], ("reviewing", "complete"))
         if task["state"] == "reviewing":
             self.artifact(task, "review")
-            EX.resume(self.db, task, self.checkout, self.inv, self.pol, self.launcher)
+            supervised_resume(self.db, task, self.checkout, self.inv, self.pol, self.launcher)
         task = TS.get_task(self.db, tid)
         self.assertEqual(task["state"], "complete")
         # every worker was a verified free SWE model for medium
@@ -108,7 +119,7 @@ class TestEvidenceFlow(ExecCase):
                               ("plan", "PLAN_MARK: write tokenizer first")):
             task = TS.get_task(self.db, tid)
             self.artifact(task, role, summary=summary)
-            EX.resume(self.db, task, self.checkout, self.inv, self.pol, self.launcher)
+            supervised_resume(self.db, task, self.checkout, self.inv, self.pol, self.launcher)
         impl_prompt = self.launched[-1]["prompt"]
         self.assertIn("PLAN_MARK", impl_prompt)
 
@@ -117,12 +128,12 @@ class TestEvidenceFlow(ExecCase):
         task = TS.get_task(self.db, tid)
         for role in ("research", "plan"):
             self.artifact(task, role)
-            EX.resume(self.db, task, self.checkout, self.inv, self.pol, self.launcher)
+            supervised_resume(self.db, task, self.checkout, self.inv, self.pol, self.launcher)
             task = TS.get_task(self.db, tid)
         self.artifact(task, "implement", status="failed",
                       checks=[{"name": "tests", "result": "fail", "test": "test_x"}],
                       summary="regex approach broke on nested input")
-        EX.resume(self.db, task, self.checkout, self.inv, self.pol, self.launcher)
+        supervised_resume(self.db, task, self.checkout, self.inv, self.pol, self.launcher)
         task = TS.get_task(self.db, tid)
         self.assertEqual(task["state"], "correcting")
         correct_prompt = self.launched[-1]["prompt"]
@@ -145,7 +156,7 @@ class TestCorrectionLoops(ExecCase):
         for role in ("research", "plan"):
             if task["phase"] == role:
                 self.artifact(task, role)
-                EX.resume(self.db, task, self.checkout, self.inv, self.pol, self.launcher)
+                supervised_resume(self.db, task, self.checkout, self.inv, self.pol, self.launcher)
                 task = TS.get_task(self.db, tid)
         return task
 
@@ -155,13 +166,13 @@ class TestCorrectionLoops(ExecCase):
         self.assertEqual(task["phase"], "implement")
         self.artifact(task, "implement", status="failed",
                       checks=[{"name": "tests", "result": "fail", "test": "test_parser"}])
-        EX.resume(self.db, task, self.checkout, self.inv, self.pol, self.launcher)
+        supervised_resume(self.db, task, self.checkout, self.inv, self.pol, self.launcher)
         task = TS.get_task(self.db, tid)
         self.assertEqual(task["state"], "correcting")
         self.assertEqual(task["corrections_total"], 1)
         # correction succeeds -> validation -> review/complete
         self.artifact(task, "correct", checks=[{"name": "tests", "result": "pass"}])
-        EX.resume(self.db, task, self.checkout, self.inv, self.pol, self.launcher)
+        supervised_resume(self.db, task, self.checkout, self.inv, self.pol, self.launcher)
         task = TS.get_task(self.db, tid)
         self.assertIn(task["state"], ("reviewing", "complete", "validating"))
 
@@ -172,7 +183,7 @@ class TestCorrectionLoops(ExecCase):
             self.artifact(task, task["phase"] if task["phase"] in ("implement", "correct") else "implement",
                           status="failed",
                           checks=[{"name": "tests", "result": "fail", "test": "test_parser"}])
-            EX.resume(self.db, task, self.checkout, self.inv, self.pol, self.launcher)
+            supervised_resume(self.db, task, self.checkout, self.inv, self.pol, self.launcher)
             task = TS.get_task(self.db, tid)
         self.assertEqual(task["state"], "diagnosing")
         self.assertEqual(task["failure_counts"].get("tests:test_parser"), 2)
@@ -185,18 +196,18 @@ class TestCorrectionLoops(ExecCase):
             self.artifact(task, "implement" if task["phase"] == "implement" else "correct",
                           status="failed",
                           checks=[{"name": "tests", "result": "fail", "test": "test_parser"}])
-            EX.resume(self.db, task, self.checkout, self.inv, self.pol, self.launcher)
+            supervised_resume(self.db, task, self.checkout, self.inv, self.pol, self.launcher)
             task = TS.get_task(self.db, tid)
         self.assertEqual(task["state"], "diagnosing")
         # diagnosis completes -> correcting
         self.artifact(task, "diagnose", summary="root cause: off-by-one")
-        EX.resume(self.db, task, self.checkout, self.inv, self.pol, self.launcher)
+        supervised_resume(self.db, task, self.checkout, self.inv, self.pol, self.launcher)
         task = TS.get_task(self.db, tid)
         self.assertEqual(task["state"], "correcting")
         # post-diagnosis correction fails with same signature -> stop for human input
         self.artifact(task, "correct", status="failed",
                       checks=[{"name": "tests", "result": "fail", "test": "test_parser"}])
-        EX.resume(self.db, task, self.checkout, self.inv, self.pol, self.launcher)
+        supervised_resume(self.db, task, self.checkout, self.inv, self.pol, self.launcher)
         task = TS.get_task(self.db, tid)
         self.assertEqual(task["state"], "waiting_user")
 
@@ -208,13 +219,13 @@ class TestCorrectionLoops(ExecCase):
             self.artifact(task, "implement" if task["phase"] == "implement" else "correct",
                           status="failed",
                           checks=[{"name": "tests", "result": "fail", "test": sig}])
-            EX.resume(self.db, task, self.checkout, self.inv, self.pol, self.launcher)
+            supervised_resume(self.db, task, self.checkout, self.inv, self.pol, self.launcher)
             task = TS.get_task(self.db, tid)
         self.assertEqual(task["corrections_total"], 5)
         # sixth failure: cap reached -> waiting for human
         self.artifact(task, "correct", status="failed",
                       checks=[{"name": "tests", "result": "fail", "test": "test_5"}])
-        EX.resume(self.db, task, self.checkout, self.inv, self.pol, self.launcher)
+        supervised_resume(self.db, task, self.checkout, self.inv, self.pol, self.launcher)
         task = TS.get_task(self.db, tid)
         self.assertEqual(task["state"], "waiting_user")
 
@@ -223,10 +234,10 @@ class TestCorrectionLoops(ExecCase):
         task = self.drive_to_implement(tid)
         self.artifact(task, "implement", status="failed",
                       checks=[{"name": "tests", "result": "fail", "test": "test_x"}])
-        EX.resume(self.db, task, self.checkout, self.inv, self.pol, self.launcher)
+        supervised_resume(self.db, task, self.checkout, self.inv, self.pol, self.launcher)
         first = TS.get_task(self.db, tid)["corrections_total"]
         # resume again without new artifacts must not change counters
-        action, detail = EX.resume(self.db, TS.get_task(self.db, tid), self.checkout,
+        action, detail = supervised_resume(self.db, TS.get_task(self.db, tid), self.checkout,
                                    self.inv, self.pol, self.launcher)
         self.assertEqual(TS.get_task(self.db, tid)["corrections_total"], first)
 
@@ -240,14 +251,14 @@ class TestArtifactIntegrity(ExecCase):
         with open(target, "w") as f:
             json.dump({"schema_version": 1, "task_id": "WRONG", "attempt_id": "x",
                        "phase": "researching", "role": "research", "status": "success"}, f)
-        action, detail = EX.resume(self.db, task, self.checkout, self.inv, self.pol, self.launcher)
+        action, detail = supervised_resume(self.db, task, self.checkout, self.inv, self.pol, self.launcher)
         self.assertEqual(action, "invalid-artifact")
         self.assertIn("task mismatch", detail)
 
     def test_missing_artifact_waits(self):
         tid, _, _ = self.start()
         task = TS.get_task(self.db, tid)
-        action, detail = EX.resume(self.db, task, self.checkout, self.inv, self.pol, self.launcher)
+        action, detail = supervised_resume(self.db, task, self.checkout, self.inv, self.pol, self.launcher)
         self.assertEqual(action, "waiting")
 
     def test_readonly_violation_blocks(self):
@@ -257,7 +268,7 @@ class TestArtifactIntegrity(ExecCase):
         with open(os.path.join(self.checkout, "a.py"), "a") as f:
             f.write("illegal = True\n")
         self.artifact(task, "research")
-        action, detail = EX.resume(self.db, task, self.checkout, self.inv, self.pol, self.launcher)
+        action, detail = supervised_resume(self.db, task, self.checkout, self.inv, self.pol, self.launcher)
         self.assertEqual(action, "integrity-violation")
         task = TS.get_task(self.db, tid)
         self.assertEqual(task["state"], "blocked")
@@ -267,13 +278,13 @@ class TestArtifactIntegrity(ExecCase):
         task = TS.get_task(self.db, tid)
         for role in ("research", "plan"):
             self.artifact(task, role)
-            EX.resume(self.db, task, self.checkout, self.inv, self.pol, self.launcher)
+            supervised_resume(self.db, task, self.checkout, self.inv, self.pol, self.launcher)
             task = TS.get_task(self.db, tid)
         # implementer writes — that is its job
         with open(os.path.join(self.checkout, "a.py"), "a") as f:
             f.write("feature = True\n")
         self.artifact(task, "implement", checks=[{"name": "tests", "result": "pass"}])
-        action, detail = EX.resume(self.db, task, self.checkout, self.inv, self.pol, self.launcher)
+        action, detail = supervised_resume(self.db, task, self.checkout, self.inv, self.pol, self.launcher)
         self.assertNotEqual(action, "integrity-violation")
 
 
@@ -286,17 +297,17 @@ class TestCriticalGate(ExecCase):
         for role in ("research", "plan"):
             self.assertEqual(task["phase"], role)
             self.artifact(task, role)
-            EX.resume(self.db, task, self.checkout, self.inv, self.pol, self.launcher)
+            supervised_resume(self.db, task, self.checkout, self.inv, self.pol, self.launcher)
             task = TS.get_task(self.db, tid)
         # reaching implement should gate
         self.assertEqual(task["state"], "waiting_user")
         self.assertIn("approve", task["next_action"])
         # resume while unapproved stays held
-        action, _ = EX.resume(self.db, task, self.checkout, self.inv, self.pol, self.launcher)
+        action, _ = supervised_resume(self.db, task, self.checkout, self.inv, self.pol, self.launcher)
         self.assertEqual(action, "held")
         # approve, then resume dispatches implementation
         TS.approve_plan(self.db, tid)
-        action, detail = EX.resume(self.db, TS.get_task(self.db, tid), self.checkout,
+        action, detail = supervised_resume(self.db, TS.get_task(self.db, tid), self.checkout,
                                    self.inv, self.pol, self.launcher)
         task = TS.get_task(self.db, tid)
         self.assertEqual(task["state"], "implementing")
@@ -306,7 +317,7 @@ class TestCriticalGate(ExecCase):
         task = TS.get_task(self.db, tid)
         for role in ("research", "plan"):
             self.artifact(task, role)
-            EX.resume(self.db, task, self.checkout, self.inv, self.pol, self.launcher)
+            supervised_resume(self.db, task, self.checkout, self.inv, self.pol, self.launcher)
             task = TS.get_task(self.db, tid)
         TS.approve_plan(self.db, tid)
         # plan changes afterwards
@@ -319,7 +330,7 @@ class TestCriticalGate(ExecCase):
 
 class TestDeferredAndBlocked(ExecCase):
     def test_empty_inventory_defers_not_launches(self):
-        tid, action, detail = EX.run_task(self.db, "implement feature", self.checkout,
+        tid, action, detail = supervised_run(self.db, "implement feature", self.checkout,
                                           [], self.pol, self.launcher)
         self.assertIsNone(tid)
         self.assertEqual(action, "blocked")
@@ -327,11 +338,195 @@ class TestDeferredAndBlocked(ExecCase):
     def test_launch_failure_blocks_safely(self):
         def bad_launcher(agent, model, prompt, cwd):
             raise RuntimeError("orca exploded")
-        tid, action, detail = EX.run_task(self.db, "implement feature", self.checkout,
+        tid, action, detail = supervised_run(self.db, "implement feature", self.checkout,
                                           self.inv, self.pol, bad_launcher)
         task = TS.get_task(self.db, tid)
         self.assertEqual(task["state"], "blocked")
         self.assertIsNone(task["owner"])
+
+
+class TestReadOnlySupervisionGate(ExecCase):
+    def test_unsandboxed_research_does_not_launch_without_explicit_supervision(self):
+        tid, action, detail = EX.run_task(self.db, "implement a small feature", self.checkout,
+                                          self.inv, self.pol, self.launcher)
+        self.assertIsNotNone(tid)
+        self.assertEqual(action, "deferred")
+        self.assertIn("supervision", detail)
+        task = TS.get_task(self.db, tid)
+        self.assertEqual(task["state"], "waiting_user")
+        self.assertIn("--supervised-read-only", task["next_action"])
+        count = self.db.execute("SELECT COUNT(*) c FROM attempts WHERE task_id=?", (tid,)).fetchone()["c"]
+        self.assertEqual(count, 0)
+        self.assertEqual(self.launched, [])
+
+        action, _ = EX.resume(self.db, task, self.checkout, self.inv, self.pol, self.launcher)
+        self.assertEqual(action, "held")
+        self.assertEqual(self.launched, [])
+
+        action, detail = EX.resume(self.db, TS.get_task(self.db, tid), self.checkout,
+                                   self.inv, self.pol, self.launcher,
+                                   allow_supervised_read_only=True)
+        self.assertEqual(action, "dispatched")
+        self.assertEqual(len(self.launched), 1)
+
+    def test_dispatch_evidence_exists_before_launcher_is_called(self):
+        observed = {}
+
+        def observing_launcher(agent, model, prompt, cwd, **kwargs):
+            task_id = self.db.execute("SELECT id FROM tasks ORDER BY created_ts DESC LIMIT 1").fetchone()["id"]
+            row = self.db.execute("SELECT id, evidence FROM attempts WHERE task_id=?", (task_id,)).fetchone()
+            observed.update(json.loads(row["evidence"]))
+            return {"handle": "fake-handle", "format": "fake"}
+
+        tid, action, detail = supervised_run(self.db, "implement a small feature", self.checkout,
+                                             self.inv, self.pol, observing_launcher)
+        self.assertEqual(action, "dispatched")
+        for key in ("artifact", "fingerprint", "head", "model_pin", "enforcement", "completion_channel"):
+            self.assertIn(key, observed)
+        self.assertTrue(observed["read_only"])
+        self.assertEqual(observed["enforcement"]["fingerprint"], "required")
+        self.assertEqual(observed["model_pin"]["method"], "exact-inventory-id")
+        row = self.db.execute("SELECT evidence FROM attempts WHERE task_id=?", (tid,)).fetchone()
+        stored = json.loads(row["evidence"])
+        self.assertEqual(stored["receipt"]["handle"], "fake-handle")
+        self.assertEqual(stored["artifact"], observed["artifact"])
+
+
+class TestCompletionEvidence(ExecCase):
+    def test_missing_dispatch_fingerprint_is_blocking_not_passing(self):
+        tid, _, _ = self.start()
+        row = self.db.execute("SELECT id, evidence FROM attempts WHERE task_id=?", (tid,)).fetchone()
+        evidence = json.loads(row["evidence"])
+        evidence.pop("fingerprint", None)
+        self.db.execute("UPDATE attempts SET evidence=? WHERE id=?",
+                        (json.dumps(evidence), row["id"]))
+        self.db.commit()
+        task = TS.get_task(self.db, tid)
+        self.artifact(task, "research")
+        action, detail = supervised_resume(self.db, task, self.checkout, self.inv, self.pol, self.launcher)
+        self.assertEqual(action, "integrity-violation")
+        self.assertIn("fingerprint", detail)
+
+    def test_success_with_failing_check_is_self_contradictory(self):
+        tid, _, _ = self.start()
+        task = TS.get_task(self.db, tid)
+        self.artifact(task, "research", status="success",
+                      checks=[{"name": "tests", "result": "fail", "test": "test_x"}])
+        action, detail = supervised_resume(self.db, task, self.checkout, self.inv, self.pol, self.launcher)
+        self.assertEqual(action, "invalid-artifact")
+        self.assertIn("contradicts", detail)
+
+    def test_wrong_role_is_rejected(self):
+        tid, _, _ = self.start()
+        task = TS.get_task(self.db, tid)
+        self.artifact(task, "plan")
+        action, detail = supervised_resume(self.db, task, self.checkout, self.inv, self.pol, self.launcher)
+        self.assertEqual(action, "invalid-artifact")
+        self.assertIn("role mismatch", detail)
+
+    def test_artifact_predating_dispatch_is_rejected(self):
+        tid, _, _ = self.start()
+        task = TS.get_task(self.db, tid)
+        self.artifact(task, "research")
+        row = self.db.execute("SELECT id, evidence FROM attempts WHERE task_id=?", (tid,)).fetchone()
+        evidence = json.loads(row["evidence"])
+        target = evidence["artifact"]
+        old = float(evidence["dispatch_ts"]) - 10
+        os.utime(target, (old, old))
+        action, detail = supervised_resume(self.db, task, self.checkout, self.inv, self.pol, self.launcher)
+        self.assertEqual(action, "invalid-artifact")
+        self.assertIn("predates", detail)
+
+    def test_receipt_alone_is_not_completion(self):
+        tid, _, _ = self.start()
+        row = self.db.execute("SELECT evidence FROM attempts WHERE task_id=?", (tid,)).fetchone()
+        evidence = json.loads(row["evidence"])
+        self.assertIn("receipt", evidence)
+        task = TS.get_task(self.db, tid)
+        action, detail = supervised_resume(self.db, task, self.checkout, self.inv, self.pol, self.launcher)
+        self.assertEqual(action, "waiting")
+
+
+class TestLostLaunchReceipts(ExecCase):
+    def ambiguous_start(self):
+        calls = []
+
+        def ambiguous(agent, model, prompt, cwd, **kwargs):
+            calls.append((agent, model))
+            raise launchmod.AmbiguousLaunch("receipt lost", recovery={"kind": "test-recovery"})
+
+        tid, action, detail = supervised_run(self.db, "implement a small feature", self.checkout,
+                                             self.inv, self.pol, ambiguous)
+        return tid, calls
+
+    def test_ambiguous_launch_blocks_and_recovers_without_duplicate_dispatch(self):
+        tid, calls = self.ambiguous_start()
+        task = TS.get_task(self.db, tid)
+        self.assertEqual(task["state"], "blocked")
+        row = self.db.execute("SELECT id, status, evidence FROM attempts WHERE task_id=?", (tid,)).fetchone()
+        self.assertEqual(row["status"], "launch-ambiguous")
+
+        action, detail = EX.resume(self.db, task, self.checkout, self.inv, self.pol, self.launcher,
+                                   allow_supervised_read_only=True)
+        self.assertEqual(action, "ambiguous-launch")
+        self.assertEqual(len(calls), 1)
+
+        recovered = []
+
+        def recovery(rec, checkout):
+            recovered.append(rec)
+            return {"handle": "handle-1", "format": "fake-recovery"}
+
+        action, detail = EX.resume(self.db, TS.get_task(self.db, tid), self.checkout,
+                                   self.inv, self.pol, self.launcher,
+                                   allow_supervised_read_only=True,
+                                   recovery_launcher=recovery)
+        self.assertEqual(action, "waiting")
+        self.assertEqual(len(recovered), 1)
+        self.assertEqual(len(calls), 1)  # no duplicate fresh launch
+        row = self.db.execute("SELECT status, evidence FROM attempts WHERE task_id=?", (tid,)).fetchone()
+        self.assertEqual(row["status"], "dispatched")
+        self.assertEqual(json.loads(row["evidence"])["receipt"]["handle"], "handle-1")
+        self.assertEqual(TS.get_task(self.db, tid)["state"], "researching")
+
+    def test_artifact_with_missing_receipt_is_reconciled_before_acceptance(self):
+        tid, _, _ = self.start()
+        row = self.db.execute("SELECT id, evidence FROM attempts WHERE task_id=?", (tid,)).fetchone()
+        evidence = json.loads(row["evidence"])
+        evidence.pop("receipt", None)
+        self.db.execute("UPDATE attempts SET evidence=? WHERE id=?",
+                        (json.dumps(evidence), row["id"]))
+        self.db.commit()
+        task = TS.get_task(self.db, tid)
+        self.artifact(task, "research")
+
+        recovered = []
+
+        def recovery(rec, checkout):
+            recovered.append(rec)
+            return {"handle": "recovered-handle", "format": "fake-recovery"}
+
+        action, detail = EX.resume(self.db, task, self.checkout, self.inv, self.pol, self.launcher,
+                                   allow_supervised_read_only=True,
+                                   recovery_launcher=recovery)
+        self.assertEqual(len(recovered), 1)
+        self.assertEqual(action, "phase-complete")
+        self.assertEqual(TS.get_task(self.db, tid)["state"], "planning")
+
+    def test_artifact_with_missing_receipt_and_no_recovery_is_not_accepted(self):
+        tid, _, _ = self.start()
+        row = self.db.execute("SELECT id, evidence FROM attempts WHERE task_id=?", (tid,)).fetchone()
+        evidence = json.loads(row["evidence"])
+        evidence.pop("receipt", None)
+        self.db.execute("UPDATE attempts SET evidence=? WHERE id=?",
+                        (json.dumps(evidence), row["id"]))
+        self.db.commit()
+        task = TS.get_task(self.db, tid)
+        self.artifact(task, "research")
+        action, detail = EX.resume(self.db, task, self.checkout, self.inv, self.pol, self.launcher,
+                                   allow_supervised_read_only=True)
+        self.assertEqual(action, "ambiguous-launch")
+        self.assertEqual(TS.get_task(self.db, tid)["state"], "researching")
 
 
 if __name__ == "__main__":

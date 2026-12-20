@@ -159,8 +159,22 @@ REQUIRED_RESULT_FIELDS = {"schema_version", "task_id", "attempt_id", "phase",
 RESULT_STATUSES = {"success", "failed", "blocked"}
 
 
-def validate_result_artifact(data, task_id=None, attempt_id=None):
-    """Validate a worker result artifact. Returns list of problems (empty = valid)."""
+def _blocking_finding(finding):
+    if not isinstance(finding, dict):
+        return False
+    return (finding.get("blocking") is True or
+            str(finding.get("severity", "")).lower() in {"blocker", "critical"})
+
+
+def validate_result_artifact(data, task_id=None, attempt_id=None,
+                             expected_phase=None, expected_role=None):
+    """Validate a worker result artifact. Returns list of problems (empty = valid).
+
+    Validation is deliberately strict about internal consistency: a worker may
+    not claim success while reporting a failing mandatory check or a blocking
+    finding.  Such artifacts are evidence of an unreliable result channel, not
+    of completion.
+    """
     problems = []
     if not isinstance(data, dict):
         return ["artifact is not a JSON object"]
@@ -172,10 +186,17 @@ def validate_result_artifact(data, task_id=None, attempt_id=None):
         problems.append(f"unsupported schema_version {data['schema_version']}")
     if data["status"] not in RESULT_STATUSES:
         problems.append(f"status must be one of {sorted(RESULT_STATUSES)}")
+    for key in ("task_id", "attempt_id", "phase", "role"):
+        if not isinstance(data.get(key), str) or not data[key]:
+            problems.append(f"{key} must be a non-empty string")
     if task_id and data["task_id"] != task_id:
         problems.append(f"task mismatch: artifact is for {data['task_id']}")
     if attempt_id and data["attempt_id"] != attempt_id:
         problems.append("attempt mismatch: artifact belongs to a different dispatch")
+    if expected_phase and data["phase"] != expected_phase:
+        problems.append(f"phase mismatch: expected {expected_phase}, artifact says {data['phase']}")
+    if expected_role and data["role"] != expected_role:
+        problems.append(f"role mismatch: expected {expected_role}, artifact says {data['role']}")
     for key in ("decisions", "checks", "failures", "findings"):
         if key in data and not isinstance(data[key], list):
             problems.append(f"{key} must be a list")
@@ -186,4 +207,11 @@ def validate_result_artifact(data, task_id=None, attempt_id=None):
         if check["result"] not in ("pass", "fail", "error", "skipped"):
             problems.append(f"check {check.get('name')}: invalid result")
             break
+    if data.get("status") == "success":
+        failing = [c.get("name", "unnamed") for c in data.get("checks", [])
+                   if isinstance(c, dict) and c.get("result") in ("fail", "error")]
+        if failing:
+            problems.append("success contradicts failing check(s): " + ", ".join(failing))
+        if any(_blocking_finding(f) for f in data.get("findings", [])):
+            problems.append("success contradicts blocking finding(s)")
     return problems

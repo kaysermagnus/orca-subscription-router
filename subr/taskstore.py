@@ -228,11 +228,33 @@ def list_tasks(db, include_terminal=False):
     return [dict(r) for r in db.execute(q + " ORDER BY updated_ts DESC").fetchall()]
 
 
-def record_attempt(db, task_id, attempt_id, phase, role, agent, model):
+def record_attempt(db, task_id, attempt_id, phase, role, agent, model, evidence=None):
+    """Persist the attempt id and dispatch evidence before any launcher is invoked."""
     with db:
-        db.execute("""INSERT INTO attempts (id, task_id, phase, role, agent, model, started_ts, status)
-                      VALUES (?,?,?,?,?,?,?,?)""",
-                   (attempt_id, task_id, phase, role, agent, model, time.time(), "dispatched"))
+        db.execute("""INSERT INTO attempts (id, task_id, phase, role, agent, model, started_ts, status, evidence)
+                      VALUES (?,?,?,?,?,?,?,?,?)""",
+                   (attempt_id, task_id, phase, role, agent, model, time.time(), "dispatched",
+                    json.dumps(evidence or {}, sort_keys=True)))
+
+
+def update_attempt_evidence(db, attempt_id, patch):
+    """Merge evidence keys into an attempt without erasing prior evidence."""
+    with db:
+        row = db.execute("SELECT evidence FROM attempts WHERE id=?", (attempt_id,)).fetchone()
+        if row is None:
+            raise KeyError(f"unknown attempt {attempt_id}")
+        try:
+            evidence = json.loads(row["evidence"] or "{}")
+        except json.JSONDecodeError:
+            evidence = {"corrupt_prior_evidence": row["evidence"]}
+        evidence.update(patch)
+        db.execute("UPDATE attempts SET evidence=? WHERE id=?",
+                   (json.dumps(evidence, sort_keys=True), attempt_id))
+
+
+def set_attempt_status(db, attempt_id, status):
+    with db:
+        db.execute("UPDATE attempts SET status=? WHERE id=?", (status, attempt_id))
 
 
 def finish_attempt(db, attempt_id, status, usage=None, evidence=None):
