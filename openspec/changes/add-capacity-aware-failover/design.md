@@ -51,19 +51,24 @@ Non-goals:
    model family, hosting integration, quota group, probe timestamp, window
    fractions, estimated cost inputs, alternatives, blockers and instruction
    fingerprint. Production launch helpers require it for metered frontier
-   launches. Admission decisions for the same shared group/window are
-   serialized and backed by bounded attempt-scoped reservations counted as
-   consumed headroom until worker termination. A reservation is released only
-   when evidence proves no consumption; otherwise proven termination converts
-   it exactly once to actual usage or a conservative estimate. Running,
-   ambiguous or unproven attempts never free headroom. Test seams inject fake
+   launches. Admission decisions for the same shared group are serialized
+   across all applicable windows and backed by bounded attempt-scoped
+   reservations counted as consumed headroom in each window until worker
+   termination. A reservation is released only when evidence proves no
+   consumption; otherwise proven termination reconciles it exactly once against
+   actual usage/probe evidence or a conservative reserved estimate. Running,
+   ambiguous or unproven attempts never free headroom, and time alone never
+   expires them; terminal zero-usage evidence, authoritative host proof or a
+   recorded human resolution is required. Test seams inject fake
    admission explicitly through dependency injection; they are structurally
    unavailable as production config or environment overrides.
 
 2. **Provider evidence is authoritative but hard errors override positive
    cache.** Live quota probes remain the preferred evidence because they see
    shared provider windows. They are cached only for a short configurable
-   freshness interval, defaulting to seconds rather than minutes. A structured
+   freshness interval, defaulting to seconds rather than minutes, and each
+   probe has its own bounded timeout so a hung provider cannot hold a serialized
+   group decision open indefinitely. A structured
    high-confidence exhaustion error creates a durable quota observation for
    the exact shared group. That observation excludes the group until reset
    passes or a later authoritative probe demonstrates capacity. This handles
@@ -90,7 +95,11 @@ Non-goals:
    shortfall decision as measured window capacity rather than becoming a
    parallel advisory. Approval can unlock only the existing explicit opt-in
    band; it never converts the critical-only band into noncritical eligibility.
-   This avoids pretending that token totals are exact quota units while still
+   When conversion is unknown, admission uses a configured bounded quota-fraction
+   estimate, makes the reservation group-exclusive until terminal
+   reconciliation, or defers; large noncritical work defers rather than
+   creating zero-cost, unbounded or whole-group reservations by default. This
+   avoids pretending that token totals are exact quota units while still
    preventing large noncritical work from using near-empty capacity by default.
 
 5. **Terminal outcome is an integration-normalized contract.** Launch
@@ -144,10 +153,11 @@ Non-goals:
    non-evidence for excluded production files.
 
 10. **Configuration is bounded and validated with safe defaults.** Missing
-    keys use quota freshness 30 seconds, failover count 1 per task/phase,
-    artifact-settling grace 30 seconds, provider-neutral cost inputs and full
-    review scope unless exact coverage supports reduction. Validated ranges are
-    freshness 0-120 seconds, failover 0-3 and grace 1-300 seconds. Invalid or
+    keys use quota freshness 30 seconds, probe timeout 10 seconds, failover
+    count 1 per task/phase, artifact-settling grace 30 seconds,
+    provider-neutral cost inputs and full review scope unless exact coverage
+    supports reduction. Validated ranges are freshness 0-120 seconds, probe
+    timeout 1-30 seconds, failover 0-3 and grace 1-300 seconds. Invalid or
     out-of-range values fail validation rather than silently disabling the
     safety contract.
 

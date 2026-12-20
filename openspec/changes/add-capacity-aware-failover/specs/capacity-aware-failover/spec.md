@@ -22,12 +22,13 @@ final admission SHALL fail closed.
 - **THEN** the coordinator supersedes the provisional record, re-evaluates eligibility and reservation, persists the final admission version, and binds the receipt to that version or does not launch
 
 ### Requirement: Fresh shared-quota evidence
-Hosted frontier admission SHALL resolve the exact shared provider quota group and
-use the lowest remaining fraction across applicable windows. Quota SHALL be
-refreshed within a bounded interval immediately before launch, after expensive
-prompt assembly. Missing, malformed, unavailable or unmapped data is
-unverifiable capacity, never unlimited or a model-scoped fallback. An exhausted
-group window excludes every model in that group.
+Hosted frontier admission SHALL resolve the exact shared provider quota group
+and use the lowest remaining fraction across applicable windows. Quota evidence
+SHALL be refreshed within a bounded interval immediately before launch, after
+expensive prompt assembly, using a bounded probe timeout. Timeout, missing,
+malformed, unavailable or unmapped data is unverifiable capacity, never
+unlimited or a model-scoped fallback. An exhausted group window excludes every
+model in that group.
 
 #### Scenario: Shared third-party group exhausted
 - **WHEN** Claude and GPT models hosted by Antigravity share a quota group whose five-hour window is exhausted but Gemini uses a separate group with eligible headroom
@@ -36,6 +37,10 @@ group window excludes every model in that group.
 #### Scenario: Probe unavailable
 - **WHEN** the provider quota probe is unavailable or returns malformed data at admission time
 - **THEN** the coordinator reselects another verifiable candidate or defers rather than assuming capacity exists
+
+#### Scenario: Probe timeout during serialized admission
+- **WHEN** the launch-time provider probe exceeds the configured timeout while admission for a group is serialized
+- **THEN** the probe is treated as unavailable, the serialized decision is abandoned or retried within its bound, and the group lock is not held open indefinitely
 
 #### Scenario: Model group mapping unavailable
 - **WHEN** a configured model lacks a resolvable shared quota-group binding
@@ -67,12 +72,13 @@ disclosed and handled conservatively.
 - **THEN** the admission record preserves the token estimate and marks quota conversion as unknown rather than claiming a proven fit
 
 ### Requirement: Serialized capacity admission
-Capacity admission for the same integration, quota group and window SHALL
-serialize decisions and reserve estimated cost until the worker terminates,
-preventing concurrent coordinators from spending the same headroom twice.
-Reservations SHALL be bounded, attempt-scoped, durable across coordinator
-restart and counted as consumed headroom while active. Instruction assembly
-SHALL complete before the serialized admission decision opens.
+Capacity admission for the same integration and quota group SHALL serialize
+decisions across all applicable windows and reserve estimated cost in each
+until the worker terminates, preventing concurrent coordinators from spending
+the same headroom twice. Reservations SHALL be bounded, attempt-scoped, durable
+across coordinator restart and counted as consumed headroom while active.
+Instruction assembly SHALL complete before the serialized admission decision
+opens.
 
 #### Scenario: Concurrent same-group admissions
 - **WHEN** two tasks concurrently seek frontier launches from the same near-empty shared group and window
@@ -80,22 +86,43 @@ SHALL complete before the serialized admission decision opens.
 
 #### Scenario: Crash during admission
 - **WHEN** the coordinator crashes after persisting a reservation but before worker outcome is known
-- **THEN** the reservation remains visible and is reconciled from terminal evidence rather than silently disappearing, expiring while active or ambiguous, or blocking forever
+- **THEN** the reservation remains visible and is reconciled from terminal evidence rather than silently disappearing, expiring while active or ambiguous, or lacking a recorded human resolution path
+
+### Requirement: Unknown-conversion reservation
+When token-to-quota conversion is unknown, admission SHALL NOT create a
+zero-cost or unbounded reservation. The coordinator SHALL use a configured
+bounded quota-fraction estimate, make the reservation exclusive for the
+integration/group until terminal reconciliation, or defer. Large noncritical
+work SHALL defer when no bounded estimate exists.
+
+#### Scenario: Unknown conversion already reserved
+- **WHEN** a group has an active unknown-conversion reservation and no bounded quota-fraction estimate is configured
+- **THEN** another admission for that group reselects or defers until the first reservation reconciles
+
+#### Scenario: Large noncritical unknown conversion
+- **WHEN** large noncritical work has unknown token-to-quota conversion and no bounded estimate
+- **THEN** it defers instead of reserving zero, an unbounded amount or the whole group by default
 
 ### Requirement: Reservation outcome reconciliation
-Reservations SHALL reconcile exactly once at a proven terminal outcome. Release
-requires proof of no consumption; otherwise convert to actual usage or a
-conservative estimate. Running, ambiguous or unproven attempts SHALL NOT free
-headroom. Stale or malformed reservations SHALL remain visible and SHALL fail
-closed or expire only when consumption is disproven under validated policy.
+Reservations SHALL reconcile exactly once at proven terminal outcome or
+recorded human resolution. Release requires proof of no consumption; otherwise
+reconcile against actual usage/probe evidence or a conservative reserved
+estimate. Running, ambiguous or unproven attempts SHALL NOT free headroom;
+time alone SHALL NOT expire them. No-consumption proof requires terminal
+zero-usage evidence, host proof or human resolution. Stale or malformed
+reservations SHALL remain visible and fail closed.
 
 #### Scenario: Terminated launch reconciles reservation
 - **WHEN** a launch using reserved estimated capacity reaches a proven terminal outcome
-- **THEN** the reservation is released only when evidence proves no consumption, otherwise it is replaced exactly once by actual usage or a conservative estimate before later admission
+- **THEN** the reservation is released only when evidence proves no consumption, otherwise it is reconciled exactly once against usage/probe evidence or a conservative estimate before later admission
 
 #### Scenario: Ambiguous worker retains reservation
 - **WHEN** terminal evidence is ambiguous or the worker may still be alive
 - **THEN** the reservation remains counted as consumed headroom and no later admission may reuse that headroom
+
+#### Scenario: Unproven attempt cannot time out
+- **WHEN** terminal evidence remains ambiguous and no terminal zero-usage evidence, authoritative host proof or recorded human resolution exists
+- **THEN** time-based expiry alone cannot free the reservation headroom
 
 ### Requirement: Terminal outcome reconciliation
 Each integration SHALL normalize terminal outcomes as running, succeeded,
@@ -237,10 +264,11 @@ production selections are not clean coverage.
 
 ### Requirement: Bounded capacity configuration
 Capacity configuration SHALL provide safe defaults when keys are absent: quota
-freshness default 30 seconds (range 0-120), failover count default 1 per
-task/phase (range 0-3), artifact-settling grace default 30 seconds (range
-1-300), and full review scope unless exact coverage supports reduction.
-Invalid or out-of-range values SHALL fail validation. Optional provider cost
+freshness default 30 seconds (range 0-120), probe timeout default 10 seconds
+(range 1-30), failover count default 1 per task/phase (range 0-3),
+artifact-settling grace default 30 seconds (range 1-300), and full review scope
+unless exact coverage supports reduction. Invalid or out-of-range values
+SHALL fail validation. Optional provider cost
 weights SHALL NOT convert unknown quota units into a proven fit.
 
 #### Scenario: Missing capacity configuration
@@ -248,7 +276,7 @@ weights SHALL NOT convert unknown quota units into a proven fit.
 - **THEN** the safe defaults apply instead of unlimited failover, instantaneous artifact closure or automatic reduced review scope
 
 #### Scenario: Out-of-range capacity configuration
-- **WHEN** freshness, failover count or artifact-settling grace is outside its validated range
+- **WHEN** freshness, probe timeout, failover count or artifact-settling grace is outside its validated range
 - **THEN** configuration validation fails rather than silently disabling the safety contract
 
 ### Requirement: Capacity-deferred operator visibility
