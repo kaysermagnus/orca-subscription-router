@@ -21,10 +21,17 @@ def swe(model, effort, family="swe-2-1", caps=("coding", "reasoning", "long-cont
 
 def frontier(sub, model, family, frac, caps=("coding", "reasoning", "long-context", "vision"),
              ctx=200000, kind="rolling", ts=1000.0, manual=False, tier="frontier"):
-    return {"sub": sub, "model": model, "source": "subscription", "family": family,
-            "tier": tier, "capabilities": list(caps), "max_context_tokens": ctx,
-            "frontier_fraction": frac, "conservation": {"kind": kind, "ts": ts},
-            "manual_evidence": manual, "exhausted": frac <= 0}
+    entry = {"sub": sub, "model": model, "source": "subscription", "family": family,
+             "tier": tier, "capabilities": list(caps), "max_context_tokens": ctx,
+             "frontier_fraction": frac, "conservation": {"kind": kind, "ts": ts},
+             "manual_evidence": manual, "exhausted": frac <= 0}
+    if sub == "antigravity":
+        group = "Gemini Models" if model.startswith("gemini") else "Claude and GPT models"
+        entry.update(quota_group=group, quota_probe_ts=ts, quota_windows={
+            "5h": {"remaining_fraction": frac, "reset_ts": ts + 3600},
+            "weekly": {"remaining_fraction": frac, "reset_ts": None},
+        })
+    return entry
 
 
 def full_inventory():
@@ -315,6 +322,44 @@ class TestPreviewImmutability(unittest.TestCase):
         preview = J.loads(out.getvalue())  # pure JSON parses
         self.assertIn("phases", preview)
         self.assertIn(code, (0, 2))
+
+    def test_preview_quota_probe_evidence_remains_memory_only(self):
+        import io
+        from contextlib import redirect_stdout, redirect_stderr
+        from unittest.mock import patch
+        from subr import cli, store
+        store.append_burn({"ts": 100.0, "sub": "claude", "model": "m", "tokens": 5})
+
+        def state_tree():
+            tree = {}
+            for dirpath, _, names in os.walk(self.tmp):
+                for name in names:
+                    path = os.path.join(dirpath, name)
+                    with open(path, "rb") as f:
+                        tree[os.path.relpath(path, self.tmp)] = f.read()
+            return tree
+
+        def probing_refresh(cfg, installed_only=False):
+            # Simulate a live Antigravity probe populating shared-quota evidence.
+            cfg["subscriptions"]["antigravity"]["live"] = {
+                "groups": {"Claude and GPT models": {
+                    "5h": {"remaining_fraction": 0.5, "reset_ts": 2000.0},
+                    "weekly": {"remaining_fraction": 0.8, "reset_ts": None}}},
+                "models": {"claude-opus-5-5": "Claude and GPT models"},
+                "unmapped_models": {}, "catalog_models": {"claude-opus-5-5": "Claude Opus"},
+            }
+            return {}
+
+        before = state_tree()
+        out = io.StringIO()
+        with patch("subr.inventory.providers.refresh", side_effect=probing_refresh), \
+             patch("subr.inventory.providers.discover_devin"), \
+             patch("subr.inventory.providers.sync_devin", return_value={"imported": 0}), \
+             patch("subr.inventory.unimported_usage", return_value={}), \
+             redirect_stdout(out), redirect_stderr(io.StringIO()):
+            cli.main(["plan", "--task", "implement a small feature", "--json"])
+        self.assertEqual(before, state_tree())
+        self.assertFalse(os.path.exists(os.path.join(self.tmp, "orchestrator")))
 
     def test_exit_codes(self):
         import io

@@ -12,6 +12,8 @@ import re
 import sqlite3
 import time
 
+from . import contexts, providers
+
 ADMISSION_STATUSES = {"provisional", "final", "superseded", "rejected"}
 COST_CLASSES = {"small", "medium", "large"}
 QUOTA_CONVERSIONS = {"known", "unknown"}
@@ -77,6 +79,191 @@ def _canonical_json(value):
     return json.dumps(value, sort_keys=True, allow_nan=False)
 
 
+
+
+# --- cost estimation and fresh provider probes ---------------------------------
+
+
+def _evidence_text(value):
+    if isinstance(value, str):
+        return value
+    try:
+        return json.dumps(value, sort_keys=True, default=str, allow_nan=False)
+    except (TypeError, ValueError):
+        return str(value)
+
+
+def estimate_cost(prompt, evidence, role, capacity_policy, integration=None,
+                  quota_group=None, windows=None):
+    """Estimate conservative weighted work for one assembled launch.
+
+    Token components are integer estimates, but quota conversion is explicitly
+    marked unknown unless an operator supplies measured units for every admitted
+    window. Missing per-window fractions are null rather than invented.
+    """
+    capacity_policy = capacity_policy if isinstance(capacity_policy, dict) else {}
+    weights = dict(capacity_policy.get("cost_weights") or {})
+    input_weight = weights.get("input_token", 1.0)
+    context_weight = weights.get("context_token", 1.0)
+    diff_weight = weights.get("diff_token", 1.0)
+    output_weight = weights.get("output_token", 1.0)
+
+    prompt = prompt or ""
+    evidence = evidence if isinstance(evidence, dict) else {}
+    instruction_tokens = contexts.estimate_tokens(prompt) if prompt else 0
+    context_tokens = 0
+    diff_tokens = 0
+    for key, value in evidence.items():
+        text = _evidence_text(value)
+        if not text:
+            continue
+        if key == "diff":
+            diff_tokens += contexts.estimate_tokens(text)
+        else:
+            context_tokens += contexts.estimate_tokens(text)
+    output_reserve = capacity_policy.get("output_reserve_tokens", 4096)
+
+    base_units = (instruction_tokens * input_weight
+                  + context_tokens * context_weight
+                  + diff_tokens * diff_weight
+                  + output_reserve * output_weight)
+    role_factor = weights.get(f"role:{role}", 1.0)
+    provider_factor = weights.get(f"provider:{integration}", 1.0)
+    weighted_units = base_units * role_factor * provider_factor
+
+    thresholds = capacity_policy.get("cost_class_thresholds") or {"medium": 20000, "large": 80000}
+    if weighted_units >= thresholds.get("large", 80000):
+        cost_class = "large"
+    elif weighted_units >= thresholds.get("medium", 20000):
+        cost_class = "medium"
+    else:
+        cost_class = "small"
+
+    window_names = list(windows or [])
+    conversion_cfg = (((capacity_policy.get("quota_conversion_units_per_window") or {})
+                       .get(integration) or {}).get(quota_group) or {})
+    known = bool(window_names) and all(
+        _finite_number(conversion_cfg.get(window)) and conversion_cfg.get(window) > 0
+        for window in window_names)
+    fractions = {}
+    if known:
+        for window in window_names:
+            fractions[window] = weighted_units / conversion_cfg[window]
+        conversion = "known"
+    else:
+        fallback = capacity_policy.get("unknown_conversion_fractions") or {}
+        for window in window_names:
+            fraction = fallback.get(window)
+            fractions[window] = (float(fraction) if _finite_number(fraction)
+                                 and 0 < fraction <= MAX_UNKNOWN_CONVERSION_FRACTION else None)
+        conversion = "unknown"
+
+    return {
+        "instruction_tokens": instruction_tokens,
+        "context_tokens": context_tokens,
+        "diff_tokens": diff_tokens,
+        "output_reserve_tokens": output_reserve,
+        "cost_class": cost_class,
+        "quota_conversion": conversion,
+        "estimated_quota_fractions": fractions,
+        "weights": weights,
+    }
+
+
+class QuotaProbeError(RuntimeError):
+    """A fresh quota probe is unavailable, malformed or untrusted."""
+
+
+class QuotaProbeCache:
+    """Short-lived in-memory cache; never persisted into planning previews."""
+
+    def __init__(self):
+        self.entries = {}
+
+    def get(self, integration, now, freshness_seconds):
+        entry = self.entries.get(integration)
+        if entry is None:
+            return None
+        probe_ts, evidence = entry
+        age = now - probe_ts
+        if 0 <= age <= freshness_seconds:
+            return evidence
+        return None
+
+    def store(self, integration, evidence, now=None):
+        probe_ts = evidence.get("probe_ts") if isinstance(evidence, dict) else None
+        if not _finite_number(probe_ts) or probe_ts <= 0:
+            probe_ts = now if _finite_number(now) else time.time()
+        self.entries[integration] = (float(probe_ts), evidence)
+        return evidence
+
+    def invalidate(self, integration=None):
+        if integration is None:
+            self.entries.clear()
+        else:
+            self.entries.pop(integration, None)
+
+
+def probe_antigravity_quota(timeout=10, probe_fn=providers.probe):
+    """Fetch and normalize fresh Antigravity shared-quota evidence.
+
+    Both subprocess reads share one monotonic deadline, so worst-case probe
+    wall time is the configured timeout rather than twice it. The timestamp is
+    taken immediately after the usage response, which is the volatile part of
+    the evidence; the catalog read only supplies exact label bindings.
+    """
+    deadline = time.monotonic() + timeout
+
+    def remaining():
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise QuotaProbeError("fresh Antigravity quota probe exceeded its bounded timeout")
+        return left
+
+    try:
+        catalog_payload = probe_fn(providers.orca(), "agent", "models", "--agent", "antigravity",
+                                   timeout=remaining())
+        result = catalog_payload["result"]
+        if isinstance(result, dict):
+            models = result["models"]
+        else:
+            models = next(a["models"] for a in result if a["agent"] == "antigravity")
+        usage_payload = probe_fn("agy", "usage", timeout=remaining())
+        usage_ts = time.time()
+        groups = usage_payload["command"]["data"]["groups"]
+        normalized = providers.normalize_antigravity_usage(models, groups)
+        return {"integration": "antigravity", "probe_ts": usage_ts, **normalized}
+    except QuotaProbeError:
+        raise
+    except Exception as exc:
+        raise QuotaProbeError(f"fresh Antigravity quota probe failed: {exc or type(exc).__name__}") from exc
+
+
+def fresh_quota_evidence(integration, cache, capacity_policy, probe_fn, now=None):
+    """Return cached fresh evidence or perform one bounded live probe."""
+    if integration != "antigravity":
+        raise QuotaProbeError(f"no production quota probe is verified for integration {integration}")
+    now = time.time() if now is None else now
+    freshness = (capacity_policy or {}).get("quota_freshness_seconds", 30)
+    hit = cache.get(integration, now, freshness)
+    if hit is not None:
+        return hit
+    timeout = (capacity_policy or {}).get("probe_timeout_seconds", 10)
+    try:
+        evidence = probe_fn(timeout=timeout)
+    except QuotaProbeError:
+        raise
+    except Exception as exc:
+        raise QuotaProbeError(f"fresh quota probe failed: {exc or type(exc).__name__}") from exc
+    if not isinstance(evidence, dict) or evidence.get("integration") != integration:
+        raise QuotaProbeError("fresh quota probe returned evidence for the wrong integration")
+    if not isinstance(evidence.get("groups"), dict) or not isinstance(evidence.get("models"), dict):
+        raise QuotaProbeError("fresh quota probe returned malformed group or model evidence")
+    if not _finite_number(evidence.get("probe_ts")) or evidence["probe_ts"] <= 0:
+        evidence = dict(evidence)
+        evidence["probe_ts"] = now
+    return cache.store(integration, evidence, now=now)
+
 def _validate_windows(windows):
     problems = []
     if not isinstance(windows, dict) or not windows:
@@ -95,6 +282,13 @@ def _validate_windows(windows):
         if reset_ts is not None and (not _finite_number(reset_ts) or reset_ts <= 0):
             problems.append(f"windows.{name}.reset_ts must be a positive number or null")
     return problems
+
+
+
+
+def window_evidence_problems(windows):
+    """Return structural problems for provider window evidence."""
+    return _validate_windows(windows)
 
 
 def _validate_weights(weights, prefix):
@@ -301,6 +495,488 @@ def record_admission(db, record):
         if db.in_transaction:
             db.rollback()
         raise
+
+
+
+
+# --- serialized admission and reservation reconciliation -------------------------
+
+COUNTED_RESERVATION_STATUSES = ("active", "reconciled")
+HUMAN_RESOLUTIONS = {"release-zero-usage", "supersede-consumption", "dismiss-inconsistent"}
+_UNSET = object()
+
+
+class CapacityAdmissionRejected(ValueError):
+    """A serialized admission cannot fit the group's effective headroom."""
+
+    def __init__(self, blockers):
+        self.blockers = list(blockers)
+        super().__init__("capacity admission rejected: " + "; ".join(self.blockers))
+
+
+class CapacityReservationError(ValueError):
+    """Reservation evidence is malformed, conflicting or cannot be reconciled."""
+
+
+def _write_transaction(db, work):
+    if db.in_transaction:
+        return work()
+    db.execute("BEGIN IMMEDIATE")
+    try:
+        result = work()
+        db.commit()
+        return result
+    except Exception:
+        if db.in_transaction:
+            db.rollback()
+        raise
+
+
+def _decode_row_evidence(row, row_kind="reservation"):
+    try:
+        evidence = json.loads(row["evidence"] or "{}")
+    except (TypeError, json.JSONDecodeError) as exc:
+        raise CapacityReservationError(
+            [f"stored {row_kind} {row['id']} has malformed evidence"]) from exc
+    if not isinstance(evidence, dict):
+        raise CapacityReservationError(
+            [f"stored {row_kind} {row['id']} evidence must be an object"])
+    return evidence
+
+
+def _update_reservation_status(db, row, status, updates, now, reserved_fraction=_UNSET,
+                               exclusive=_UNSET, malformed_ok=False):
+    try:
+        evidence = _decode_row_evidence(row)
+    except CapacityReservationError as exc:
+        if not malformed_ok:
+            raise
+        evidence = {
+            "malformed_prior_evidence": row["evidence"],
+            "malformed_evidence_error": str(exc),
+        }
+    evidence.update(updates)
+    evidence["status_changed_ts"] = now
+    sets = ["status=?", "updated_ts=?", "evidence=?", "resolution=COALESCE(?, resolution)"]
+    values = [status, now, _canonical_json(evidence), updates.get("resolution")]
+    if reserved_fraction is not _UNSET:
+        sets.append("reserved_fraction=?")
+        values.append(reserved_fraction)
+    if exclusive is not _UNSET:
+        sets.append("exclusive=?")
+        values.append(exclusive)
+    values.extend([row["id"], row["status"]])
+    cursor = db.execute(
+        "UPDATE capacity_reservations SET " + ", ".join(sets) + " WHERE id=? AND status=?",
+        values)
+    if cursor.rowcount != 1:
+        raise CapacityReservationError(
+            [f"reservation {row['id']} changed concurrently during reconciliation"])
+
+
+def _supersede_reconciled_by_probe(db, integration, quota_group, windows, probe_ts, now):
+    if not _finite_number(probe_ts) or probe_ts <= 0:
+        raise CapacityValidationError(["probe_ts must be a positive finite number"])
+    rows = db.execute("""SELECT * FROM capacity_reservations
+        WHERE integration=? AND quota_group=? AND status='reconciled'""",
+        (integration, quota_group)).fetchall()
+    changed = 0
+    for row in rows:
+        evidence = _decode_row_evidence(row)
+        terminal_ts = evidence.get("terminal_ts")
+        window_evidence = (windows or {}).get(row["window"]) or {}
+        reset_ts = window_evidence.get("reset_ts")
+        post_terminal = (_finite_number(terminal_ts) and probe_ts > terminal_ts)
+        # A window reset ends the window instance a deduction was charged
+        # against, so it supersedes only consumption proven terminal inside the
+        # pre-reset window. Consumption after the reset belongs to the live
+        # window and must never be cleared by the reset boundary; a missing
+        # terminal timestamp proves nothing at all.
+        post_reset = (_finite_number(terminal_ts) and _finite_number(reset_ts)
+                      and terminal_ts <= reset_ts and now > reset_ts)
+        if not (post_terminal or post_reset):
+            continue
+        reason = "post-termination probe" if post_terminal else "window reset"
+        _update_reservation_status(db, row, "superseded", {
+            "supersede_reason": reason,
+            "superseded_by_probe_ts": probe_ts,
+        }, now)
+        changed += 1
+    return changed
+
+
+def supersede_reconciled_by_probe(db, integration, quota_group, windows, probe_ts, now=None):
+    """Supersede conservative deductions once authoritative evidence includes usage."""
+    now = time.time() if now is None else now
+    return _write_transaction(
+        db, lambda: _supersede_reconciled_by_probe(
+            db, integration, quota_group, windows, probe_ts, now))
+
+
+def _evaluate_headroom(db, integration, quota_group, windows, probe_ts, now):
+    _supersede_reconciled_by_probe(db, integration, quota_group, windows, probe_ts, now)
+    rows = db.execute("""SELECT * FROM capacity_reservations
+        WHERE integration=? AND quota_group=? AND status IN ('active','reconciled')""",
+        (integration, quota_group)).fetchall()
+    by_window = {}
+    blockers = []
+    exclusive_ids = sorted({row["id"] for row in rows
+                            if row["exclusive"] or row["reserved_fraction"] is None})
+    for reservation_id in exclusive_ids:
+        blockers.append(f"group-exclusive or unknown-consumption reservation is active: {reservation_id}")
+    for window, evidence in (windows or {}).items():
+        provider_remaining = evidence.get("remaining_fraction")
+        reserved = 0.0
+        reservation_ids = []
+        for row in rows:
+            if row["window"] != window or row["exclusive"] or row["reserved_fraction"] is None:
+                continue
+            reserved += row["reserved_fraction"]
+            reservation_ids.append(row["id"])
+        effective = provider_remaining - reserved if _finite_number(provider_remaining) else None
+        by_window[window] = {
+            "provider_remaining": provider_remaining,
+            "reserved": reserved,
+            "effective_remaining": effective,
+            "reset_ts": evidence.get("reset_ts"),
+            "reservations": reservation_ids,
+        }
+    return {
+        "windows": by_window,
+        "blockers": blockers,
+        "counted_reservations": [dict(row) for row in rows],
+    }
+
+
+def _fit_blockers(headroom, cost_estimate):
+    blockers = list(headroom["blockers"])
+    fractions = (cost_estimate or {}).get("estimated_quota_fractions") or {}
+    unknown_exclusive = any(fractions.get(window) is None for window in headroom["windows"])
+    if unknown_exclusive and headroom["counted_reservations"]:
+        blockers.append("unknown-conversion group-exclusive admission cannot overlap existing reservations")
+    for window, state in headroom["windows"].items():
+        effective = state["effective_remaining"]
+        estimate = fractions.get(window)
+        if effective is None:
+            blockers.append(f"missing usable provider remaining fraction for {window}")
+            continue
+        if effective <= 0:
+            blockers.append(f"window {window} has no usable provider headroom")
+            continue
+        if estimate is None:
+            continue
+        if estimate > effective + 1e-12:
+            blockers.append(
+                f"insufficient {window} headroom: estimated {estimate:.6f}, effective {effective:.6f}")
+    return blockers
+
+
+def _check_finalize_lineage(db, record, supersedes):
+    problems = []
+    if supersedes is not None:
+        old = db.execute("SELECT * FROM capacity_admissions WHERE id=?",
+                         (supersedes,)).fetchone()
+        if old is None:
+            problems.append(f"supersedes admission {supersedes} does not exist")
+        else:
+            if old["lineage_id"] != record["lineage_id"]:
+                problems.append("superseded admission belongs to a different lineage")
+            if old["status"] != "provisional":
+                problems.append("only a provisional admission can be superseded at launch finalization")
+            if record["version"] != old["version"] + 1:
+                problems.append("final admission version must be the next lineage version")
+    latest = db.execute("""SELECT MAX(version) v FROM capacity_admissions
+                           WHERE lineage_id=?""", (record["lineage_id"],)).fetchone()["v"]
+    if latest is None:
+        if record["version"] != 1:
+            problems.append("first admission lineage version must be 1")
+    elif record["version"] != latest + 1:
+        problems.append("admission lineage versions must increment without gaps")
+    return problems
+
+
+def _create_reservations(db, record, now):
+    fractions = record["cost_estimate"]["estimated_quota_fractions"]
+    exclusive_admission = any(fractions.get(window) is None for window in record["windows"])
+    ids = []
+    for window in sorted(record["windows"]):
+        fraction = fractions.get(window)
+        if fraction is not None and (not _finite_number(fraction)
+                                     or not 0 < fraction <= 1):
+            raise CapacityReservationError(
+                [f"reservation fraction for {window} must be null or in (0, 1]"])
+        reservation_id = f"res-{record['id']}-{window}"
+        evidence = {
+            "estimated_fraction": fraction,
+            "quota_conversion": record["cost_estimate"].get("quota_conversion"),
+            "exclusive_reason": ("unknown-conversion" if exclusive_admission else None),
+        }
+        try:
+            db.execute("""INSERT INTO capacity_reservations
+                (id, admission_id, task_id, attempt_id, integration, quota_group, window,
+                 reserved_fraction, exclusive, status, created_ts, updated_ts, evidence)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (reservation_id, record["id"], record["task_id"], record["attempt_id"],
+                 record["integration"], record["quota_group"], window, fraction,
+                 1 if exclusive_admission else 0, "active", now, now,
+                 _canonical_json(evidence)))
+        except sqlite3.IntegrityError as exc:
+            raise CapacityReservationError(
+                [f"persistence rejected reservation {reservation_id}: {exc}"]) from exc
+        ids.append(reservation_id)
+    return ids
+
+
+
+
+def evaluate_capacity_fit(db, integration, quota_group, windows, cost_estimate, probe_ts, now=None):
+    """Evaluate serialized group fit without creating an admission.
+
+    This maintenance evaluation may supersede reconciled deductions when the
+    supplied probe/reset evidence authorizes it, but it never reserves capacity.
+    Final admission re-evaluates inside the serialized write transaction.
+    """
+    now = time.time() if now is None else now
+    problems = _validate_windows(windows)
+    window_names = set(windows) if isinstance(windows, dict) else None
+    problems.extend(_validate_cost_estimate(cost_estimate, window_names))
+    if not _nonempty_str(integration) or not _nonempty_str(quota_group):
+        problems.append("integration and quota_group must be non-empty strings")
+    if problems:
+        raise CapacityValidationError(problems)
+
+    def work():
+        headroom = _evaluate_headroom(db, integration, quota_group, windows, probe_ts, now)
+        return {"headroom": headroom, "blockers": _fit_blockers(headroom, cost_estimate)}
+
+    return _write_transaction(db, work)
+
+
+def finalize_admission(db, record, supersedes=None, now=None, eligibility=None):
+    """Serialize, persist and reserve a final admission in one write transaction.
+
+    The headroom check, provisional supersession, final admission insert and all
+    per-window reservation inserts are atomic. SQLite's immediate write lock is
+    the serialization point for concurrent coordinators using the same group.
+    ``eligibility`` is an optional callback receiving the locked headroom; its
+    returned blockers are enforced inside the same transaction, so policy gates
+    such as band eligibility cannot race concurrent admissions.
+    """
+    now = time.time() if now is None else now
+    problems = validate_admission(record)
+    if record.get("status") != "final":
+        problems.append("finalize_admission requires a final admission record")
+    if problems:
+        raise CapacityValidationError(problems)
+
+    def work():
+        lineage_problems = _check_finalize_lineage(db, record, supersedes)
+        if lineage_problems:
+            raise CapacityValidationError(lineage_problems)
+        headroom = _evaluate_headroom(db, record["integration"], record["quota_group"],
+                                      record["windows"], record["probe_ts"], now)
+        blockers = _fit_blockers(headroom, record["cost_estimate"])
+        if not blockers and eligibility is not None:
+            extra = eligibility(headroom)
+            if extra:
+                blockers.extend(extra)
+        if blockers:
+            raise CapacityAdmissionRejected(blockers)
+        if supersedes is not None:
+            cursor = db.execute("""UPDATE capacity_admissions
+                SET status='superseded', superseded_by=?
+                WHERE id=? AND status='provisional'""", (record["id"], supersedes))
+            if cursor.rowcount != 1:
+                raise CapacityValidationError(
+                    [f"provisional admission {supersedes} was not superseded exactly once"])
+        admission_id = _record_admission(db, record)
+        reservation_ids = _create_reservations(db, record, now)
+        return {"admission_id": admission_id, "reservation_ids": reservation_ids,
+                "headroom": headroom}
+
+    return _write_transaction(db, work)
+
+
+def reconcile_attempt_reservations(db, attempt_id, terminal, zero_usage=False,
+                                   proof=None, terminal_ts=None, now=None,
+                                   probe_cache=None, usage_fractions=None):
+    """Reconcile active reservations for one attempt idempotently and exactly once."""
+    now = time.time() if now is None else now
+    terminal_ts = now if terminal_ts is None else terminal_ts
+    if terminal and (not _finite_number(terminal_ts) or terminal_ts <= 0):
+        raise CapacityReservationError(["terminal_ts must be a positive finite number"])
+    if usage_fractions is not None:
+        if not isinstance(usage_fractions, dict):
+            raise CapacityReservationError(["usage_fractions must be an object keyed by window"])
+        for window, fraction in usage_fractions.items():
+            if not _nonempty_str(window):
+                raise CapacityReservationError(["usage_fractions keys must be non-empty windows"])
+            if not _finite_number(fraction) or not 0 < fraction <= 1:
+                raise CapacityReservationError(
+                    [f"usage_fractions.{window} must be in (0, 1]"])
+
+    def work():
+        rows = db.execute("""SELECT * FROM capacity_reservations
+            WHERE attempt_id=? ORDER BY window""", (attempt_id,)).fetchall()
+        if not rows:
+            return {"status": "no-reservations", "changed": 0, "integration": None}
+        active = [row for row in rows if row["status"] == "active"]
+        if not active:
+            return {"status": "already-terminal", "changed": 0,
+                    "integration": rows[0]["integration"]}
+        if not terminal or (zero_usage and proof is None):
+            return {"status": "deferred", "changed": 0, "integration": active[0]["integration"]}
+        if zero_usage:
+            if not isinstance(proof, dict) or not _nonempty_str(proof.get("kind")):
+                raise CapacityReservationError(
+                    ["zero-usage proof must be an object with a non-empty kind"])
+            if not _jsonable(proof):
+                raise CapacityReservationError(["zero-usage proof must be JSON serializable"])
+        target = "released" if zero_usage else "reconciled"
+        for row in active:
+            updates = {
+                "terminal_ts": terminal_ts,
+                "resolution": "zero-usage-release" if zero_usage else "terminal-consumption",
+            }
+            if zero_usage:
+                updates["zero_usage_proof"] = proof
+            usage = (usage_fractions or {}).get(row["window"])
+            replacement_fraction = _UNSET
+            if usage is not None:
+                updates["terminal_usage_fraction"] = usage
+                if usage != row["reserved_fraction"]:
+                    updates["original_estimated_fraction"] = row["reserved_fraction"]
+                    replacement_fraction = usage
+            _update_reservation_status(
+                db, row, target, updates, now, reserved_fraction=replacement_fraction,
+                exclusive=0 if usage is not None else _UNSET)
+        return {"status": target, "changed": len(active),
+                "integration": active[0]["integration"]}
+
+    outcome = _write_transaction(db, work)
+    if outcome["status"] == "reconciled" and probe_cache is not None:
+        probe_cache.invalidate(outcome["integration"])
+    return outcome
+
+
+def _durable_zero_usage_proof(raw_evidence):
+    """Return the host zero-consumption proof recorded atomically at close.
+
+    Bare attempt statuses are not consumption evidence: the same status string
+    can be written pre-effect (launch-time catalog refusal) or post-effect
+    (runtime pin failure after the worker ran). Only a proof object merged into
+    the atomic close write authorizes release; anything else is conservative
+    consumption. Malformed attempt evidence never frees headroom.
+    """
+    if not raw_evidence:
+        return None
+    try:
+        evidence = json.loads(raw_evidence)
+    except (TypeError, json.JSONDecodeError):
+        return None
+    if not isinstance(evidence, dict):
+        return None
+    proof = evidence.get("capacity_zero_usage_proof")
+    if not isinstance(proof, dict) or not _nonempty_str(proof.get("kind")):
+        return None
+    try:
+        json.dumps(proof, allow_nan=False)
+    except (TypeError, ValueError):
+        return None
+    return proof
+
+
+def reconcile_crash_stale_reservations(db, probe_cache=None, now=None):
+    """Reconcile active reservations whose attempts already have terminal rows.
+
+    This is the restart/crash sweep. It never uses age as evidence: running,
+    dispatch-pending and launch-ambiguous attempts are skipped and continue to
+    count against group headroom. Release requires the durable zero-usage proof
+    written atomically with the attempt close; every other terminal outcome
+    reconciles as conservative consumption when usage evidence is unavailable.
+    """
+    now = time.time() if now is None else now
+    rows = db.execute("""SELECT r.attempt_id, a.status AS attempt_status, a.ended_ts, a.evidence
+        FROM capacity_reservations r JOIN attempts a ON a.id=r.attempt_id
+        WHERE r.status='active' AND a.ended_ts IS NOT NULL
+        GROUP BY r.attempt_id ORDER BY a.ended_ts, r.attempt_id""").fetchall()
+    result = {"reconciled": 0, "released": 0, "skipped": 0, "errors": []}
+    for row in rows:
+        proof = _durable_zero_usage_proof(row["evidence"])
+        zero_usage = proof is not None
+        try:
+            outcome = reconcile_attempt_reservations(
+                db, row["attempt_id"], terminal=True, zero_usage=zero_usage,
+                proof=proof, terminal_ts=row["ended_ts"], now=now,
+                probe_cache=probe_cache)
+        except (CapacityReservationError, CapacityValidationError) as exc:
+            result["errors"].append({"attempt_id": row["attempt_id"], "error": str(exc)})
+            continue
+        if outcome["status"] == "released":
+            result["released"] += outcome["changed"]
+        elif outcome["status"] == "reconciled":
+            result["reconciled"] += outcome["changed"]
+    return result
+
+
+def human_resolve_attempt_reservations(db, attempt_id, actor, resolution, note, now=None):
+    """Record operator resolution for all unresolved reservations of an attempt."""
+    now = time.time() if now is None else now
+    if not _nonempty_str(actor) or not _nonempty_str(note):
+        raise CapacityReservationError(["human resolution requires an actor and note"])
+    if resolution not in HUMAN_RESOLUTIONS:
+        raise CapacityReservationError(
+            ["resolution must be one of: " + ", ".join(sorted(HUMAN_RESOLUTIONS))])
+
+    def work():
+        rows = db.execute("""SELECT * FROM capacity_reservations
+            WHERE attempt_id=? AND status IN ('active','reconciled') ORDER BY window""",
+            (attempt_id,)).fetchall()
+        for row in rows:
+            _update_reservation_status(db, row, "human-resolved", {
+                "resolution": resolution,
+                "human_actor": actor,
+                "human_note": note,
+            }, now, malformed_ok=True)
+            evidence = {
+                "actor": actor, "note": note, "resolution": resolution,
+                "reservation_id": row["id"], "attempt_id": attempt_id,
+            }
+            db.execute("""INSERT INTO quota_observations
+                (id, integration, quota_group, window, kind, observed_ts, reset_ts,
+                 evidence, created_ts)
+                VALUES (?,?,?,?,?,?,?,?,?)""",
+                ("obs-human-" + row["id"], row["integration"], row["quota_group"],
+                 row["window"], "human-resolution", now, None,
+                 _canonical_json(evidence), now))
+        return len(rows)
+
+    return _write_transaction(db, work)
+
+
+def stale_reservations(db, now=None):
+    """Return every counted (active or reconciled) reservation visible to operators.
+
+    Reconciled rows still block shared-group admission until superseded or
+    human-resolved, so hiding them would misrepresent why a group is full.
+    Nothing here applies time-only expiry."""
+    now = time.time() if now is None else now
+    rows = db.execute("""SELECT r.*, a.status AS attempt_status, a.ended_ts AS attempt_ended_ts
+        FROM capacity_reservations r
+        LEFT JOIN attempts a ON a.id=r.attempt_id
+        WHERE r.status IN ('active','reconciled')
+        ORDER BY r.created_ts, r.id""").fetchall()
+    result = []
+    for row in rows:
+        item = dict(row)
+        try:
+            item["evidence"] = _decode_row_evidence(row)
+        except CapacityReservationError as exc:
+            item["evidence"] = {}
+            item["evidence_error"] = str(exc)
+        item["age_seconds"] = max(0.0, now - row["created_ts"])
+        result.append(item)
+    return result
 
 
 def _decode_admission(row):

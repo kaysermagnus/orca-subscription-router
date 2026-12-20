@@ -428,6 +428,61 @@ def finish_attempt(db, attempt_id, status, usage=None, evidence=None):
 
 # --- user interactions ---------------------------------------------------------
 
+def capacity_approval_state(db, task_id):
+    """Return the latest required/approved capacity-approval event pair.
+
+    The approval is meaningful only when it occurs after the requirement and
+    copies the exact role/instruction fingerprint that was presented.
+    """
+    rows = db.execute(
+        "SELECT id, kind, data FROM events WHERE task_id=? "
+        "AND kind IN ('capacity-approval-required','capacity-approved') "
+        "ORDER BY id DESC", (task_id,)).fetchall()
+    required = None
+    approved = None
+    for row in rows:
+        data = json.loads(row["data"] or "{}")
+        item = {"id": row["id"], "data": data}
+        if row["kind"] == "capacity-approval-required" and required is None:
+            required = item
+        elif row["kind"] == "capacity-approved" and approved is None:
+            approved = item
+    if required is None:
+        return None
+    if approved is not None and approved["id"] < required["id"]:
+        approved = None
+    return {"required": required, "approved": approved}
+
+
+def approve_capacity(db, task_id, actor="user"):
+    """Approve one exact phase/cost/fingerprint capacity decision."""
+    task = get_task(db, task_id)
+    if task is None:
+        raise TransitionError(f"unknown task {task_id}")
+    if task["state"] != "waiting_user":
+        raise TransitionError(f"task is {task['state']}, not waiting for approval")
+    state = capacity_approval_state(db, task_id)
+    if state is None:
+        raise TransitionError("task is not waiting for capacity approval")
+    if state["approved"] is not None:
+        raise TransitionError("capacity approval is already recorded")
+    required = state["required"]["data"]
+    data = {
+        "required_event": state["required"]["id"],
+        "role": required.get("role"),
+        "instruction_fingerprint": required.get("instruction_fingerprint"),
+        "capacity_cost_fingerprint": required.get("capacity_cost_fingerprint"),
+        "cost_class": required.get("cost_class"),
+        "estimated_total_tokens": required.get("estimated_total_tokens"),
+        "band": required.get("band"),
+        "remaining_fraction": required.get("remaining_fraction"),
+        "agent": required.get("agent"),
+        "model": required.get("model"),
+        "quota_group": required.get("quota_group"),
+    }
+    return transition(db, task_id, task["version"], actor, "capacity-approved", data)
+
+
 def approve_plan(db, task_id, actor="user"):
     task = get_task(db, task_id)
     if task is None:
