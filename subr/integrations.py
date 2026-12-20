@@ -63,9 +63,20 @@ AGENT_INTEGRATIONS = {
                 "work is supervised rather than unattended.",
                 "The enforcement boundary is local checkout integrity: the artifact itself must "
                 "be outside the checkout, while writes elsewhere remain outside the fingerprint's scope.",
+                "Orca terminal-create transport probes on 2026-12-20 preserved a 117000-byte "
+                "multiline shell-quoted prompt byte-for-byte in the worker argv.",
+                "Launches pass --worktree path:<checkout>; Orca probes showed unregistered paths "
+                "fail as selector_not_found before a terminal exists instead of falling back to "
+                "the active workspace, and managed checkouts bind the receipt to the exact path.",
                 "macOS probes on 2026-12-20 verified that file-write* literal denials block append, "
-                "create, unlink and rename of coordinator evidence files; inherited stdout/stderr "
-                "streams are diagnostic evidence, not tamper-proof audit channels.",
+                "create, unlink and rename of coordinator evidence files through both /var and "
+                "/private/var symlink aliases; inherited stdout/stderr streams are diagnostic "
+                "evidence, not tamper-proof audit channels.",
+                "A live supervised review on 2026-12-20 ran devin/swe-2-1-max inside this boundary, "
+                "verified the exact runtime model in the private session journal, accepted a valid "
+                "result artifact and matched the dispatch checkout fingerprint.",
+                "The boundary is practical checkout-write enforcement for agent tools and child "
+                "processes, not a hardened adversarial confinement or network boundary.",
             ],
         },
     },
@@ -84,8 +95,8 @@ AGENT_INTEGRATIONS = {
             "mode": ENFORCED,
             "enforcement_flags": [
                 "sandbox-exec -f <attempt-profile> with deny file-write*(subpath <checkout>)",
-                "agy --settings <attempt-settings.json> (session-scoped)",
-                "agentMode=auto and enableTerminalSandbox=true",
+                "agy --no-server --mode auto --settings <attempt-settings.json> (session-scoped)",
+                "enableTerminalSandbox=true",
                 "permissions.deny: write_file(<checkout>), command(*), mcp(*)",
                 "permissions.allow: write_file(<result-artifact>)",
                 "permissions.deny: write_file(<stream/settings/pin-evidence>)",
@@ -105,15 +116,35 @@ AGENT_INTEGRATIONS = {
                 "read-only work is supervised rather than unattended.",
                 "The enforcement boundary is checkout integrity: the artifact itself must be "
                 "outside the checkout, while writes elsewhere remain outside the fingerprint's scope.",
+                "Orca terminal-create transport probes on 2026-12-20 preserved a 117000-byte "
+                "multiline shell-quoted prompt byte-for-byte in the worker argv.",
+                "Launches pass --worktree path:<checkout>; Orca probes showed unregistered paths "
+                "fail as selector_not_found before a terminal exists instead of falling back to "
+                "the active workspace, and managed checkouts bind the receipt to the exact path.",
                 "macOS probes on 2026-12-20 verified that file-write* literal denials block append, "
-                "create, unlink and rename of coordinator evidence files; inherited stdout/stderr "
-                "streams are diagnostic evidence, not tamper-proof audit channels.",
+                "create, unlink and rename of coordinator evidence files through both /var and "
+                "/private/var symlink aliases; inherited stdout/stderr streams are diagnostic "
+                "evidence, not tamper-proof audit channels.",
                 "Official headless documentation says a valid --model override is reported as the "
                 "model in use and an unknown override exits instead of silently falling back. This "
                 "verifies CLI model selection; it is not a cryptographic attestation of the provider's "
                 "internal serving deployment.",
+                "agy --help documents --no-server as using an embedded language server rather "
+                "than attaching to or starting a shared server, keeping tool/hook/plugin children "
+                "inside the sandboxed process tree.",
                 "Headless auto mode soft-denies unapproved actions; the exact artifact path is "
                 "explicitly allowed so the result channel remains usable.",
+                "Official scheduling documentation scopes schedules to an open chat and headless "
+                "documentation says agy -p runs once and exits, so a scheduled wake cannot outlive "
+                "the sandboxed one-shot worker.",
+                "A live review on 2026-12-20 verified exact stream-json model/cwd evidence; its "
+                "command(*) deny blocked git status with a user-configured deny error, the explicit "
+                "artifact allow remained writable, and the dispatch checkout fingerprint matched.",
+                "A controlled write guard probe on 2026-12-20 showed write_file to the checkout "
+                "denied by the user-configured recursive write_file rule while the exact result "
+                "artifact remained writable and no probe file was created.",
+                "The boundary is practical checkout-write enforcement for agent tools and child "
+                "processes, not a hardened adversarial confinement or network boundary.",
             ],
         },
     },

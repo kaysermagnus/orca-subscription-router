@@ -67,9 +67,12 @@ Critical edits wait for `subr approve`.
 ## Coordination invariants
 
 - Workers report ONLY through JSON result artifacts; a terminal receipt or a
-  chat claim is not completion. Missing/invalid artifact = phase unfinished.
-- Research and review are read-only; the coordinator fingerprints the checkout
-  at dispatch and treats any modification as a blocking integrity violation.
+  chat claim is not completion. Missing artifact = phase unfinished;
+  malformed or wrongly bound artifact = blocked for human review.
+- Research and review are read-only. On macOS they run inside a process-wide
+  sandbox-exec checkout-write boundary; elsewhere they need explicit
+  `--supervised-read-only`. The coordinator fingerprints the checkout at
+  dispatch and treats any modification as a blocking integrity violation.
 - Failure loops are bounded: 2 same-signature failures trigger frontier
   diagnosis, 1 post-diagnosis correction, 5 total correction attempts cap.
 - A changed plan invalidates critical approval. Corrections re-run validation
@@ -81,9 +84,20 @@ Critical edits wait for `subr approve`.
 
 - Cross-worktree resume does not yet verify replication of uncommitted changes;
   resume in the same checkout.
-- Read-only enforcement is prompt instruction + fingerprint verification +
-  supervised fallback; no per-agent sandbox flags are verified yet.
+- Read-only enforcement currently depends on macOS `/usr/bin/sandbox-exec`;
+  Linux/Windows hosts use the supervised fallback rather than unattended
+  enforcement. The boundary is checkout integrity, not full network/machine
+  confinement. Antigravity browser/web/subagent built-ins remain present but
+  permission-mediated; schedules die with the one-shot headless process.
 - Validation commands are the global `orchestration.validation_commands`
   config list; per-repo commands are not yet wired.
-- Only devin and antigravity are launchable through Orca; frontier phases
-  assigned to claude/codex subscriptions defer rather than launch.
+- Only devin and antigravity are launchable through Orca; claude, codex,
+  copilot and unknown agents fail closed. Frontier capacity hosted by
+  Antigravity remains launchable through the antigravity integration.
+- Runtime pin evidence verifies CLI model selection from the stream/session
+  journal. It is strong operational selection evidence, not a cryptographic
+  attestation of the provider's internal serving deployment or hardened
+  protection against a deliberately malicious worker with host access.
+- Launching requires the checkout to be an Orca-managed worktree and is safest
+  from its root. Unknown/unmanaged paths fail before terminal creation rather
+  than falling back to the active workspace.

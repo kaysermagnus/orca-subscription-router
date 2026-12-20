@@ -99,6 +99,8 @@ class ExecCase(unittest.TestCase):
             os.makedirs(os.path.dirname(pin_path), exist_ok=True)
             with open(pin_path, "x") as f:
                 json.dump({"schema": 1, "agent": agent, "model": model,
+                           "attempt_id": kwargs.get("attempt_id"),
+                           "checkout": os.path.realpath(cwd),
                            "prompt_sha256": hashlib.sha256(prompt.encode()).hexdigest(),
                            "verification": verification}, f)
         return fake_verified_receipt(agent, model, f"receipt-{len(self.launched)}",
@@ -152,8 +154,13 @@ class TestHappyPath(ExecCase):
     def test_artifact_contract_in_instructions(self):
         tid, _, _ = self.start()
         prompt = self.launched[0]["prompt"]
+        attempt = self.launched[0]["metadata"]["attempt_id"]
         self.assertIn("result artifact", prompt)
         self.assertIn("schema_version", prompt)
+        self.assertIn(f'"task_id": "{tid}"', prompt)
+        self.assertIn(f'"attempt_id": "{attempt}"', prompt)
+        self.assertIn('"phase": "research"', prompt)
+        self.assertIn('"role": "research"', prompt)
 
 
 class TestEvidenceFlow(ExecCase):
@@ -509,6 +516,29 @@ class TestCompletionEvidence(ExecCase):
         action, detail = supervised_resume(self.db, task, self.checkout, self.inv, self.pol, self.launcher)
         self.assertEqual(action, "invalid-artifact")
         self.assertIn("role mismatch", detail)
+        self.assertEqual(TS.get_task(self.db, tid)["state"], "blocked")
+        calls = len(self.launched)
+        action, _ = supervised_resume(self.db, TS.get_task(self.db, tid), self.checkout,
+                                      self.inv, self.pol, self.launcher)
+        self.assertEqual(action, "held")
+        self.assertEqual(len(self.launched), calls)
+
+    def test_malformed_artifact_blocks_instead_of_waiting_forever(self):
+        tid, _, _ = self.start()
+        row = self.db.execute("SELECT evidence FROM attempts WHERE task_id=?", (tid,)).fetchone()
+        evidence = json.loads(row["evidence"])
+        with open(evidence["artifact"], "w") as f:
+            f.write("{not valid json")
+        task = TS.get_task(self.db, tid)
+        action, detail = supervised_resume(self.db, task, self.checkout, self.inv, self.pol, self.launcher)
+        self.assertEqual(action, "invalid-artifact")
+        self.assertIn("not valid JSON", detail)
+        self.assertEqual(TS.get_task(self.db, tid)["state"], "blocked")
+        calls = len(self.launched)
+        action, _ = supervised_resume(self.db, TS.get_task(self.db, tid), self.checkout,
+                                      self.inv, self.pol, self.launcher)
+        self.assertEqual(action, "held")
+        self.assertEqual(len(self.launched), calls)
 
     def test_artifact_predating_dispatch_is_rejected(self):
         tid, _, _ = self.start()
@@ -582,6 +612,25 @@ class TestCompletionEvidence(ExecCase):
         self.assertIn("instructions", detail)
         self.assertEqual(TS.get_task(self.db, tid)["state"], "blocked")
 
+    def test_pin_file_attempt_and_checkout_binding_is_checked(self):
+        for field, bad in (("attempt_id", "att-other"), ("checkout", "/elsewhere")):
+            with self.subTest(field=field):
+                tid, _, _ = self.start()
+                row = self.db.execute("SELECT id, evidence FROM attempts WHERE task_id=?", (tid,)).fetchone()
+                evidence = json.loads(row["evidence"])
+                with open(evidence["pin_evidence"]) as f:
+                    stored = json.load(f)
+                stored[field] = bad
+                with open(evidence["pin_evidence"], "w") as f:
+                    json.dump(stored, f)
+                task = TS.get_task(self.db, tid)
+                self.artifact(task, "research")
+                action, detail = supervised_resume(
+                    self.db, task, self.checkout, self.inv, self.pol, self.launcher)
+                self.assertEqual(action, "pin-unverified")
+                self.assertIn(field.replace("_", " "), detail)
+                self.assertEqual(TS.get_task(self.db, tid)["state"], "blocked")
+
     def test_fallback_pin_file_must_bind_to_attempt_instructions(self):
         tid, _, _ = self.start()
         row = self.db.execute("SELECT id, agent, model, evidence FROM attempts WHERE task_id=?",
@@ -590,9 +639,10 @@ class TestCompletionEvidence(ExecCase):
         verification = dict(evidence["receipt"]["model_verification"])
         with open(evidence["pin_evidence"], "w") as f:
             json.dump({"schema": 1, "agent": row["agent"], "model": row["model"],
+                       "attempt_id": row["id"], "checkout": os.path.realpath(self.checkout),
                        "prompt_sha256": "0" * 64, "verification": verification}, f)
         evidence.pop("receipt", None)
-        _, _, problem = EX.completion_catalog_pin(row, evidence)
+        _, _, problem = EX.completion_catalog_pin(row, evidence, self.checkout)
         self.assertIsNotNone(problem)
         self.assertIn("instructions", problem)
 
@@ -769,6 +819,7 @@ class TestLostLaunchReceipts(ExecCase):
             prompt_hash = hashlib.sha256(f.read()).hexdigest()
         with open(evidence["pin_evidence"], "w") as f:
             json.dump({"schema": 1, "agent": row["agent"], "model": row["model"],
+                       "attempt_id": row["id"], "checkout": os.path.realpath(self.checkout),
                        "prompt_sha256": prompt_hash, "verification": verification}, f)
         evidence.pop("receipt", None)
         evidence["recovery"] = {"kind": "terminal-title", "title": "subr-lost"}
@@ -807,6 +858,7 @@ class TestLostLaunchReceipts(ExecCase):
             prompt_hash = hashlib.sha256(f.read()).hexdigest()
         with open(evidence["pin_evidence"], "w") as f:
             json.dump({"schema": 1, "agent": row["agent"], "model": row["model"],
+                       "attempt_id": row["id"], "checkout": os.path.realpath(self.checkout),
                        "prompt_sha256": prompt_hash, "verification": verification}, f)
         stream = os.path.join(evidence["evidence_dir"], row["id"] + ".agy-stream.jsonl")
         with open(stream, "w") as f:

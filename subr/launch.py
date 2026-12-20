@@ -26,6 +26,8 @@ PRE_EFFECT_ERROR_CODES = {
     "capability_unsupported",
     "agent_unconfigured",
     "incompatible_runtime",
+    # terminal-create resolves the target worktree before any terminal exists.
+    "selector_not_found",
 }
 
 
@@ -144,7 +146,7 @@ def _require_antigravity_launch_capabilities():
         raise PinVerificationError("cannot inspect agy launch capabilities")
     text = _decode(out.stdout) + "\n" + _decode(out.stderr)
     flags = set(re.findall(r"(?<!\S)--[a-z0-9-]+", text))
-    missing = [flag for flag in ("--no-server", "--settings", "--output-format", "--print")
+    missing = [flag for flag in ("--no-server", "--settings", "--output-format", "--print", "--mode")
                if flag not in flags]
     if "stream-json" not in text:
         missing.append("stream-json")
@@ -424,11 +426,13 @@ def _write_json_once(path, data, description):
         raise LaunchError(f"could not write {description}: {exc}") from exc
 
 
-def _write_pin_evidence(path, agent, model, prompt, verification):
+def _write_pin_evidence(path, agent, model, prompt, verification, checkout, attempt_id):
     _write_json_once(path, {
         "schema": 1,
         "agent": agent,
         "model": model,
+        "attempt_id": attempt_id,
+        "checkout": os.path.realpath(checkout),
         "prompt_sha256": hashlib.sha256(prompt.encode()).hexdigest(),
         "recorded_ts": time.time(),
         "verification": verification,
@@ -513,9 +517,10 @@ def _write_agy_settings(path, checkout, artifact_path, read_only, protected_path
     return settings
 
 
-def _terminal_create_command(title, shell_command, supervised=False):
-    cmd = [providers.orca(), "terminal", "create", "--title", title,
-           "--command", shell_command, "--keep-open", "--json"]
+def _terminal_create_command(title, shell_command, checkout, supervised=False):
+    cmd = [providers.orca(), "terminal", "create",
+           "--worktree", "path:" + os.path.abspath(checkout),
+           "--title", title, "--command", shell_command, "--keep-open", "--json"]
     if supervised:
         cmd.append("--focus")
     return cmd
@@ -555,7 +560,7 @@ def _launch_devin(model, prompt, checkout, attempt_id, read_only, supervised,
         stderr_path = os.path.realpath(os.path.join(evidence_dir, f"{attempt}.devin-stderr.log"))
         sandbox_path = os.path.realpath(os.path.join(evidence_dir, f"{attempt}.devin-sandbox.sb"))
         protected = [stdout_path, stderr_path, instructions_path, pin_evidence_path, sandbox_path]
-        _write_pin_evidence(pin_evidence_path, "devin", model, prompt, verification)
+        _write_pin_evidence(pin_evidence_path, "devin", model, prompt, verification, checkout, attempt)
         sandbox = _write_sandbox_profile(sandbox_path, checkout, protected)
         devin_cmd.extend([
             "--process-model", "in-process",
@@ -575,12 +580,12 @@ def _launch_devin(model, prompt, checkout, attempt_id, read_only, supervised,
             devin_cmd.extend(["--permission-mode", "normal"])
         devin_cmd.extend(["--", prompt])
         shell_command = shlex.join(devin_cmd)
-        _write_pin_evidence(pin_evidence_path, "devin", model, prompt, verification)
+        _write_pin_evidence(pin_evidence_path, "devin", model, prompt, verification, checkout, attempt)
     title = f"subr-{attempt_id}" if attempt_id else "subr-worker"
     recovery = _copy_launch_evidence(
         {"kind": "terminal-title", "title": title, "command": None},
         verification, runtime_pin)
-    cmd = _terminal_create_command(title, shell_command, supervised=read_only and supervised)
+    cmd = _terminal_create_command(title, shell_command, checkout, supervised=read_only and supervised)
     recovery["command"] = cmd
     out = _run_orca(cmd, checkout, runner, recovery)
     receipt = _interpret_launch_result(
@@ -622,7 +627,7 @@ def _launch_antigravity(model, prompt, checkout, attempt_id, read_only, supervis
         raise UnsupportedIntegration(
             "unattended Antigravity read-only execution requires the verified macOS "
             "sandbox-exec checkout-write boundary; run explicitly supervised instead")
-    _write_pin_evidence(pin_evidence_path, "antigravity", model, prompt, verification)
+    _write_pin_evidence(pin_evidence_path, "antigravity", model, prompt, verification, checkout, attempt)
     protected = [stream_path, stderr_path, settings_path, instructions_path, pin_evidence_path,
                  sandbox_path]
     sandbox = (_write_sandbox_profile(sandbox_path, checkout, protected)
@@ -632,6 +637,8 @@ def _launch_antigravity(model, prompt, checkout, attempt_id, read_only, supervis
     agy_cmd = [verification.get("agy_path") or "agy"]
     if read_only:
         agy_cmd.append("--no-server")
+    if use_sandbox:
+        agy_cmd.extend(["--mode", "auto"])
     agy_cmd.extend([
         "--model", cli_model,
         "--output-format", "stream-json",
@@ -654,7 +661,7 @@ def _launch_antigravity(model, prompt, checkout, attempt_id, read_only, supervis
     recovery = _copy_launch_evidence(
         {"kind": "terminal-title", "title": title, "command": None},
         verification, runtime_pin)
-    cmd = _terminal_create_command(title, shell_command, supervised=supervised)
+    cmd = _terminal_create_command(title, shell_command, checkout, supervised=supervised)
     recovery["command"] = cmd
     out = _run_orca(cmd, checkout, runner, recovery)
     receipt = _interpret_launch_result(

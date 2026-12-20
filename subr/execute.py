@@ -157,7 +157,8 @@ def phase_sequence(level):
     return [p["role"] for p in planmod.phases_for(level)]
 
 
-def write_instructions(path, brief, artifact_target, role, read_only):
+def write_instructions(path, brief, artifact_target, role, read_only,
+                       task_id=None, attempt_id=None, phase=None):
     """The worker prompt: brief + output contract. Returns the prompt text."""
     lines = [
         "You are a phase worker in a supervised multi-agent workflow.",
@@ -170,6 +171,9 @@ def write_instructions(path, brief, artifact_target, role, read_only):
         "",
         "When finished you MUST write a JSON result artifact to this exact path:",
         artifact_target,
+        "Copy these identifying fields exactly into the artifact:",
+        f'  "schema_version": 1, "task_id": "{task_id}", "attempt_id": "{attempt_id}",',
+        f'  "phase": "{phase}", "role": "{role}",',
         "Schema: {\"schema_version\": 1, \"task_id\": ..., \"attempt_id\": ..., "
         "\"phase\": ..., \"role\": ..., \"status\": \"success|failed|blocked\", "
         "\"summary\": ..., \"decisions\": [...], \"checks\": [{\"name\": ..., "
@@ -286,7 +290,8 @@ def dispatch(db, task, checkout, inventory, pol, launcher, root=None, now=None,
         model_context=None)
     if brief["overflow"]:
         return False, "mandatory brief context exceeds model capacity; reselection required"
-    prompt = write_instructions(inst_path, brief["text"], target, role, read_only)
+    prompt = write_instructions(inst_path, brief["text"], target, role, read_only,
+                                task_id=task_id, attempt_id=attempt_id, phase=role)
 
     initial_recovery = {"kind": "inspect-only"}
     if agent in ("devin", "antigravity"):
@@ -522,7 +527,7 @@ def reactivate_return_phase(db, task, kind, data=None):
     return TS.get_task(db, task["id"])
 
 
-def completion_catalog_pin(row, evidence):
+def completion_catalog_pin(row, evidence, checkout=None):
     """Extract exact pre-launch catalog evidence and the runtime pin to expect."""
     receipt = evidence.get("receipt") if isinstance(evidence.get("receipt"), dict) else {}
     recovery = evidence.get("recovery") if isinstance(evidence.get("recovery"), dict) else {}
@@ -534,6 +539,10 @@ def completion_catalog_pin(row, evidence):
         return None, None, "stored pre-launch pin evidence has an unsupported schema"
     if stored.get("agent") != row["agent"] or stored.get("model") != row["model"]:
         return None, None, "stored pre-launch pin evidence is for a different agent/model"
+    if stored.get("attempt_id") != row["id"]:
+        return None, None, "stored pre-launch pin evidence has the wrong attempt id"
+    if checkout is None or not launchmod._same_path(stored.get("checkout"), checkout):
+        return None, None, "stored pre-launch pin evidence has the wrong checkout binding"
     instructions = evidence.get("instructions")
     try:
         with open(instructions or "", "rb") as f:
@@ -597,7 +606,7 @@ def completion_runtime_pin(row, evidence, expected_pin=None):
 
 def completion_pin_status(row, evidence, checkout, pin_auditor):
     """Evaluate catalog + runtime model-pin evidence for a completed artifact."""
-    verification, expected_pin, problem = completion_catalog_pin(row, evidence)
+    verification, expected_pin, problem = completion_catalog_pin(row, evidence, checkout)
     if problem:
         return {"status": "unsupported", "detail": problem}
     runtime = completion_runtime_pin(row, evidence, expected_pin=expected_pin)
@@ -683,6 +692,16 @@ def recover_ambiguous_launch(db, task, checkout, row, evidence, recovery_launche
         f" (handle {handle})" if handle else "")
 
 
+def block_invalid_artifact(db, task_id, attempt_id, detail):
+    """Close a malformed/inconsistent completion channel without silent retry."""
+    TS.finish_attempt(db, attempt_id, "invalid-artifact")
+    fresh = TS.get_task(db, task_id)
+    TS.transition(db, task_id, fresh["version"], "coordinator", "invalid-artifact",
+                  {"detail": detail}, state="blocked", owner=None,
+                  next_action="human review required: invalid completion evidence")
+    return "invalid-artifact", detail
+
+
 def block_pin_failure(db, task_id, attempt_id, status, detail):
     """Close an attempt whose model evidence is contradicted or unprovable."""
     TS.finish_attempt(db, attempt_id, status)
@@ -723,9 +742,14 @@ def resume(db, task, checkout, inventory, pol, launcher, root=None, now=None,
         evidence = json.loads(row["evidence"] or "{}")
         expected_target = artifact_path(root, task["repo_id"], task_id, row["id"])
         target = evidence.get("artifact") or expected_target
+        target_exists = bool(target) and os.path.lexists(target)
         artifact = read_artifact(target) if target else None
 
         if artifact is None:
+            if target_exists:
+                return block_invalid_artifact(
+                    db, task_id, row["id"],
+                    "result artifact exists but is not valid JSON")
             if row["status"] == "launch-ambiguous":
                 recovered, action, detail = recover_ambiguous_launch(
                     db, task, checkout, row, evidence, recovery_launcher)
@@ -757,8 +781,7 @@ def resume(db, task, checkout, inventory, pol, launcher, root=None, now=None,
             artifact, task_id, row["id"], expected_phase=row["phase"], expected_role=row["role"])
         problems.extend(artifact_file_problems(target, expected_target, row, evidence))
         if problems:
-            TS.finish_attempt(db, row["id"], "invalid-artifact")
-            return "invalid-artifact", "; ".join(problems)
+            return block_invalid_artifact(db, task_id, row["id"], "; ".join(problems))
 
         try:
             pin = completion_pin_status(row, evidence, checkout, pin_auditor)

@@ -86,6 +86,7 @@ class TestEnforcementMatrix(unittest.TestCase):
         self.assertIn("command(*)", flags)
         self.assertIn("mcp(*)", flags)
         self.assertIn("write_file(<result-artifact>)", "\n".join(agy["enforcement_flags"]))
+        self.assertIn("agy --no-server --mode auto", flags)
         self.assertIn("sandbox-exec", flags)
         self.assertEqual(agy["fingerprint"], "required")
         devin = integrations.readonly_enforcement_evidence("devin")
@@ -116,6 +117,14 @@ class TestEnforcementMatrix(unittest.TestCase):
 
 
 class TestModelPinResolution(unittest.TestCase):
+    def test_agy_capability_probe_requires_mode_flag(self):
+        help_text = "--no-server --settings --output-format --print stream-json"
+        with patch("subr.launch.subprocess.run",
+                   return_value=SimpleNamespace(returncode=0, stdout=help_text, stderr="")):
+            with self.assertRaises(launchmod.PinVerificationError) as cm:
+                launchmod._require_antigravity_launch_capabilities()
+        self.assertIn("--mode", str(cm.exception))
+
     def orca_catalog(self, models):
         return {"result": {"origin": "test", "fetchedAt": "now", "models": models}}
 
@@ -195,6 +204,7 @@ class TestLauncherReceipts(LaunchCase):
             **self.metadata())
         cmd, kwargs = self.commands[0]
         self.assertEqual(cmd[:3], ["orca", "terminal", "create"])
+        self.assertEqual(cmd[cmd.index("--worktree") + 1], "path:" + os.path.abspath(self.checkout))
         self.assertIn("--json", cmd)
         self.assertIn("--keep-open", cmd)
         self.assertIn("--focus", cmd)
@@ -211,6 +221,8 @@ class TestLauncherReceipts(LaunchCase):
         with open(self.pin_evidence) as f:
             pin = json.load(f)
         self.assertEqual(pin["verification"]["model"], "swe-2-1-high")
+        self.assertEqual(pin["attempt_id"], "att-1")
+        self.assertEqual(pin["checkout"], os.path.realpath(self.checkout))
 
     def test_terminal_receipt_uses_canonical_worktree_id_when_path_is_denormalized(self):
         receipt = launchmod.orca_launcher(
@@ -227,6 +239,16 @@ class TestLauncherReceipts(LaunchCase):
             launchmod.orca_launcher(
                 "devin", "swe-2-1-high", "inspect the diff", self.checkout,
                 catalog_verifier=catalog_ok, runner=self.runner(payload), **self.metadata())
+
+    def test_unknown_worktree_selector_is_a_pre_effect_launch_error(self):
+        payload = {"ok": False, "error": {"code": "selector_not_found",
+                   "message": "selector_not_found", "data": {"selector": "path:/missing"}}}
+        with self.assertRaises(launchmod.LaunchError) as cm:
+            launchmod.orca_launcher(
+                "devin", "swe-2-1-high", "inspect the diff", self.checkout,
+                catalog_verifier=catalog_ok, runner=self.runner(payload, returncode=1),
+                **self.metadata())
+        self.assertNotIsInstance(cm.exception, launchmod.AmbiguousLaunch)
 
     def test_enforced_devin_readonly_uses_in_process_headless_cli_and_write_boundary(self):
         receipt = launchmod.orca_launcher(
@@ -303,6 +325,7 @@ class TestLauncherReceipts(LaunchCase):
             **self.metadata("att-2"))
         cmd, kwargs = self.commands[0]
         self.assertEqual(cmd[:3], ["orca", "terminal", "create"])
+        self.assertEqual(cmd[cmd.index("--worktree") + 1], "path:" + os.path.abspath(self.checkout))
         self.assertNotIn("--focus", cmd)
         self.assertEqual(kwargs.get("cwd"), self.checkout)
         shell_command = cmd[cmd.index("--command") + 1]
@@ -311,6 +334,7 @@ class TestLauncherReceipts(LaunchCase):
         profile_path = parts[2]
         self.assertEqual(parts[3], "/test/bin/agy")
         self.assertIn("--no-server", parts)
+        self.assertEqual(parts[parts.index("--mode") + 1], "auto")
         self.assertEqual(parts[parts.index("--model") + 1], "gemini-4-neon-high")
         self.assertEqual(parts[parts.index("--output-format") + 1], "stream-json")
         self.assertIn("--print=review this", parts)
