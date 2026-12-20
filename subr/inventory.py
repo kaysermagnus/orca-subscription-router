@@ -110,8 +110,11 @@ def assemble(cfg, installed_only=False, now=None):
         positive = [st for st in states.values() if st["limit"]]
         frac = min((st["remaining"] / st["limit"] for st in positive), default=None)
         # live quota groups tighten the fraction further (antigravity)
-        live_map = sub_cfg.get("live", {}).get("models", {}) if sub_cfg.get("live") else {}
-        groups = sub_cfg.get("live", {}).get("groups", {}) if sub_cfg.get("live") else {}
+        live = sub_cfg.get("live") or {}
+        live_map = live.get("models", {})
+        groups = live.get("groups", {})
+        unmapped_live = live.get("unmapped_models", {})
+        catalog_models = live.get("catalog_models", {})
         cons = binding_conservation(states)
         manual = sub in MANUAL_ONLY
         for model, mcfg in sub_cfg.get("models", {}).items():
@@ -121,7 +124,9 @@ def assemble(cfg, installed_only=False, now=None):
                 "capabilities": mcfg.get("capabilities", []),
                 "max_context_tokens": mcfg.get("max_context_tokens"),
                 "exhausted": exhausted, "manual_evidence": manual,
-                "conservation": cons,
+                "conservation": cons, "quota_group": None,
+                "provider_label": catalog_models.get(model),
+                "quota_probe_ts": live.get("probe_ts"),
             }
             if sub == "devin":
                 # discovered free SWE workers: metered windows do not apply
@@ -136,14 +141,25 @@ def assemble(cfg, installed_only=False, now=None):
                 mf = frac
                 if model in live_map:
                     group = live_map[model]
-                    buckets = groups.get(group, {})
-                    lf = min((b["remaining_fraction"] for b in buckets.values()), default=1.0)
-                    mf = lf if mf is None else min(mf, lf)
-                    if lf <= 0:
-                        entry["exhausted"] = True
-                    resets = [parse_reset_ts(b.get("reset_time")) for b in buckets.values()]
-                    resets = [r for r in resets if r is not None]
-                    entry["conservation"] = {"kind": "fixed", "ts": min(resets) if resets else None}
+                    buckets = groups.get(group)
+                    if buckets is None:
+                        entry["capacity_unmapped"] = True
+                        mf = None
+                    else:
+                        entry["quota_group"] = group
+                        entry["quota_windows"] = buckets
+                        lf = min((b["remaining_fraction"] for b in buckets.values()), default=1.0)
+                        mf = lf if mf is None else min(mf, lf)
+                        if lf <= 0:
+                            entry["exhausted"] = True
+                        resets = [parse_reset_ts(b.get("reset_time")) for b in buckets.values()]
+                        resets = [r for r in resets if r is not None]
+                        entry["conservation"] = {"kind": "fixed", "ts": min(resets) if resets else None}
+                elif model in unmapped_live or model in catalog_models:
+                    entry["capacity_unmapped"] = True
+                    entry["capacity_blocker"] = unmapped_live.get(
+                        model, "no resolvable shared quota group")
+                    mf = None
                 entry["frontier_fraction"] = mf
                 if mf is not None and mf <= 0:
                     entry["exhausted"] = True

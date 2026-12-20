@@ -213,8 +213,10 @@ def route(cfg, task=None, capability=None, smart=False, now=None):
             quota = {"warning": sub_cfg["warning"]} if "warning" in sub_cfg else {}
             if "live" in sub_cfg:
                 live = sub_cfg["live"]
-                group = live["models"][model]
-                buckets = live["groups"][group]
+                group = live.get("models", {}).get(model)
+                buckets = live.get("groups", {}).get(group) if group else None
+                if buckets is None:
+                    continue
                 room = min(room, min(b["remaining_fraction"] for b in buckets.values()))
                 if room <= 0:
                     continue

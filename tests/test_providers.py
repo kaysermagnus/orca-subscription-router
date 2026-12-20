@@ -9,7 +9,7 @@ import unittest
 from contextlib import closing, redirect_stderr, redirect_stdout
 from unittest.mock import patch
 
-from subr import cli, providers, store
+from subr import cli, inventory as invmod, providers, router, store
 
 
 class ProviderTests(unittest.TestCase):
@@ -122,3 +122,129 @@ class ProviderTests(unittest.TestCase):
     def test_offline_never_launches_local_as_orca_agent(self, probe, run, models):
         self.invoke("route", "--launch", "--task", "review it", code=2)
         run.assert_not_called()
+
+
+def agy_group(name, labels, five_hour=0.6, weekly=0.8):
+    return {"name": name,
+            "description": "Models within this group: " + ", ".join(labels),
+            "buckets": [
+                {"window": "weekly", "remaining_fraction": weekly,
+                 "reset_time": "2026-12-27T00:00:00Z"},
+                {"window": "5h", "remaining_fraction": five_hour,
+                 "reset_time": "2026-12-20T20:00:00Z"},
+            ]}
+
+
+def orca_model(model_id, label):
+    return {"id": model_id, "label": label}
+
+
+class AntigravityQuotaNormalizationTests(unittest.TestCase):
+    def models(self):
+        return [orca_model("gemini-4-neon", "Gemini Neon"),
+                orca_model("claude-opus-5-5", "Claude Opus 5.5"),
+                orca_model("gpt-5.5", "GPT 5.5")]
+
+    def test_claude_and_gpt_share_one_group_while_gemini_is_separate(self):
+        normalized = providers.normalize_antigravity_usage(self.models(), [
+            agy_group("Gemini Models", ["Gemini Neon"]),
+            agy_group("Claude and GPT models", ["Claude Opus 5.5", "GPT 5.5"]),
+        ])
+        self.assertEqual(normalized["models"]["claude-opus-5-5"], "Claude and GPT models")
+        self.assertEqual(normalized["models"]["gpt-5.5"], "Claude and GPT models")
+        self.assertEqual(normalized["models"]["gemini-4-neon"], "Gemini Models")
+        self.assertNotEqual(normalized["models"]["claude-opus-5-5"],
+                            normalized["models"]["gemini-4-neon"])
+        self.assertIn("reset_ts", normalized["groups"]["Gemini Models"]["5h"])
+
+    def test_malformed_fraction_invalidates_only_that_shared_group(self):
+        malformed = agy_group("Claude and GPT models", ["Claude Opus 5.5", "GPT 5.5"])
+        malformed["buckets"][1]["remaining_fraction"] = 1.2
+        normalized = providers.normalize_antigravity_usage(self.models(), [
+            agy_group("Gemini Models", ["Gemini Neon"]), malformed])
+        self.assertIn("gemini-4-neon", normalized["models"])
+        self.assertNotIn("claude-opus-5-5", normalized["models"])
+        self.assertIn("claude-opus-5-5", normalized["unmapped_models"])
+        self.assertTrue(any("remaining_fraction" in p for p in normalized["problems"]))
+
+    def test_missing_or_unmapped_groups_fail_closed_without_model_scoped_fallback(self):
+        normalized = providers.normalize_antigravity_usage(self.models(), [
+            agy_group("Gemini Models", ["Gemini Neon"])])
+        self.assertIn("claude-opus-5-5", normalized["unmapped_models"])
+        self.assertIn("gpt-5.5", normalized["unmapped_models"])
+        self.assertNotIn("claude-opus-5-5", normalized["models"])
+        self.assertNotIn("gpt-5.5", normalized["models"])
+
+    def test_ambiguous_shared_group_label_is_unverifiable(self):
+        normalized = providers.normalize_antigravity_usage(self.models(), [
+            agy_group("Gemini Models", ["Gemini Neon", "Claude Opus 5.5"]),
+            agy_group("Claude and GPT models", ["Claude Opus 5.5", "GPT 5.5"]),
+        ])
+        self.assertIn("claude-opus-5-5", normalized["unmapped_models"])
+        self.assertNotIn("claude-opus-5-5", normalized["models"])
+        self.assertTrue(any("ambiguous" in p for p in normalized["problems"]))
+
+    def test_inventory_leaves_unmapped_model_unverifiable(self):
+        cfg = {"subscriptions": {"antigravity": {
+            "enabled": True, "windows": {},
+            "models": {
+                "gemini-4-neon": {"capabilities": ["reasoning"], "family": "google",
+                                  "tier": "frontier", "max_context_tokens": 1000000},
+                "claude-opus-5-5": {"capabilities": ["reasoning"], "family": "anthropic",
+                                    "tier": "frontier", "max_context_tokens": 200000},
+            },
+        }}}
+
+        def fake_refresh(cfg, installed_only=False):
+            cfg["subscriptions"]["antigravity"]["live"] = {
+                "groups": {"Gemini Models": {
+                    "5h": {"remaining_fraction": 0.4},
+                    "weekly": {"remaining_fraction": 0.8},
+                }},
+                "models": {"gemini-4-neon": "Gemini Models"},
+                "unmapped_models": {"claude-opus-5-5": "no resolvable shared quota group"},
+                "catalog_models": {"gemini-4-neon": "Gemini Neon",
+                                   "claude-opus-5-5": "Claude Opus 5.5"},
+            }
+            return {}
+
+        with patch("subr.inventory.providers.refresh", side_effect=fake_refresh), \
+             patch("subr.inventory.unimported_usage", return_value={}):
+            inventory, pol, problems, meta = invmod.assemble(cfg)
+        rows = {m["model"]: m for m in inventory}
+        self.assertEqual(rows["gemini-4-neon"]["frontier_fraction"], 0.4)
+        self.assertEqual(rows["gemini-4-neon"]["quota_group"], "Gemini Models")
+        self.assertIsNone(rows["claude-opus-5-5"]["frontier_fraction"])
+        self.assertIsNone(rows["claude-opus-5-5"]["quota_group"])
+        self.assertTrue(rows["claude-opus-5-5"]["capacity_unmapped"])
+
+
+    def test_advisory_route_skips_unmapped_model_without_key_error(self):
+        cfg = {"local": {"enabled": False}, "subscriptions": {"antigravity": {
+            "enabled": True, "windows": {},
+            "models": {"claude-opus-5-5": {
+                "capabilities": ["reasoning"], "preference": 1, "family": "anthropic",
+                "tier": "frontier", "max_context_tokens": 200000}},
+            "live": {"models": {}, "groups": {},
+                     "catalog_models": {"claude-opus-5-5": "Claude Opus 5.5"},
+                     "unmapped_models": {"claude-opus-5-5": "no resolvable shared quota group"}},
+        }}}
+        result = router.route(cfg, "review the architectural change")
+        self.assertIsNone(result["sub"])
+
+
+    def test_refresh_retains_cataloged_unmapped_models_as_fail_closed_entries(self):
+        cfg = {"subscriptions": {"antigravity": {"enabled": True, "models": {
+            "gemini-4-neon": {}, "claude-opus-5-5": {}, "gpt-5.5": {}}}}}
+        catalog = self.models()
+        with patch("subr.providers.probe", side_effect=[
+                {"result": [{"agent": "antigravity", "models": catalog}]},
+                {"command": {"data": {"groups": [agy_group("Gemini Models", ["Gemini Neon"])]}}}]):
+            providers.refresh(cfg)
+        live = cfg["subscriptions"]["antigravity"]["live"]
+        self.assertEqual(set(cfg["subscriptions"]["antigravity"]["models"]),
+                         {"gemini-4-neon", "claude-opus-5-5", "gpt-5.5"})
+        self.assertEqual(live["models"], {"gemini-4-neon": "Gemini Models"})
+        self.assertIn("claude-opus-5-5", live["unmapped_models"])
+        self.assertIn("gpt-5.5", live["unmapped_models"])
+

@@ -1,4 +1,5 @@
 """Launcher contract tests. All Orca calls are fake runners; no live workers."""
+import hashlib
 import json
 import os
 import shlex
@@ -77,6 +78,34 @@ class LaunchCase(unittest.TestCase):
             "handle": "term-1", "title": title,
             "worktreeId": "repo-test::" + self.checkout,
         }}}
+
+    def capacity_admission(self, model, prompt, attempt="att-1", version=2):
+        fingerprint = hashlib.sha256(prompt.encode()).hexdigest()
+        return {
+            "id": "adm-launch-test", "lineage_id": "adl-launch-test", "version": version,
+            "task_id": "task-launch-test", "attempt_id": attempt, "role": "review",
+            "agent": "antigravity", "model": model, "family": "google",
+            "integration": "antigravity", "quota_group": "Gemini Models",
+            "windows": {
+                "5h": {"remaining_fraction": 0.8, "reset_ts": None},
+                "weekly": {"remaining_fraction": 0.9, "reset_ts": None},
+            },
+            "probe_ts": 100.0,
+            "cost_estimate": {
+                "instruction_tokens": 100, "context_tokens": 0, "diff_tokens": 0,
+                "output_reserve_tokens": 4096, "cost_class": "small",
+                "quota_conversion": "unknown",
+                "estimated_quota_fractions": {"5h": 0.1, "weekly": 0.02},
+                "weights": {"input_token": 1.0},
+            },
+            "alternatives": [], "blockers": [],
+            "instruction_fingerprint": fingerprint, "status": "final",
+        }
+
+    def antigravity_metadata(self, model, prompt, attempt="att-1"):
+        metadata = self.metadata(attempt)
+        metadata["capacity_admission"] = self.capacity_admission(model, prompt, attempt)
+        return metadata
 
 
 class TestEnforcementMatrix(unittest.TestCase):
@@ -211,6 +240,53 @@ class TestModelPinResolution(unittest.TestCase):
         self.assertIn("--no-server", str(cm.exception))
 
 
+class TestCapacityAdmissionLauncherGate(LaunchCase):
+    def test_antigravity_refuses_missing_admission_before_catalog_or_launch(self):
+        def forbidden_catalog(agent, model):
+            raise AssertionError("catalog verification must not run without admission")
+
+        with self.assertRaises(launchmod.CapacityAdmissionError):
+            launchmod.orca_launcher(
+                "antigravity", "gemini-4-neon", "inspect the diff", self.checkout,
+                read_only=True, catalog_verifier=forbidden_catalog,
+                runner=self.runner(self.terminal_success()), **self.metadata())
+        self.assertEqual(self.commands, [])
+        self.assertFalse(os.path.exists(self.pin_evidence))
+
+    def test_antigravity_rejects_admission_bound_to_other_prompt_or_attempt(self):
+        admission = self.capacity_admission("gemini-4-neon", "different prompt", "att-1")
+        metadata = dict(self.metadata(), capacity_admission=admission)
+        with self.assertRaises(launchmod.CapacityAdmissionError):
+            launchmod.orca_launcher(
+                "antigravity", "gemini-4-neon", "inspect the diff", self.checkout,
+                read_only=True, catalog_verifier=catalog_ok,
+                runner=self.runner(self.terminal_success()), **metadata)
+        admission = self.capacity_admission("gemini-4-neon", "inspect the diff", "att-other")
+        metadata = dict(self.metadata(), capacity_admission=admission)
+        with self.assertRaises(launchmod.CapacityAdmissionError):
+            launchmod.orca_launcher(
+                "antigravity", "gemini-4-neon", "inspect the diff", self.checkout,
+                read_only=True, catalog_verifier=catalog_ok,
+                runner=self.runner(self.terminal_success()), **metadata)
+        self.assertEqual(self.commands, [])
+
+    def test_antigravity_receipt_binds_the_final_admission_version(self):
+        prompt = "inspect the diff"
+        metadata = self.antigravity_metadata("gemini-4-neon", prompt)
+        metadata["capacity_admission"]["id"] = "adm-final-3"
+        metadata["capacity_admission"]["version"] = 3
+        receipt = launchmod.orca_launcher(
+            "antigravity", "gemini-4-neon", prompt, self.checkout,
+            read_only=True, catalog_verifier=catalog_ok,
+            runner=self.runner(self.terminal_success()), **metadata)
+        bound = receipt["capacity_admission"]
+        self.assertEqual(bound["id"], "adm-final-3")
+        self.assertEqual(bound["version"], 3)
+        self.assertEqual(bound["quota_group"], "Gemini Models")
+        self.assertEqual(bound["instruction_fingerprint"],
+                         hashlib.sha256(prompt.encode()).hexdigest())
+
+
 class TestLauncherReceipts(LaunchCase):
     def test_devin_launch_pins_exact_cli_model_and_focuses_supervised_terminal(self):
         receipt = launchmod.orca_launcher(
@@ -319,7 +395,7 @@ class TestLauncherReceipts(LaunchCase):
             runner=self.runner({"ok": True, "result": {"terminal": {
                 "handle": "term-1", "title": "subr-att-1",
                 "worktreeId": "repo-test::" + linked,
-            }}}), **self.metadata())
+            }}}), **self.antigravity_metadata("gemini-4-neon", "review this"))
         cmd, _ = self.commands[0]
         parts = shlex.split(cmd[cmd.index("--command") + 1])
         with open(parts[2]) as f:
@@ -336,7 +412,8 @@ class TestLauncherReceipts(LaunchCase):
         launchmod.orca_launcher(
             "devin", "swe-2-1-high", "implement the diff", self.checkout,
             read_only=False, catalog_verifier=catalog_ok,
-            runner=self.runner(self.terminal_success()), **self.metadata())
+            runner=self.runner(self.terminal_success()),
+            **self.antigravity_metadata("gemini-4-neon", "implement this"))
         cmd, _ = self.commands[0]
         parts = shlex.split(cmd[cmd.index("--command") + 1])
         self.assertEqual(parts[0], "/test/bin/devin")
@@ -357,7 +434,8 @@ class TestLauncherReceipts(LaunchCase):
             launchmod.orca_launcher(
                 "devin", "swe-2-1-high", "inspect the diff", self.checkout,
                 read_only=True, supervised=True, catalog_verifier=catalog_ok,
-                runner=self.runner(self.terminal_success()), **self.metadata())
+                runner=self.runner(self.terminal_success()),
+                **self.antigravity_metadata("gemini-4-neon", "review this"))
         cmd, _ = self.commands[0]
         self.assertIn("--focus", cmd)
         parts = shlex.split(cmd[cmd.index("--command") + 1])
@@ -369,7 +447,7 @@ class TestLauncherReceipts(LaunchCase):
             "antigravity", "gemini-4-neon", "review this", self.checkout,
             read_only=True, catalog_verifier=catalog_ok,
             runner=self.runner(self.terminal_success("subr-att-2")),
-            **self.metadata("att-2"))
+            **self.antigravity_metadata("gemini-4-neon", "review this", "att-2"))
         cmd, kwargs = self.commands[0]
         self.assertEqual(cmd[:3], ["orca", "terminal", "create"])
         self.assertEqual(cmd[cmd.index("--worktree") + 1], "path:" + os.path.abspath(self.checkout))
@@ -447,7 +525,7 @@ class TestLauncherReceipts(LaunchCase):
             runner=self.runner({"ok": True, "result": {"terminal": {
                 "handle": "term-1", "title": "subr-att-1",
                 "worktreeId": "repo-test::" + linked,
-            }}}), **self.metadata())
+            }}}), **self.antigravity_metadata("gemini-4-neon", "review this"))
         cmd, _ = self.commands[0]
         parts = shlex.split(cmd[cmd.index("--command") + 1])
         profile_path = parts[2]
@@ -472,7 +550,8 @@ class TestLauncherReceipts(LaunchCase):
             launchmod.orca_launcher(
                 "antigravity", "gemini-4-neon", "review this", subdir,
                 read_only=True, catalog_verifier=catalog_ok,
-                runner=self.runner(self.terminal_success()), **self.metadata())
+                runner=self.runner(self.terminal_success()),
+                **self.antigravity_metadata("gemini-4-neon", "review this"))
         self.assertEqual(self.commands, [])
 
     def test_extra_protected_inputs_are_write_denied_in_boundary_and_settings(self):
@@ -483,7 +562,7 @@ class TestLauncherReceipts(LaunchCase):
             "antigravity", "gemini-4-neon", "review this", self.checkout,
             read_only=True, catalog_verifier=catalog_ok,
             runner=self.runner(self.terminal_success()), protected_paths=[protected_input],
-            **self.metadata())
+            **self.antigravity_metadata("gemini-4-neon", "review this"))
         cmd, _ = self.commands[0]
         parts = shlex.split(cmd[cmd.index("--command") + 1])
         settings_path = parts[parts.index("--settings") + 1]
@@ -500,7 +579,8 @@ class TestLauncherReceipts(LaunchCase):
         launchmod.orca_launcher(
             "antigravity", "gemini-4-neon", "implement this", self.checkout,
             read_only=False, catalog_verifier=catalog_ok,
-            runner=self.runner(self.terminal_success()), **self.metadata())
+            runner=self.runner(self.terminal_success()),
+            **self.antigravity_metadata("gemini-4-neon", "implement this"))
         cmd, _ = self.commands[0]
         parts = shlex.split(cmd[cmd.index("--command") + 1])
         settings_path = parts[parts.index("--settings") + 1]
@@ -518,7 +598,8 @@ class TestLauncherReceipts(LaunchCase):
                 launchmod.orca_launcher(
                     "antigravity", "gemini-4-neon", "review this", self.checkout,
                     read_only=True, supervised=False, catalog_verifier=catalog_ok,
-                    runner=self.runner(self.terminal_success()), **self.metadata())
+                    runner=self.runner(self.terminal_success()),
+                    **self.antigravity_metadata("gemini-4-neon", "review this"))
         self.assertEqual(self.commands, [])
 
     def test_supervised_readonly_may_launch_without_os_write_sandbox(self):
@@ -526,7 +607,8 @@ class TestLauncherReceipts(LaunchCase):
             receipt = launchmod.orca_launcher(
                 "antigravity", "gemini-4-neon", "review this", self.checkout,
                 read_only=True, supervised=True, catalog_verifier=catalog_ok,
-                runner=self.runner(self.terminal_success()), **self.metadata())
+                runner=self.runner(self.terminal_success()),
+                **self.antigravity_metadata("gemini-4-neon", "review this"))
         cmd, _ = self.commands[0]
         self.assertIn("--focus", cmd)
         shell_command = cmd[cmd.index("--command") + 1]
@@ -549,7 +631,8 @@ class TestLauncherReceipts(LaunchCase):
         launchmod.orca_launcher(
             "antigravity", "gemini-4-neon", "review\tthis\r\ncarefully", self.checkout,
             read_only=True, catalog_verifier=catalog_ok,
-            runner=self.runner(self.terminal_success()), **self.metadata())
+            runner=self.runner(self.terminal_success()),
+            **self.antigravity_metadata("gemini-4-neon", "review\tthis\r\ncarefully"))
         self.assertEqual(len(self.commands), 1)
 
     def test_nul_in_prompt_is_rejected_before_launch(self):
@@ -557,7 +640,8 @@ class TestLauncherReceipts(LaunchCase):
             launchmod.orca_launcher(
                 "antigravity", "gemini-4-neon", "bad\x00prompt", self.checkout,
                 read_only=True, catalog_verifier=catalog_ok,
-                runner=self.runner(self.terminal_success()), **self.metadata())
+                runner=self.runner(self.terminal_success()),
+                **self.antigravity_metadata("gemini-4-neon", "bad\x00prompt"))
         self.assertEqual(self.commands, [])
 
     def test_permission_pattern_characters_in_paths_fail_closed(self):
@@ -567,7 +651,8 @@ class TestLauncherReceipts(LaunchCase):
             launchmod.orca_launcher(
                 "antigravity", "gemini-4-neon", "review this", wildcard_checkout,
                 read_only=True, catalog_verifier=catalog_ok,
-                runner=self.runner(self.terminal_success()), **self.metadata())
+                runner=self.runner(self.terminal_success()),
+                **self.antigravity_metadata("gemini-4-neon", "review this"))
         self.assertEqual(self.commands, [])
 
         for suffix in ("space", "unicode"):
@@ -575,6 +660,7 @@ class TestLauncherReceipts(LaunchCase):
             os.makedirs(evidence_dir)
             filename = "att space.result.json" if suffix == "space" else "att-ü.result.json"
             metadata = {
+                "attempt_id": "att-1",
                 "artifact_path": os.path.join(evidence_dir, filename),
                 "evidence_dir": evidence_dir,
                 "instructions_path": os.path.join(evidence_dir, "att-1.instructions.md"),
@@ -584,7 +670,9 @@ class TestLauncherReceipts(LaunchCase):
                 launchmod.orca_launcher(
                     "antigravity", "gemini-4-neon", "review this", self.checkout,
                     read_only=True, catalog_verifier=catalog_ok,
-                    runner=self.runner(self.terminal_success()), **metadata)
+                    runner=self.runner(self.terminal_success()),
+                    **dict(metadata, capacity_admission=self.capacity_admission(
+                        "gemini-4-neon", "review this")))
 
     def test_readonly_artifact_inside_checkout_is_not_enforceable(self):
         inside = os.path.join(self.checkout, "att-1.result.json")
@@ -595,7 +683,8 @@ class TestLauncherReceipts(LaunchCase):
                 runner=self.runner(self.terminal_success()),
                 attempt_id="att-1", artifact_path=inside,
                 evidence_dir=self.evidence, instructions_path=self.instructions,
-                pin_evidence_path=self.pin_evidence)
+                pin_evidence_path=self.pin_evidence,
+                capacity_admission=self.capacity_admission("gemini-4-neon", "review this"))
         self.assertEqual(self.commands, [])
 
     def test_non_dict_terminal_create_json_is_ambiguous_not_attribute_error(self):
@@ -607,7 +696,8 @@ class TestLauncherReceipts(LaunchCase):
                 with self.assertRaises(launchmod.AmbiguousLaunch):
                     launchmod.orca_launcher(
                         "antigravity", "gemini-4-neon", "do work", self.checkout,
-                        catalog_verifier=catalog_ok, runner=self.runner(payload), **self.metadata(attempt))
+                        catalog_verifier=catalog_ok, runner=self.runner(payload),
+                        **self.antigravity_metadata("gemini-4-neon", "do work", attempt))
                 self.assertEqual(len(self.commands), 1)
 
     def test_timeout_is_ambiguous_and_does_not_retry_inside_launcher(self):
@@ -617,7 +707,8 @@ class TestLauncherReceipts(LaunchCase):
         with self.assertRaises(launchmod.AmbiguousLaunch):
             launchmod.orca_launcher(
                 "antigravity", "gemini-4-neon", "do work", self.checkout,
-                catalog_verifier=catalog_ok, runner=timeout_runner, **self.metadata())
+                catalog_verifier=catalog_ok, runner=timeout_runner,
+                **self.antigravity_metadata("gemini-4-neon", "do work"))
         self.assertEqual(len(self.commands), 1)
         self.assertTrue(os.path.exists(self.pin_evidence))
 

@@ -287,8 +287,20 @@ def _task_action(args, verb):
         return 1
     try:
         if verb == "approve":
-            taskstore.approve_plan(db, args.id)
-            print(f"{args.id}: plan revision approved")
+            task = taskstore.get_task(db, args.id)
+            capacity = taskstore.capacity_approval_state(db, args.id)
+            capacity_pending = (task is not None and task["state"] == "waiting_user"
+                                and "capacity" in (task.get("next_action") or "")
+                                and capacity is not None and capacity["approved"] is None)
+            if capacity_pending:
+                taskstore.approve_capacity(db, args.id)
+                required = capacity["required"]["data"]
+                print(f"{args.id}: exact capacity cost approved "
+                      f"({required.get('role')}, {required.get('cost_class')}, "
+                      f"{required.get('agent')}/{required.get('model')})")
+            else:
+                taskstore.approve_plan(db, args.id)
+                print(f"{args.id}: plan revision approved")
         elif verb == "abandon":
             taskstore.abandon(db, args.id, reason=args.reason)
             print(f"{args.id}: abandoned; ownership released")

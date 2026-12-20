@@ -18,6 +18,7 @@ import subprocess
 import time
 from pathlib import Path
 
+from . import capacity as CAP
 from . import contexts, integrations, providers
 
 LAUNCHABLE = {"devin", "antigravity"}
@@ -47,6 +48,10 @@ class PinMismatchError(LaunchError):
     """Post-launch evidence contradicts the requested model pin."""
 
 
+class CapacityAdmissionError(LaunchError):
+    """A metered frontier launch lacks valid final capacity admission."""
+
+
 class AmbiguousLaunch(RuntimeError):
     """The launch may already have effects; reconcile before any retry."""
 
@@ -54,6 +59,39 @@ class AmbiguousLaunch(RuntimeError):
         super().__init__(message)
         self.recovery = recovery or {"kind": "inspect-only"}
         self.receipt = receipt
+
+
+
+
+def _validate_capacity_admission(admission, agent, model, prompt, attempt_id):
+    """Fail closed before catalog or process effects without final admission."""
+    if admission is None:
+        raise CapacityAdmissionError(
+            f"metered frontier launch for {agent}/{model} requires final capacity admission")
+    problems = CAP.validate_admission(admission)
+    if admission.get("status") != "final":
+        problems.append("capacity admission status must be final")
+    for key, expected in (("agent", agent), ("integration", agent),
+                          ("model", model), ("attempt_id", attempt_id)):
+        if admission.get(key) != expected:
+            problems.append(f"capacity admission {key} does not match the launch")
+    if isinstance(prompt, str):
+        fingerprint = hashlib.sha256(prompt.encode()).hexdigest()
+        if admission.get("instruction_fingerprint") != fingerprint:
+            problems.append("capacity admission instruction fingerprint does not match the exact prompt")
+    else:
+        problems.append("prompt must be a string for capacity admission binding")
+    if problems:
+        raise CapacityAdmissionError("; ".join(problems))
+    return {
+        "id": admission["id"],
+        "lineage_id": admission["lineage_id"],
+        "version": admission["version"],
+        "probe_ts": admission["probe_ts"],
+        "integration": admission["integration"],
+        "quota_group": admission["quota_group"],
+        "instruction_fingerprint": admission["instruction_fingerprint"],
+    }
 
 
 def _decode(value):
@@ -695,7 +733,8 @@ def _launch_devin(model, prompt, checkout, attempt_id, read_only, supervised,
 
 def _launch_antigravity(model, prompt, checkout, attempt_id, read_only, supervised,
                         verification, artifact_path, evidence_dir, instructions_path,
-                        pin_evidence_path, runner, extra_protected_paths=()):
+                        pin_evidence_path, runner, extra_protected_paths=(),
+                        capacity_admission=None):
     _validate_prompt(prompt)
     cli_model = verification.get("cli_model")
     if not isinstance(cli_model, str) or not cli_model:
@@ -778,13 +817,15 @@ def _launch_antigravity(model, prompt, checkout, attempt_id, read_only, supervis
         "boundary": boundary,
     }
     receipt["recovery"] = recovery
+    receipt["capacity_admission"] = capacity_admission
     return receipt
 
 
 def orca_launcher(agent, model, prompt, checkout, *, attempt_id=None, read_only=False,
                   supervised=False, artifact_path=None, evidence_dir=None,
                   instructions_path=None, pin_evidence_path=None,
-                  protected_paths=None, catalog_verifier=None, runner=None):
+                  protected_paths=None, catalog_verifier=None, runner=None,
+                  capacity_admission=None):
     """Launch one worker and return structured dispatch evidence.
 
     ``runner``/``catalog_verifier`` are test seams. Production callers use the
@@ -803,6 +844,10 @@ def orca_launcher(agent, model, prompt, checkout, *, attempt_id=None, read_only=
         raise UnsupportedIntegration(
             f"unattended {agent} read-only execution requires the verified macOS "
             "sandbox-exec checkout-write boundary; run explicitly supervised instead")
+    bound_admission = None
+    if agent == "antigravity":
+        bound_admission = _validate_capacity_admission(
+            capacity_admission, agent, model, prompt, attempt_id)
     runner = runner or subprocess.run
     catalog_verifier = catalog_verifier or verify_model_pin
     verification = catalog_verifier(agent, model)
@@ -814,7 +859,8 @@ def orca_launcher(agent, model, prompt, checkout, *, attempt_id=None, read_only=
     return _launch_antigravity(model, prompt, checkout, attempt_id, read_only, supervised,
                                verification, artifact_path, evidence_dir, instructions_path,
                                pin_evidence_path, runner,
-                               extra_protected_paths=protected_paths)
+                               extra_protected_paths=protected_paths,
+                               capacity_admission=bound_admission)
 
 
 def _audit_agy_stream(runtime, checkout, expected_pin):

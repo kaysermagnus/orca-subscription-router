@@ -8,7 +8,9 @@ import re
 import sqlite3
 import subprocess
 import sys
+import time
 from contextlib import closing
+from datetime import datetime
 from pathlib import Path
 
 from . import store
@@ -21,8 +23,8 @@ def orca():
         else "orca")
 
 
-def probe(*args):
-    result = subprocess.run([*args, "--json"], capture_output=True, timeout=12, check=True)
+def probe(*args, timeout=12):
+    result = subprocess.run([*args, "--json"], capture_output=True, timeout=timeout, check=True)
     return json.loads(result.stdout)
 
 
@@ -69,29 +71,158 @@ def discover_devin(cfg):
         print(sub["catalog_error"], file=sys.stderr)
 
 
+class QuotaEvidenceError(ValueError):
+    """Provider quota evidence is structurally malformed or unverifiable."""
+
+
+def parse_reset_time(value):
+    """Normalize provider reset evidence to epoch seconds when possible."""
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)) and math.isfinite(value) and value > 0:
+        return float(value)
+    try:
+        return datetime.fromisoformat(str(value).replace("Z", "+00:00")).timestamp()
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def _valid_fraction(value):
+    return (not isinstance(value, bool) and isinstance(value, (int, float))
+            and math.isfinite(value) and 0 <= value <= 1)
+
+
+def normalize_antigravity_usage(models, groups):
+    """Normalize Orca model labels and agy usage into shared-group evidence.
+
+    Returns a mapping keyed by the exact provider group name. Models without one
+    unambiguous valid group are returned in ``unmapped_models`` rather than being
+    inventing a model-scoped fallback group.
+    """
+    if not isinstance(models, list):
+        raise QuotaEvidenceError("Antigravity model catalog must be a list")
+    catalog = {}
+    for index, model in enumerate(models):
+        if not isinstance(model, dict):
+            raise QuotaEvidenceError(f"Antigravity model catalog entry {index} must be an object")
+        model_id, label = model.get("id"), model.get("label")
+        if not isinstance(model_id, str) or not model_id.strip():
+            raise QuotaEvidenceError(f"Antigravity model catalog entry {index} lacks a model id")
+        if not isinstance(label, str) or not label.strip():
+            raise QuotaEvidenceError(f"Antigravity model {model_id} lacks a display label")
+        if model_id in catalog:
+            raise QuotaEvidenceError(f"duplicate Antigravity model id {model_id}")
+        catalog[model_id] = label.strip()
+    if not isinstance(groups, list):
+        raise QuotaEvidenceError("agy usage groups must be a list")
+
+    valid_groups, group_labels, label_claims = {}, {}, {}
+    problems, seen, duplicate_names = [], set(), set()
+    for index, group in enumerate(groups):
+        prefix = f"agy usage group {index}"
+        if not isinstance(group, dict):
+            problems.append(prefix + " must be an object")
+            continue
+        name = group.get("name")
+        if not isinstance(name, str) or not name.strip():
+            problems.append(prefix + " lacks a non-empty name")
+            continue
+        name = name.strip()
+        prefix = f"agy usage group {name}"
+        if name in seen:
+            duplicate_names.add(name)
+            problems.append(prefix + " is duplicated")
+            continue
+        seen.add(name)
+        buckets = group.get("buckets")
+        if not isinstance(buckets, list):
+            problems.append(prefix + " lacks a bucket list")
+            continue
+        windows, invalid = {}, []
+        for bucket in buckets:
+            if not isinstance(bucket, dict):
+                invalid.append("bucket must be an object")
+                continue
+            window = bucket.get("window")
+            if not isinstance(window, str) or not window.strip():
+                invalid.append("bucket lacks a non-empty window")
+                continue
+            window = window.strip()
+            if window in windows:
+                invalid.append(f"duplicate {window} bucket")
+                continue
+            remaining = bucket.get("remaining_fraction")
+            if not _valid_fraction(remaining):
+                invalid.append(f"{window} remaining_fraction must be a number in 0..1")
+                continue
+            reset_time = bucket.get("reset_time")
+            if reset_time is not None and not isinstance(reset_time, (str, int, float)):
+                invalid.append(f"{window} reset_time is malformed")
+                continue
+            windows[window] = {
+                "remaining_fraction": float(remaining),
+                "reset_time": reset_time,
+                "reset_ts": parse_reset_time(reset_time),
+            }
+        missing = sorted({"weekly", "5h"} - set(windows))
+        if missing:
+            invalid.append("missing windows: " + ", ".join(missing))
+        if invalid:
+            problems.append(prefix + " is invalid: " + "; ".join(invalid))
+            continue
+        valid_groups[name] = windows
+        description = group.get("description")
+        labels = []
+        if isinstance(description, str) and ":" in description:
+            labels = [part.strip() for part in description.partition(":")[2].split(",")
+                      if part.strip()]
+        if not labels:
+            problems.append(prefix + " has no parseable model labels")
+        group_labels[name] = sorted(labels)
+        for label in labels:
+            label_claims.setdefault(label, []).append(name)
+    for name in sorted(duplicate_names):
+        valid_groups.pop(name, None)
+        group_labels.pop(name, None)
+
+    mapped, unmapped = {}, {}
+    for model_id, label in catalog.items():
+        claims = label_claims.get(label, [])
+        valid_claims = sorted({g for g in claims if g in valid_groups})
+        if len(valid_claims) == 1:
+            mapped[model_id] = valid_claims[0]
+        elif len(valid_claims) > 1:
+            reason = "ambiguous shared quota group labels: " + ", ".join(valid_claims)
+            unmapped[model_id] = reason
+            problems.append(f"model {model_id} has {reason}")
+        elif claims:
+            unmapped[model_id] = "shared quota group evidence is missing or invalid"
+        else:
+            unmapped[model_id] = "no resolvable shared quota group"
+    return {
+        "groups": valid_groups,
+        "models": mapped,
+        "catalog_models": catalog,
+        "unmapped_models": unmapped,
+        "group_labels": group_labels,
+        "problems": problems,
+    }
+
+
 def antigravity():
     """Map Orca's live display labels to agy's shared quota groups."""
     catalog = probe(orca(), "agent", "models")["result"]
     models = next(a["models"] for a in catalog if a["agent"] == "antigravity")
-    groups = probe("agy", "usage")["command"]["data"]["groups"]
-    quotas, available = {}, {}
-    for group in groups:
-        buckets = {}
-        for b in group["buckets"]:
-            remaining = float(b["remaining_fraction"])
-            if not 0 <= remaining <= 1:
-                raise ValueError("invalid remaining fraction")
-            buckets[b["window"]] = {"remaining_fraction": remaining, "reset_time": b.get("reset_time")}
-        if not {"weekly", "5h"} <= buckets.keys():
-            continue
-        quotas[group["name"]] = buckets
-        labels = {s.strip() for s in group["description"].partition(":")[2].split(",")}
-        for model in models:
-            if model["label"] in labels:
-                available[model["id"]] = group["name"]
-    if not available:
+    usage_payload = probe("agy", "usage")
+    usage_ts = time.time()
+    groups = usage_payload["command"]["data"]["groups"]
+    live = normalize_antigravity_usage(models, groups)
+    live["probe_ts"] = usage_ts
+    if not live["models"]:
         raise ValueError("no Orca model matches a live quota group")
-    return {"groups": quotas, "models": available}
+    return live
 
 
 def refresh(cfg, installed_only=False):
@@ -108,7 +239,8 @@ def refresh(cfg, installed_only=False):
     try:
         live = antigravity()
         sub["live"] = live
-        sub["models"] = {m: sub["models"][m] for m in live["models"] if m in sub["models"]}
+        sub["models"] = {m: sub["models"][m] for m in live.get("catalog_models", {})
+                         if m in sub["models"]}
         if not sub["models"]:
             raise ValueError("no configured Antigravity model is currently listed")
         return live

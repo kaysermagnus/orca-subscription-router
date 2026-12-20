@@ -8,13 +8,14 @@ import sys
 import tempfile
 import time
 import unittest
-from contextlib import redirect_stderr
+from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
 from types import SimpleNamespace
 from unittest.mock import patch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+from subr import capacity as CAP
 from subr import cli as climod
 from subr import execute as EX
 from subr import inventory as invmod
@@ -24,14 +25,46 @@ from subr import taskstore as TS
 from tests.test_plan import frontier, full_inventory
 
 
-def supervised_run(db, task_text, checkout, inventory, pol, launcher):
+
+
+def fake_capacity_probe(groups=None, timeout=10):
+    """Deterministic fresh shared-group evidence for execution tests."""
+    group_fractions = groups or {"Gemini Models": 0.9, "Claude and GPT models": 0.9}
+
+    def probe(timeout=timeout):
+        return {
+            "integration": "antigravity", "probe_ts": time.time(),
+            "groups": {
+                name: {
+                    "5h": {"remaining_fraction": fraction, "reset_ts": None},
+                    "weekly": {"remaining_fraction": fraction, "reset_ts": None},
+                } for name, fraction in group_fractions.items()
+            },
+            "models": {"gemini-4-neon": "Gemini Models",
+                       "claude-opus-5-5": "Claude and GPT models"},
+            "catalog_models": {"gemini-4-neon": "Gemini Neon",
+                               "claude-opus-5-5": "Claude Opus 5.5"},
+            "unmapped_models": {}, "group_labels": {}, "problems": [],
+        }
+    return probe
+
+
+def capacity_kwargs():
+    return {"capacity_probe": fake_capacity_probe(),
+            "quota_probe_cache": CAP.QuotaProbeCache()}
+
+
+
+def supervised_run(db, task_text, checkout, inventory, pol, launcher, **extra):
+    kwargs = {**capacity_kwargs(), **extra}
     return EX.run_task(db, task_text, checkout, inventory, pol, launcher,
-                       allow_supervised_read_only=True)
+                       allow_supervised_read_only=True, **kwargs)
 
 
-def supervised_resume(db, task, checkout, inventory, pol, launcher):
+def supervised_resume(db, task, checkout, inventory, pol, launcher, **extra):
+    kwargs = {**capacity_kwargs(), **extra}
     return EX.resume(db, task, checkout, inventory, pol, launcher,
-                     allow_supervised_read_only=True)
+                     allow_supervised_read_only=True, **kwargs)
 
 
 def git_repo():
@@ -108,9 +141,18 @@ class ExecCase(unittest.TestCase):
                            "checkout": os.path.realpath(cwd),
                            "prompt_sha256": hashlib.sha256(prompt.encode()).hexdigest(),
                            "verification": verification}, f)
-        return fake_verified_receipt(agent, model, f"receipt-{len(self.launched)}",
-                                     checkout=cwd, evidence_dir=kwargs.get("evidence_dir"),
-                                     attempt=kwargs.get("attempt_id"))
+        receipt = fake_verified_receipt(agent, model, f"receipt-{len(self.launched)}",
+                                        checkout=cwd, evidence_dir=kwargs.get("evidence_dir"),
+                                        attempt=kwargs.get("attempt_id"))
+        admission = kwargs.get("capacity_admission")
+        if admission:
+            receipt["capacity_admission"] = {
+                "id": admission["id"], "lineage_id": admission["lineage_id"],
+                "version": admission["version"], "probe_ts": admission["probe_ts"],
+                "integration": admission["integration"], "quota_group": admission["quota_group"],
+                "instruction_fingerprint": admission["instruction_fingerprint"],
+            }
+        return receipt
 
     def artifact(self, task, role, status="success", checks=None, findings=None, summary="done"):
         """Write a result artifact for the task's pending attempt."""
@@ -128,6 +170,350 @@ class ExecCase(unittest.TestCase):
         tid, action, detail = supervised_run(self.db, task_text, self.checkout,
                                           self.inv, self.pol, self.launcher)
         return tid, action, detail
+
+
+class TestCapacityAdmissionDispatch(ExecCase):
+    def reach_plan(self, task_text="refactor reporting across services"):
+        tid, action, detail = self.start(task_text)
+        self.assertEqual(action, "dispatched", detail)
+        task = TS.get_task(self.db, tid)
+        self.artifact(task, "research")
+        supervised_resume(self.db, task, self.checkout, self.inv, self.pol, self.launcher)
+        return tid
+
+    def admissions(self):
+        rows = self.db.execute(
+            "SELECT * FROM capacity_admissions ORDER BY created_ts, version").fetchall()
+        return [dict(row) for row in rows]
+
+    def test_frontier_dispatch_supersedes_provisional_and_binds_final_to_launch(self):
+        tid = self.reach_plan()
+        task = TS.get_task(self.db, tid)
+        self.assertEqual(task["state"], "planning")
+        admissions = self.admissions()
+        self.assertEqual(len(admissions), 2)
+        statuses = {row["id"]: row["status"] for row in self.db.execute(
+            "SELECT id,status FROM capacity_admissions").fetchall()}
+        self.assertEqual(list(statuses.values()).count("final"), 1)
+        self.assertIn("superseded", statuses.values())
+        final = self.db.execute(
+            "SELECT * FROM capacity_admissions WHERE status='final'").fetchone()
+        self.assertEqual(final["version"], 2)
+        launch = self.launched[-1]
+        bound = launch["metadata"]["capacity_admission"]
+        self.assertEqual(bound["id"], final["id"])
+        self.assertEqual(bound["attempt_id"], launch["metadata"]["attempt_id"])
+        self.assertEqual(bound["instruction_fingerprint"],
+                         hashlib.sha256(launch["prompt"].encode()).hexdigest())
+        reservations = self.db.execute(
+            "SELECT * FROM capacity_reservations WHERE admission_id=?",
+            (final["id"],)).fetchall()
+        self.assertEqual(len(reservations), 2)
+
+    def test_fresh_insufficient_shared_capacity_defers_before_launch(self):
+        probe = fake_capacity_probe({"Gemini Models": 0.10, "Claude and GPT models": 0.10})
+        tid, action, detail = self.start("refactor reporting across services")
+        task = TS.get_task(self.db, tid)
+        self.artifact(task, "research")
+        supervised_resume(self.db, task, self.checkout, self.inv, self.pol, self.launcher,
+                          capacity_probe=probe)
+        task = TS.get_task(self.db, tid)
+        self.assertEqual(task["state"], "deferred")
+        self.assertIn("capacity", task["next_action"])
+        self.assertEqual(len(self.launched), 1)  # only the research SWE worker launched
+        self.assertEqual(self.db.execute(
+            "SELECT COUNT(*) c FROM capacity_reservations").fetchone()["c"], 0)
+
+    def test_capacity_reselects_a_verifiable_model_in_a_different_shared_group(self):
+        probe = fake_capacity_probe({"Gemini Models": 0.9, "Claude and GPT models": 0.01})
+        tid, action, detail = self.start("refactor reporting across services")
+        task = TS.get_task(self.db, tid)
+        self.artifact(task, "research")
+        supervised_resume(self.db, task, self.checkout, self.inv, self.pol, self.launcher,
+                          capacity_probe=probe)
+        task = TS.get_task(self.db, tid)
+        self.assertEqual(task["state"], "planning")
+        self.assertEqual(self.launched[-1]["model"], "gemini-4-neon")
+        final = self.db.execute(
+            "SELECT * FROM capacity_admissions WHERE status='final'").fetchone()
+        self.assertEqual(final["model"], "gemini-4-neon")
+        self.assertEqual(final["quota_group"], "Gemini Models")
+        attempts = self.db.execute(
+            "SELECT status FROM attempts WHERE task_id=? ORDER BY started_ts", (tid,)).fetchall()
+        self.assertIn("capacity-superseded", [row["status"] for row in attempts])
+
+    def test_large_noncritical_opt_in_capacity_requires_exact_phase_approval(self):
+        pol = P.load_policy({"orchestration": {"capacity": {
+            "cost_class_thresholds": {"medium": 100, "large": 500},
+            "unknown_conversion_fractions": {"5h": 0.01, "weekly": 0.01},
+        }}})
+        probe = fake_capacity_probe({"Gemini Models": 0.03, "Claude and GPT models": 0.03})
+        tid, action, detail = supervised_run(
+            self.db, "refactor reporting across services", self.checkout,
+            self.inv, pol, self.launcher, capacity_probe=probe)
+        task = TS.get_task(self.db, tid)
+        self.artifact(task, "research")
+        supervised_resume(self.db, task, self.checkout, self.inv, pol, self.launcher,
+                          capacity_probe=probe)
+        task = TS.get_task(self.db, tid)
+        self.assertEqual(task["state"], "waiting_user")
+        self.assertIn("capacity", task["next_action"])
+        required = self.db.execute(
+            "SELECT * FROM events WHERE task_id=? AND kind='capacity-approval-required'",
+            (tid,)).fetchone()
+        self.assertIsNotNone(required)
+
+        # An unapproved resume must not silently reinterpret the opt-in band.
+        action, detail = supervised_resume(self.db, task, self.checkout, self.inv, pol,
+                                           self.launcher, capacity_probe=probe)
+        self.assertEqual(action, "held")
+        self.assertEqual(len(self.launched), 1)
+
+        stdout = StringIO()
+        with redirect_stdout(stdout):
+            rc = climod._task_action(SimpleNamespace(id=tid), "approve")
+        self.assertEqual(rc, 0)
+        self.assertIn("exact capacity cost approved", stdout.getvalue())
+        task = TS.get_task(self.db, tid)
+        action, detail = supervised_resume(self.db, task, self.checkout, self.inv, pol,
+                                           self.launcher, capacity_probe=probe)
+        task = TS.get_task(self.db, tid)
+        self.assertEqual(task["state"], "planning", detail)
+        self.assertEqual(len(self.launched), 2)
+        approval = self.db.execute(
+            "SELECT data FROM events WHERE task_id=? AND kind='capacity-approved'",
+            (tid,)).fetchone()
+        self.assertIsNotNone(approval)
+        final = self.db.execute(
+            "SELECT * FROM capacity_admissions WHERE status='final'").fetchone()
+        self.assertIsNotNone(final)
+
+    def test_terminal_artifact_reconciles_reservation_once_before_later_admission(self):
+        tid = self.reach_plan()
+        final = self.db.execute(
+            "SELECT * FROM capacity_admissions WHERE status='final'").fetchone()
+        reservations = self.db.execute(
+            "SELECT * FROM capacity_reservations WHERE admission_id=?",
+            (final["id"],)).fetchall()
+        self.assertEqual({row["status"] for row in reservations}, {"active"})
+
+        task = TS.get_task(self.db, tid)
+        self.artifact(task, "plan")
+        supervised_resume(self.db, task, self.checkout, self.inv, self.pol, self.launcher)
+        rows = self.db.execute(
+            "SELECT * FROM capacity_reservations WHERE admission_id=? ORDER BY window",
+            (final["id"],)).fetchall()
+        self.assertNotIn("active", [row["status"] for row in rows])
+        self.assertIn([row["status"] for row in rows][0], ("reconciled", "superseded"))
+        for row in rows:
+            evidence = json.loads(row["evidence"])
+            self.assertIn("terminal_ts", evidence)
+        before = [dict(row) for row in rows]
+        CAP.reconcile_attempt_reservations(
+            self.db, final["attempt_id"], terminal=True, terminal_ts=time.time())
+        after = [dict(row) for row in self.db.execute(
+            "SELECT * FROM capacity_reservations WHERE admission_id=? ORDER BY window",
+            (final["id"],)).fetchall()]
+        self.assertEqual(after, before)
+
+    def test_consumed_terminal_invalidates_pretermination_probe_cache_for_next_admission(self):
+        calls = []
+        base_probe = fake_capacity_probe()
+
+        def counting_probe(timeout):
+            calls.append(time.time())
+            return base_probe(timeout=timeout)
+
+        cache = CAP.QuotaProbeCache()
+        kwargs = {"capacity_probe": counting_probe, "quota_probe_cache": cache}
+        tid, action, detail = supervised_run(
+            self.db, "refactor reporting across services", self.checkout,
+            self.inv, self.pol, self.launcher, **kwargs)
+        task = TS.get_task(self.db, tid)
+        self.artifact(task, "research")
+        supervised_resume(self.db, task, self.checkout, self.inv, self.pol,
+                          self.launcher, **kwargs)
+        self.assertEqual(len(calls), 1)  # plan launch populated the freshness cache
+        task = TS.get_task(self.db, tid)
+        self.artifact(task, "plan")
+        supervised_resume(self.db, task, self.checkout, self.inv, self.pol,
+                          self.launcher, **kwargs)
+        task = TS.get_task(self.db, tid)
+        self.assertEqual(task["state"], "implementing")
+        self.artifact(task, "implement")
+        supervised_resume(self.db, task, self.checkout, self.inv, self.pol,
+                          self.launcher, **kwargs)
+        self.assertGreaterEqual(len(calls), 2,
+                                "post-termination admission must not reuse the pre-terminal probe")
+        task = TS.get_task(self.db, tid)
+        self.assertIn(task["state"], ("reviewing", "deferred", "waiting_user"))
+
+    def test_pre_effect_launch_failure_releases_reservation_only_with_zero_proof(self):
+        def failing_launcher(agent, model, prompt, cwd, **kwargs):
+            if agent == "antigravity":
+                raise launchmod.LaunchError("verified pre-effect terminal creation failure")
+            return self.launcher(agent, model, prompt, cwd, **kwargs)
+
+        tid, action, detail = supervised_run(
+            self.db, "refactor reporting across services", self.checkout,
+            self.inv, self.pol, failing_launcher)
+        task = TS.get_task(self.db, tid)
+        self.artifact(task, "research")
+        supervised_resume(self.db, task, self.checkout, self.inv, self.pol, failing_launcher)
+        task = TS.get_task(self.db, tid)
+        self.assertEqual(task["state"], "deferred")
+        rows = self.db.execute("SELECT * FROM capacity_reservations").fetchall()
+        self.assertGreaterEqual(len(rows), 1)
+        self.assertEqual({row["status"] for row in rows}, {"released"})
+        for row in rows:
+            evidence = json.loads(row["evidence"])
+            self.assertEqual(evidence["resolution"], "zero-usage-release")
+            self.assertEqual(evidence["zero_usage_proof"]["kind"], "launcher-pre-effect")
+
+    def test_receipt_without_final_admission_binding_is_launch_ambiguous(self):
+        def unbound_launcher(agent, model, prompt, cwd, **kwargs):
+            receipt = self.launcher(agent, model, prompt, cwd, **kwargs)
+            if agent == "antigravity":
+                receipt.pop("capacity_admission", None)
+            return receipt
+
+        tid, action, detail = supervised_run(
+            self.db, "refactor reporting across services", self.checkout,
+            self.inv, self.pol, unbound_launcher)
+        task = TS.get_task(self.db, tid)
+        self.artifact(task, "research")
+        supervised_resume(self.db, task, self.checkout, self.inv, self.pol, unbound_launcher)
+        task = TS.get_task(self.db, tid)
+        self.assertEqual(task["state"], "blocked")
+        self.assertIn("reconcile", task["next_action"])
+        rows = self.db.execute("SELECT * FROM capacity_reservations").fetchall()
+        self.assertEqual({row["status"] for row in rows}, {"active"})
+
+    def test_ambiguous_launch_retains_active_reservation_without_expiry(self):
+        def ambiguous_launcher(agent, model, prompt, cwd, **kwargs):
+            if agent == "antigravity":
+                raise launchmod.AmbiguousLaunch("receipt lost after possible terminal creation")
+            return self.launcher(agent, model, prompt, cwd, **kwargs)
+
+        tid, action, detail = supervised_run(
+            self.db, "refactor reporting across services", self.checkout,
+            self.inv, self.pol, ambiguous_launcher)
+        task = TS.get_task(self.db, tid)
+        self.artifact(task, "research")
+        supervised_resume(self.db, task, self.checkout, self.inv, self.pol, ambiguous_launcher)
+        task = TS.get_task(self.db, tid)
+        self.assertEqual(task["state"], "blocked")
+        rows = self.db.execute("SELECT * FROM capacity_reservations").fetchall()
+        self.assertGreaterEqual(len(rows), 1)
+        self.assertEqual({row["status"] for row in rows}, {"active"})
+        stale = CAP.stale_reservations(self.db, now=time.time() + 86400)
+        self.assertEqual({row["status"] for row in stale}, {"active"})
+
+    def test_oversized_review_reference_still_counts_full_diff_in_capacity_cost(self):
+        old_pol = self.pol
+        self.pol = dict(self.pol)
+        self.pol["brief_budget_tokens"] = 250
+        try:
+            tid, action, detail = self.start("refactor reporting across services")
+            self.assertEqual(action, "dispatched", detail)
+            for role in ("research", "plan"):
+                task = TS.get_task(self.db, tid)
+                self.artifact(task, role)
+                supervised_resume(self.db, task, self.checkout, self.inv, self.pol, self.launcher)
+            marker = "HUGE_DIFF_MARKER_" + ("x" * 5000)
+            with open(os.path.join(self.checkout, "a.py"), "a") as f:
+                f.write(marker + "\n")
+            task = TS.get_task(self.db, tid)
+            self.artifact(task, "implement", checks=[{"name": "tests", "result": "pass"}])
+            supervised_resume(self.db, task, self.checkout, self.inv, self.pol, self.launcher)
+        finally:
+            self.pol = old_pol
+        task = TS.get_task(self.db, tid)
+        self.assertEqual(task["state"], "reviewing")
+        review = self.launched[-1]
+        self.assertNotIn(marker, review["prompt"])
+        admission = review["metadata"]["capacity_admission"]
+        cost = admission["cost_estimate"]
+        reference_tokens = cost["instruction_tokens"]
+        self.assertGreater(cost["diff_tokens"], 1000,
+                           "the protected external diff must remain part of launch cost")
+        self.assertGreater(cost["diff_tokens"], reference_tokens)
+
+    def test_malformed_reservation_reconciliation_fails_closed_without_crashing_resume(self):
+        tid = self.reach_plan()
+        row = self.db.execute("SELECT * FROM capacity_reservations LIMIT 1").fetchone()
+        self.db.execute("UPDATE capacity_reservations SET evidence=? WHERE id=?",
+                        ("not-json", row["id"]))
+        self.db.commit()
+        task = TS.get_task(self.db, tid)
+        self.artifact(task, "plan")
+        action, detail = supervised_resume(self.db, task, self.checkout, self.inv,
+                                           self.pol, self.launcher)
+        self.assertNotEqual(action, "crash")
+        stored = self.db.execute("SELECT status FROM capacity_reservations WHERE id=?",
+                                 (row["id"],)).fetchone()
+        self.assertEqual(stored["status"], "active")
+        attempt = self.db.execute("SELECT evidence FROM attempts WHERE id=?",
+                                  (row["attempt_id"],)).fetchone()
+        self.assertIn("capacity_reconciliation_error", json.loads(attempt["evidence"]))
+
+    def test_resume_crash_sweep_reconciles_terminal_attempt_reservations(self):
+        tid = self.reach_plan()
+        final = self.db.execute(
+            "SELECT * FROM capacity_admissions WHERE status='final'").fetchone()
+        TS.finish_attempt(self.db, final["attempt_id"], "success")
+        task = TS.get_task(self.db, tid)
+        supervised_resume(self.db, task, self.checkout, self.inv, self.pol, self.launcher)
+        rows = self.db.execute(
+            "SELECT status FROM capacity_reservations WHERE attempt_id=?",
+            (final["attempt_id"],)).fetchall()
+        self.assertTrue({row["status"] for row in rows} <= {"reconciled", "superseded"})
+
+    def test_unmapped_fresh_group_binding_defers_instead_of_model_scoped_fallback(self):
+        def probe(timeout=10):
+            return {
+                "integration": "antigravity", "probe_ts": time.time(),
+                "groups": {"Gemini Models": {
+                    "5h": {"remaining_fraction": 0.9, "reset_ts": None},
+                    "weekly": {"remaining_fraction": 0.9, "reset_ts": None}}},
+                "models": {},
+                "catalog_models": {"gemini-4-neon": "Gemini Neon",
+                                   "claude-opus-5-5": "Claude Opus 5.5"},
+                "unmapped_models": {"gemini-4-neon": "no resolvable shared quota group",
+                                    "claude-opus-5-5": "no resolvable shared quota group"},
+                "group_labels": {}, "problems": [],
+            }
+        tid, action, detail = self.start("refactor reporting across services")
+        task = TS.get_task(self.db, tid)
+        self.artifact(task, "research")
+        supervised_resume(self.db, task, self.checkout, self.inv, self.pol, self.launcher,
+                          capacity_probe=probe)
+        task = TS.get_task(self.db, tid)
+        self.assertEqual(task["state"], "deferred")
+        self.assertIn("capacity", task["next_action"])
+        self.assertEqual(len(self.launched), 1)  # only the research SWE worker launched
+        self.assertEqual(self.db.execute(
+            "SELECT COUNT(*) c FROM capacity_reservations").fetchone()["c"], 0)
+        self.assertEqual(self.db.execute(
+            "SELECT COUNT(*) c FROM capacity_admissions WHERE status='final'").fetchone()["c"], 0)
+
+    def test_unavailable_probe_defers_without_final_reservation_or_launch(self):
+        def failing(timeout):
+            raise CAP.QuotaProbeError("provider timed out")
+
+        tid, action, detail = self.start("refactor reporting across services")
+        task = TS.get_task(self.db, tid)
+        self.artifact(task, "research")
+        supervised_resume(self.db, task, self.checkout, self.inv, self.pol, self.launcher,
+                          capacity_probe=failing)
+        task = TS.get_task(self.db, tid)
+        self.assertEqual(task["state"], "deferred")
+        self.assertIn("quota probe", task["next_action"])
+        self.assertEqual(len(self.launched), 1)
+        self.assertEqual(self.db.execute(
+            "SELECT COUNT(*) c FROM capacity_reservations").fetchone()["c"], 0)
+        self.assertEqual(self.db.execute(
+            "SELECT COUNT(*) c FROM capacity_admissions WHERE status='final'").fetchone()["c"], 0)
 
 
 class TestHappyPath(ExecCase):

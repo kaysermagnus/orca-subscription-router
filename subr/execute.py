@@ -7,15 +7,21 @@ and returns; `resume` reconciles. Tests inject fake launchers — nothing here
 launches a real agent unless wired through the CLI.
 """
 
+import copy
 import hashlib
 import inspect
 import json
+import math
 import os
+import re
 import stat
 import time
 import uuid
 
-from . import contexts, integrations, launch as launchmod, plan as planmod, taskstore as TS
+from . import capacity as CAP
+from . import contexts, integrations, launch as launchmod, plan as planmod
+from . import policy as P
+from . import taskstore as TS
 
 RESULT_NAME = "result.json"
 MALFORMED_ARTIFACT_GRACE_SECONDS = 2.0
@@ -58,6 +64,29 @@ def invoke_launcher(launcher, agent, model, prompt, checkout, **metadata):
     return launcher(agent, model, prompt, checkout, **metadata)
 
 
+def validate_receipt_capacity_binding(receipt, admission):
+    """Require launcher receipts to preserve the exact final admission identity."""
+    if admission is None:
+        return
+    if not isinstance(receipt, dict):
+        raise launchmod.AmbiguousLaunch(
+            "launch receipt is unstructured and cannot bind final capacity admission")
+    bound = receipt.get("capacity_admission")
+    if not isinstance(bound, dict):
+        raise launchmod.AmbiguousLaunch(
+            "launch receipt does not bind final capacity admission",
+            receipt=receipt)
+    mismatches = []
+    for key in ("id", "lineage_id", "version", "probe_ts", "integration",
+                "quota_group", "instruction_fingerprint"):
+        if bound.get(key) != admission.get(key):
+            mismatches.append(key)
+    if mismatches:
+        raise launchmod.AmbiguousLaunch(
+            "launch receipt capacity admission mismatches final evidence: "
+            + ", ".join(mismatches), receipt=receipt)
+
+
 def normalize_receipt(receipt):
     """Store launcher evidence without confusing it with completion evidence."""
     if isinstance(receipt, dict):
@@ -96,6 +125,36 @@ def active_state_for_role(role):
             "correct": "correcting", "diagnose": "diagnosing", "review": "reviewing"}.get(role, "planned")
 
 
+
+
+def finish_terminal_attempt(db, attempt_id, status, usage=None, evidence=None,
+                            zero_usage=False, proof=None, terminal_ts=None,
+                            probe_cache=None, usage_fractions=None):
+    """Close an attempt and reconcile any capacity reservation exactly once.
+
+    ``zero_usage`` is accepted only with explicit host/launcher proof. Without
+    that proof a terminal worker is accounted as consumed conservatively.
+    """
+    TS.finish_attempt(db, attempt_id, status, usage=usage, evidence=evidence)
+    try:
+        return CAP.reconcile_attempt_reservations(
+            db, attempt_id, terminal=True, zero_usage=zero_usage, proof=proof,
+            terminal_ts=terminal_ts, probe_cache=probe_cache, usage_fractions=usage_fractions)
+    except (CAP.CapacityReservationError, CAP.CapacityValidationError) as exc:
+        # Reconciliation failure must never free or duplicate capacity. Leave the
+        # reservation in its prior counted state and make the operator-visible
+        # failure part of the attempt evidence instead of crashing resume.
+        TS.update_attempt_evidence(db, attempt_id, {
+            "capacity_reconciliation_error": str(exc),
+            "capacity_reservation_fail_closed": True,
+        })
+        return {"status": "reconciliation-error", "error": str(exc), "changed": 0}
+
+
+def zero_usage_proof(kind, error):
+    return {"kind": kind, "error": str(error), "authoritative": "launcher-pre-effect-contract"}
+
+
 def latest_task(db, task_id):
     return TS.get_task(db, task_id)
 
@@ -112,7 +171,7 @@ def normalize_signature(check):
 
 
 def run_task(db, task_text, checkout, inventory, pol, launcher, root=None, now=None,
-             allow_supervised_read_only=False):
+             allow_supervised_read_only=False, capacity_probe=None, quota_probe_cache=None):
     """Create a task and start execution. Critical levels gate on plan approval
     before any edit phase; planning may proceed. Returns (task_id, action, detail)."""
     now = time.time() if now is None else now
@@ -142,7 +201,8 @@ def run_task(db, task_text, checkout, inventory, pol, launcher, root=None, now=N
         # research/planning may proceed first, edits wait for `subr approve`.
         pass
     ok, detail = dispatch(db, task, checkout, inventory, pol, launcher, root=root,
-                          allow_supervised_read_only=allow_supervised_read_only)
+                          allow_supervised_read_only=allow_supervised_read_only,
+                          capacity_probe=capacity_probe, quota_probe_cache=quota_probe_cache)
     return tid, "dispatched" if ok else "deferred", detail
 
 
@@ -153,6 +213,230 @@ def edits_gated(task, pol):
     if task.get("phase") not in ("implement", "correct"):
         return False
     return task["approved_plan_revision"] < max(1, task["plan_revision"])
+
+
+
+# --- capacity admission ----------------------------------------------------------
+
+def metered_capacity_agent(agent):
+    """Agents whose hosted launch capacity requires first-class admission."""
+    return agent == "antigravity"
+
+
+def capacity_role(role):
+    if role == "correct":
+        return "implement"
+    if role == "diagnose":
+        return "review"
+    return role
+
+
+def copy_window_evidence(windows):
+    try:
+        return copy.deepcopy(windows)
+    except (TypeError, ValueError):
+        return None
+
+
+def model_quota_binding(quota_evidence, model):
+    """Resolve fresh evidence to an exact shared group/window binding."""
+    group = (quota_evidence.get("models") or {}).get(model)
+    if not group:
+        reason = (quota_evidence.get("unmapped_models") or {}).get(
+            model, "model has no resolvable shared quota group")
+        return None, None, reason
+    windows = copy_window_evidence((quota_evidence.get("groups") or {}).get(group))
+    if windows is None:
+        return group, None, f"shared quota group {group} is missing from fresh evidence"
+    problems = CAP.window_evidence_problems(windows)
+    if problems:
+        return group, None, "malformed fresh quota evidence: " + "; ".join(problems)
+    return group, windows, None
+
+
+def planner_family_for_task(db, task_id, inventory):
+    row = db.execute("""SELECT agent, model FROM attempts
+        WHERE task_id=? AND role='plan' ORDER BY started_ts DESC LIMIT 1""",
+        (task_id,)).fetchone()
+    if row is None:
+        return None
+    entry = next((m for m in inventory
+                  if m.get("sub") == row["agent"] and m.get("model") == row["model"]), None)
+    return (entry or {}).get("family")
+
+
+def independent_review_required(task):
+    level = task.get("level") or "medium"
+    return any(ph["role"] == "review" and ph.get("independent_family")
+               for ph in planmod.phases_for(level))
+
+
+def capacity_candidates(db, task, role, assignment, inventory, pol):
+    """Ordered same-integration candidates, preserving planner/independence constraints."""
+    if not metered_capacity_agent(assignment["agent"]):
+        return []
+    caprole = capacity_role(role)
+    _, _, level, _, task_caps = planmod.classify(task["request"])
+    caps = planmod.role_capabilities(caprole, set(task_caps))
+    excluded = set()
+    if role in ("review", "diagnose") and independent_review_required(task):
+        planner_family = planner_family_for_task(db, task["id"], inventory)
+        if planner_family:
+            excluded.add(planner_family)
+    prefer = pol["family_priors"].get("planning" if caprole == "plan" else "review")
+    frontier_required = assignment.get("allocation") == "frontier"
+    candidates = []
+    for entry in inventory:
+        if not metered_capacity_agent(entry.get("sub")):
+            continue
+        if frontier_required and entry.get("tier") != "frontier":
+            continue
+        if not entry.get("family") or entry.get("family") in excluded:
+            continue
+        if not caps <= set(entry.get("capabilities", [])):
+            continue
+        if not planmod.context_fits(entry.get("max_context_tokens"), caprole):
+            continue
+        candidates.append(entry)
+
+    def rank(entry):
+        initial = 0 if (entry.get("sub"), entry.get("model")) == (assignment["agent"], assignment["model"]) else 1
+        prior = 0 if prefer and entry.get("family") == prefer else 1
+        return (initial, prior, planmod.conservation_key(entry),
+                -(entry.get("frontier_fraction") or 0), entry["model"])
+
+    candidates.sort(key=rank)
+    return candidates
+
+
+def capacity_cost(prompt, evidence, role, pol, integration, quota_group, windows):
+    return CAP.estimate_cost(
+        prompt, evidence, capacity_role(role), pol["capacity"],
+        integration=integration, quota_group=quota_group,
+        windows=list((windows or {}).keys()))
+
+
+def capacity_kind(role):
+    if role == "plan":
+        return "planning"
+    if role == "diagnose":
+        return "escalation"
+    return "review" if role in ("review", "correct") else role
+
+
+def fresh_band_status(headroom, task, role, pol, frontier_required):
+    """Return (fraction, band, hard blocker) for fresh effective headroom.
+
+    The opt-in band is not a hard refusal here: issue #8 makes it an explicit
+    per-phase approval decision rather than an unattended launch.
+    """
+    if not frontier_required:
+        return None, None, None
+    fractions = []
+    for state in (headroom.get("windows") or {}).values():
+        value = state.get("effective_remaining")
+        if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value):
+            fractions.append(value)
+    if not fractions:
+        return None, None, "no usable fresh capacity fraction"
+    fraction = min(fractions)
+    band = P.band_of(fraction, pol["band_boundaries"])
+    if band == "opt-in":
+        return fraction, band, None
+    ok, why = P.frontier_eligible(
+        fraction, task.get("level") or "medium", capacity_kind(role),
+        pol["band_boundaries"], opt_in=False)
+    if not ok:
+        return fraction, band, (
+            f"fresh shared-capacity band refuses admission ({why}, remaining {fraction:.3f})")
+    return fraction, band, None
+
+
+def capacity_cost_fingerprint(prompt):
+    """Stable cost-relevant instruction fingerprint.
+
+    Attempt ids are same-length ephemeral routing identifiers embedded in the
+    exact prompt and artifact path. They do not change token cost or task
+    semantics, so approval keys on a canonicalized prompt while the final
+    admission still binds the exact prompt hash.
+    """
+    canonical = re.sub(r"att-[0-9a-f]{8}", "att-00000000", prompt)
+    return hashlib.sha256(canonical.encode()).hexdigest()
+
+
+def capacity_approval_valid(db, task_id, role, cost_fingerprint, candidate, quota_group):
+    row = db.execute(
+        "SELECT data FROM events WHERE task_id=? AND kind='capacity-approved' "
+        "ORDER BY id DESC LIMIT 1", (task_id,)).fetchone()
+    if row is None:
+        return False
+    try:
+        data = json.loads(row["data"] or "{}")
+    except json.JSONDecodeError:
+        return False
+    return (data.get("role") == role
+            and data.get("capacity_cost_fingerprint") == cost_fingerprint
+            and data.get("agent") == candidate.get("sub")
+            and data.get("model") == candidate.get("model")
+            and data.get("quota_group") == quota_group)
+
+
+def unknown_conversion_blocker(cost, task):
+    fractions = cost.get("estimated_quota_fractions") or {}
+    if (cost.get("cost_class") == "large" and (task.get("level") or "medium") != "critical"
+            and any(fraction is None for fraction in fractions.values())):
+        return "large noncritical work has unknown conversion and no bounded estimate"
+    return None
+
+
+def alternative_evidence(candidate, quota_group, reason):
+    return {
+        "agent": candidate.get("sub"),
+        "model": candidate.get("model"),
+        "family": candidate.get("family"),
+        "integration": candidate.get("sub"),
+        "quota_group": quota_group,
+        "rejected_reason": reason or "not selected",
+    }
+
+
+def admission_record(task, attempt_id, role, candidate, quota_group, windows,
+                     quota_evidence, cost, fingerprint, status, version, lineage_id,
+                     alternatives=None, blockers=None):
+    return {
+        "id": "adm-" + uuid.uuid4().hex[:16],
+        "lineage_id": lineage_id,
+        "version": version,
+        "task_id": task["id"],
+        "attempt_id": attempt_id,
+        "role": role,
+        "agent": candidate["sub"],
+        "model": candidate["model"],
+        "family": candidate["family"],
+        "integration": candidate["sub"],
+        "quota_group": quota_group,
+        "windows": windows,
+        "probe_ts": quota_evidence["probe_ts"],
+        "cost_estimate": cost,
+        "alternatives": alternatives or [],
+        "blockers": blockers or [],
+        "instruction_fingerprint": fingerprint,
+        "status": status,
+    }
+
+
+def provisional_admission(task, attempt_id, role, entry, prompt, evidence,
+                          fingerprint, lineage_id, pol, now):
+    """Best-effort inventory-time provisional record; launch evidence supersedes it."""
+    quota_group = entry.get("quota_group")
+    windows = copy_window_evidence(entry.get("quota_windows"))
+    if not quota_group or not windows or CAP.window_evidence_problems(windows):
+        return None
+    quota_evidence = {"probe_ts": entry.get("quota_probe_ts") or now}
+    cost = capacity_cost(prompt, evidence, role, pol, entry["sub"], quota_group, windows)
+    return admission_record(
+        task, attempt_id, role, entry, quota_group, windows, quota_evidence,
+        cost, fingerprint, "provisional", 1, lineage_id)
 
 
 # --- dispatch ------------------------------------------------------------------
@@ -194,7 +478,7 @@ def write_instructions(path, brief, artifact_target, role, read_only,
 
 
 def dispatch(db, task, checkout, inventory, pol, launcher, root=None, now=None,
-             allow_supervised_read_only=False):
+             allow_supervised_read_only=False, capacity_probe=None, quota_probe_cache=None):
     """Dispatch the current phase of a task. Returns (ok, detail).
 
     Revalidates eligibility and the exact model pin at dispatch time.  The
@@ -292,6 +576,7 @@ def dispatch(db, task, checkout, inventory, pol, launcher, root=None, now=None,
                        "refusing to let evidence writes invalidate the fingerprint")
     os.makedirs(task_evidence_dir, exist_ok=True)
     evidence = collect_evidence(db, root, task, role, checkout=checkout)
+    cost_evidence = evidence
     brief_task = {"request": task["request"], "level": task.get("level"),
                   "plan_revision": task.get("plan_revision", 0)}
     brief = contexts.assemble_brief(
@@ -356,6 +641,181 @@ def dispatch(db, task, checkout, inventory, pol, launcher, root=None, now=None,
 
     # Record the attempt BEFORE launching: a lost receipt never means lost state.
     TS.record_attempt(db, task_id, attempt_id, role, role, agent, model, evidence=base_evidence)
+
+    final_admission = None
+    if metered_capacity_agent(agent):
+        def close_dispatched(attempt, status):
+            row = db.execute("SELECT status FROM attempts WHERE id=?", (attempt,)).fetchone()
+            if row is not None and row["status"] == "dispatched":
+                TS.finish_attempt(db, attempt, status)
+
+        def defer_capacity(attempt, reason, data, status="capacity-deferred"):
+            close_dispatched(attempt, status)
+            TS.transition(db, task_id, task["version"], "coordinator", "capacity-deferred",
+                          data, state="deferred", owner=None, return_phase=role,
+                          next_action="resume when shared quota capacity returns: " + reason)
+            return False, "capacity admission deferred: " + reason
+
+        lineage_id = "adl-" + uuid.uuid4().hex[:16]
+        fingerprint = hashlib.sha256(prompt.encode()).hexdigest()
+        inventory_entry = next((m for m in execution_inventory
+                                if m.get("sub") == agent and m.get("model") == model), None)
+        provisional_id = None
+        provisional = provisional_admission(
+            task, attempt_id, role, inventory_entry or {"sub": agent, "model": model, "family": "unknown"},
+            prompt, cost_evidence, fingerprint, lineage_id, pol, now)
+        if provisional is not None:
+            try:
+                CAP.record_admission(db, provisional)
+                provisional_id = provisional["id"]
+            except (CAP.CapacityValidationError, CAP.CapacityReservationError) as exc:
+                return defer_capacity(attempt_id, "invalid provisional capacity evidence",
+                                      {"role": role, "error": str(exc)})
+
+        capacity_probe = capacity_probe or CAP.probe_antigravity_quota
+        quota_probe_cache = quota_probe_cache or CAP.QuotaProbeCache()
+        admission_now = time.time()
+        try:
+            quota_evidence = CAP.fresh_quota_evidence(
+                agent, quota_probe_cache, pol["capacity"], capacity_probe, now=admission_now)
+        except CAP.QuotaProbeError as exc:
+            return defer_capacity(attempt_id, "fresh quota probe unavailable",
+                                  {"role": role, "error": str(exc)})
+
+        candidates = capacity_candidates(db, task, role, assignment, execution_inventory, pol)
+        if not candidates:
+            return defer_capacity(attempt_id, "no independent capable metered candidate",
+                                  {"role": role, "agent": agent, "model": model})
+
+        chosen = None
+        chosen_binding = None
+        chosen_fit = None
+        alternatives = []
+        approval_candidate = None
+        frontier_required = assignment.get("allocation") == "frontier"
+        for candidate in candidates:
+            group, windows, problem = model_quota_binding(quota_evidence, candidate["model"])
+            if problem:
+                alternatives.append(alternative_evidence(candidate, group, problem))
+                continue
+            cost = capacity_cost(prompt, cost_evidence, role, pol, candidate["sub"], group, windows)
+            try:
+                fit = CAP.evaluate_capacity_fit(
+                    db, candidate["sub"], group, windows, cost,
+                    quota_evidence["probe_ts"], now=admission_now)
+                blockers = list(fit["blockers"])
+            except (CAP.CapacityValidationError, CAP.CapacityReservationError) as exc:
+                alternatives.append(alternative_evidence(candidate, group, str(exc)))
+                continue
+            fraction, band, band_blocker = fresh_band_status(
+                fit["headroom"], task, role, pol, frontier_required)
+            if band_blocker:
+                blockers.append(band_blocker)
+            conversion = unknown_conversion_blocker(cost, task)
+            if conversion:
+                blockers.append(conversion)
+            if blockers:
+                alternatives.append(alternative_evidence(candidate, group, "; ".join(blockers)))
+                continue
+            if band == "opt-in" and not capacity_approval_valid(
+                    db, task_id, role, capacity_cost_fingerprint(prompt), candidate, group):
+                alternatives.append(alternative_evidence(
+                    candidate, group, "explicit capacity approval required for opt-in band"))
+                if approval_candidate is None:
+                    approval_candidate = {
+                        "candidate": candidate, "group": group, "cost": cost,
+                        "fraction": fraction, "band": band,
+                    }
+                continue
+            chosen = candidate
+            chosen_binding = (group, windows, cost)
+            chosen_fit = fit
+            break
+
+        if chosen is None and approval_candidate is not None:
+            candidate = approval_candidate["candidate"]
+            cost = approval_candidate["cost"]
+            TS.finish_attempt(db, attempt_id, "capacity-approval-pending")
+            data = {
+                "role": role,
+                "instruction_fingerprint": fingerprint,
+                "capacity_cost_fingerprint": capacity_cost_fingerprint(prompt),
+                "cost_class": cost.get("cost_class"),
+                "estimated_total_tokens": (cost.get("instruction_tokens", 0)
+                                            + cost.get("context_tokens", 0)
+                                            + cost.get("diff_tokens", 0)
+                                            + cost.get("output_reserve_tokens", 0)),
+                "band": approval_candidate["band"],
+                "remaining_fraction": approval_candidate["fraction"],
+                "agent": candidate.get("sub"),
+                "model": candidate.get("model"),
+                "quota_group": approval_candidate["group"],
+                "provisional_admission": provisional_id,
+                "alternatives": alternatives,
+            }
+            TS.transition(db, task_id, task["version"], "coordinator",
+                          "capacity-approval-required", data,
+                          state="waiting_user", owner=None, return_phase=role,
+                          next_action="approve this exact capacity cost with `subr approve`")
+            return False, ("capacity approval required for opt-in band; "
+                           "run `subr approve` to approve this exact phase and prompt")
+
+        if chosen is None:
+            reason = "; ".join(alt["rejected_reason"] for alt in alternatives) or "no capacity candidate"
+            return defer_capacity(attempt_id, reason,
+                                  {"role": role, "alternatives": alternatives})
+
+        if (chosen["sub"], chosen["model"]) != (agent, model):
+            close_dispatched(attempt_id, "capacity-superseded")
+            attempt_id = new_attempt_id()
+            agent, model = chosen["sub"], chosen["model"]
+            target = os.path.join(task_evidence_dir, f"{attempt_id}.{RESULT_NAME}")
+            inst_path = os.path.join(task_evidence_dir, f"{attempt_id}.instructions.md")
+            pin_path = os.path.join(task_evidence_dir, f"{attempt_id}.pin.json")
+            prompt = write_instructions(inst_path, brief["text"], target, role, read_only,
+                                        task_id=task_id, attempt_id=attempt_id, phase=role)
+            pin, pin_problem = inventory_pin(agent, model, execution_inventory)
+            if pin_problem:
+                return defer_capacity(attempt_id, "reselected model pin is unverified",
+                                      {"role": role, "reason": pin_problem}, status="capacity-deferred")
+            base_evidence = dict(base_evidence)
+            base_evidence.update({
+                "attempt": attempt_id,
+                "artifact": target,
+                "instructions": inst_path,
+                "pin_evidence": pin_path,
+                "model_pin": pin,
+                "recovery": {"kind": "terminal-title", "title": f"subr-{attempt_id}"},
+                "completion_channel": {"kind": "result-artifact", "path": target},
+            })
+            TS.record_attempt(db, task_id, attempt_id, role, role, agent, model,
+                              evidence=base_evidence)
+            fingerprint = hashlib.sha256(prompt.encode()).hexdigest()
+            group, windows, _ = chosen_binding
+            cost = capacity_cost(prompt, cost_evidence, role, pol, agent, group, windows)
+            chosen_binding = (group, windows, cost)
+
+        group, windows, cost = chosen_binding
+        version = 2 if provisional_id else 1
+        final_record = admission_record(
+            task, attempt_id, role, chosen, group, windows, quota_evidence, cost,
+            fingerprint, "final", version, lineage_id, alternatives=alternatives)
+        try:
+            CAP.finalize_admission(db, final_record, supersedes=provisional_id, now=admission_now)
+        except CAP.CapacityAdmissionRejected as exc:
+            return defer_capacity(attempt_id, "; ".join(exc.blockers),
+                                  {"role": role, "blockers": exc.blockers})
+        except (CAP.CapacityValidationError, CAP.CapacityReservationError) as exc:
+            return defer_capacity(attempt_id, "final capacity evidence is invalid",
+                                  {"role": role, "error": str(exc)})
+        final_admission = final_record
+        TS.update_attempt_evidence(db, attempt_id, {"capacity_admission": {
+            "id": final_record["id"], "lineage_id": final_record["lineage_id"],
+            "version": final_record["version"], "quota_group": final_record["quota_group"],
+            "probe_ts": final_record["probe_ts"],
+            "instruction_fingerprint": final_record["instruction_fingerprint"],
+        }})
+
     state = active_state_for_role(role)
     try:
         TS.transition(db, task_id, task["version"], "coordinator", "dispatched",
@@ -365,7 +825,9 @@ def dispatch(db, task, checkout, inventory, pol, launcher, root=None, now=None,
                       state=state, owner=agent,
                       next_action=f"await result artifact for {attempt_id}")
     except TS.TransitionError:
-        TS.finish_attempt(db, attempt_id, "dispatch-superseded")
+        finish_terminal_attempt(db, attempt_id, "dispatch-superseded", zero_usage=True,
+                                proof=zero_usage_proof("dispatch-superseded", "task transition conflict"),
+                                probe_cache=quota_probe_cache)
         raise
     try:
         receipt = invoke_launcher(launcher, agent, model, prompt, checkout,
@@ -374,7 +836,9 @@ def dispatch(db, task, checkout, inventory, pol, launcher, root=None, now=None,
                                   evidence_dir=task_evidence_dir,
                                   instructions_path=inst_path,
                                   pin_evidence_path=pin_path,
-                                  protected_paths=protected_inputs)
+                                  protected_paths=protected_inputs,
+                                  capacity_admission=final_admission)
+        validate_receipt_capacity_binding(receipt, final_admission)
     except launchmod.AmbiguousLaunch as exc:
         patch = {"launch_error": str(exc), "recovery": exc.recovery}
         if exc.receipt is not None:
@@ -389,7 +853,9 @@ def dispatch(db, task, checkout, inventory, pol, launcher, root=None, now=None,
                                   "do not start another worker")
         return False, f"launch receipt lost: {exc}"
     except launchmod.PinVerificationError as exc:
-        TS.finish_attempt(db, attempt_id, "pin-unverified")
+        finish_terminal_attempt(db, attempt_id, "pin-unverified", zero_usage=True,
+                            proof=zero_usage_proof("pin-verification-pre-effect", exc),
+                            probe_cache=quota_probe_cache)
         fresh = latest_task(db, task_id)
         TS.transition(db, task_id, fresh["version"], "coordinator", "pin-unverified",
                       {"error": str(exc)}, state="deferred", owner=None,
@@ -397,14 +863,16 @@ def dispatch(db, task, checkout, inventory, pol, launcher, root=None, now=None,
                       next_action="resume when the live catalog verifies the exact pin")
         return False, f"model pin not verified: {exc}"
     except launchmod.PinMismatchError as exc:
-        TS.finish_attempt(db, attempt_id, "pin-mismatch")
+        finish_terminal_attempt(db, attempt_id, "pin-mismatch", probe_cache=quota_probe_cache)
         fresh = latest_task(db, task_id)
         TS.transition(db, task_id, fresh["version"], "coordinator", "pin-mismatch",
                       {"error": str(exc)}, state="blocked", owner=None,
                       return_phase=role, next_action="human review required: wrong model evidence")
         return False, f"pinned model mismatch: {exc}"
     except launchmod.UnsupportedIntegration as exc:
-        TS.finish_attempt(db, attempt_id, "launch-unsupported")
+        finish_terminal_attempt(db, attempt_id, "launch-unsupported", zero_usage=True,
+                            proof=zero_usage_proof("unsupported-before-effect", exc),
+                            probe_cache=quota_probe_cache)
         fresh = latest_task(db, task_id)
         TS.transition(db, task_id, fresh["version"], "coordinator", "unsupported-integration",
                       {"error": str(exc)}, state="blocked", owner=None,
@@ -414,7 +882,9 @@ def dispatch(db, task, checkout, inventory, pol, launcher, root=None, now=None,
         # LaunchError is the launcher contract for a verified pre-effect failure.
         # Since no worker can exist, the phase may be retried after the host or
         # checkout registration problem is fixed. Unexpected exceptions remain blocked.
-        TS.finish_attempt(db, attempt_id, "launch-failed")
+        finish_terminal_attempt(db, attempt_id, "launch-failed", zero_usage=True,
+                            proof=zero_usage_proof("launcher-pre-effect", exc),
+                            probe_cache=quota_probe_cache)
         fresh = latest_task(db, task_id)
         TS.transition(db, task_id, fresh["version"], "coordinator", "launch-failed",
                       {"error": str(exc)}, state="deferred", owner=None,
@@ -765,9 +1235,9 @@ def recover_ambiguous_launch(db, task, checkout, row, evidence, recovery_launche
         f" (handle {handle})" if handle else "")
 
 
-def block_invalid_artifact(db, task_id, attempt_id, detail):
+def block_invalid_artifact(db, task_id, attempt_id, detail, probe_cache=None):
     """Close a malformed/inconsistent completion channel without silent retry."""
-    TS.finish_attempt(db, attempt_id, "invalid-artifact")
+    finish_terminal_attempt(db, attempt_id, "invalid-artifact", probe_cache=probe_cache)
     fresh = TS.get_task(db, task_id)
     TS.transition(db, task_id, fresh["version"], "coordinator", "invalid-artifact",
                   {"detail": detail}, state="blocked", owner=None,
@@ -775,9 +1245,9 @@ def block_invalid_artifact(db, task_id, attempt_id, detail):
     return "invalid-artifact", detail
 
 
-def block_pin_failure(db, task_id, attempt_id, status, detail):
+def block_pin_failure(db, task_id, attempt_id, status, detail, probe_cache=None):
     """Close an attempt whose model evidence is contradicted or unprovable."""
-    TS.finish_attempt(db, attempt_id, status)
+    finish_terminal_attempt(db, attempt_id, status, probe_cache=probe_cache)
     fresh = TS.get_task(db, task_id)
     TS.transition(db, task_id, fresh["version"], "coordinator", status,
                   {"detail": detail}, state="blocked", owner=None,
@@ -786,7 +1256,8 @@ def block_pin_failure(db, task_id, attempt_id, status, detail):
 
 
 def resume(db, task, checkout, inventory, pol, launcher, root=None, now=None,
-           allow_supervised_read_only=False, recovery_launcher=None, pin_auditor=None):
+           allow_supervised_read_only=False, recovery_launcher=None, pin_auditor=None,
+           capacity_probe=None, quota_probe_cache=None):
     """Reconcile finished phases and dispatch the next one. Returns (action, detail)."""
     root = root or TS.orch_root()
     checkout = contexts.canonical_checkout(checkout)
@@ -795,8 +1266,17 @@ def resume(db, task, checkout, inventory, pol, launcher, root=None, now=None,
     if task["state"] in TS.TERMINAL_STATES:
         return "terminal", f"task is {task['state']}"
 
+    # A coordinator can crash after closing an attempt but before reconciling
+    # its reservation. Reconcile that durable terminal evidence on restart;
+    # active or ambiguous attempts are deliberately skipped by the sweep.
+    CAP.reconcile_crash_stale_reservations(db, probe_cache=quota_probe_cache)
+
     row = pending_attempt(db, task_id)
     if task["state"] == "waiting_user" and task.get("return_phase") and not edits_gated(task, pol):
+        capacity_gate = TS.capacity_approval_state(db, task_id)
+        if capacity_gate is not None and capacity_gate["approved"] is None:
+            return "held", ("exact capacity approval is still required; run `subr approve` "
+                            "only if the recorded phase, cost and prompt are acceptable")
         needs_supervision = "--supervised-read-only" in (task.get("next_action") or "")
         if needs_supervision and not allow_supervised_read_only:
             return "held", ("read-only supervision is still required; rerun with "
@@ -830,7 +1310,7 @@ def resume(db, task, checkout, inventory, pol, launcher, root=None, now=None,
                                        f"waiting for it to settle for {row['id']}")
                 return block_invalid_artifact(
                     db, task_id, row["id"],
-                    "result artifact exists but is not valid JSON")
+                    "result artifact exists but is not valid JSON", probe_cache=quota_probe_cache)
             if row["status"] == "launch-ambiguous" or not evidence.get("receipt"):
                 recovered, action, detail = recover_ambiguous_launch(
                     db, task, checkout, row, evidence, recovery_launcher)
@@ -841,9 +1321,11 @@ def resume(db, task, checkout, inventory, pol, launcher, root=None, now=None,
                 try:
                     pin = completion_pin_status(row, evidence, checkout, pin_auditor)
                 except launchmod.PinMismatchError as exc:
-                    return block_pin_failure(db, task_id, row["id"], "pin-mismatch", str(exc))
+                    return block_pin_failure(db, task_id, row["id"], "pin-mismatch", str(exc),
+                                  probe_cache=quota_probe_cache)
                 if pin["status"] == "unsupported":
-                    return block_pin_failure(db, task_id, row["id"], "pin-unverified", pin["detail"])
+                    return block_pin_failure(db, task_id, row["id"], "pin-unverified", pin["detail"],
+                                  probe_cache=quota_probe_cache)
             return "waiting", f"no result artifact yet for {row['id']}"
 
         # A result artifact is completion evidence only when bound to a recorded
@@ -862,16 +1344,19 @@ def resume(db, task, checkout, inventory, pol, launcher, root=None, now=None,
             artifact, task_id, row["id"], expected_phase=row["phase"], expected_role=row["role"])
         problems.extend(artifact_file_problems(target, expected_target, row, evidence))
         if problems:
-            return block_invalid_artifact(db, task_id, row["id"], "; ".join(problems))
+            return block_invalid_artifact(db, task_id, row["id"], "; ".join(problems),
+                                       probe_cache=quota_probe_cache)
 
         try:
             pin = completion_pin_status(row, evidence, checkout, pin_auditor)
         except launchmod.PinMismatchError as exc:
-            return block_pin_failure(db, task_id, row["id"], "pin-mismatch", str(exc))
+            return block_pin_failure(db, task_id, row["id"], "pin-mismatch", str(exc),
+                                  probe_cache=quota_probe_cache)
         if pin["status"] == "pending":
             return "waiting", "runtime model pin evidence is pending: " + pin["detail"]
         if pin["status"] != "verified":
-            return block_pin_failure(db, task_id, row["id"], "pin-unverified", pin["detail"])
+            return block_pin_failure(db, task_id, row["id"], "pin-unverified", pin["detail"],
+                                  probe_cache=quota_probe_cache)
         audit = pin.get("audit")
         if isinstance(audit, dict):
             receipt = dict(evidence.get("receipt") or {})
@@ -883,31 +1368,39 @@ def resume(db, task, checkout, inventory, pol, launcher, root=None, now=None,
 
         cp_ok, cp_detail = verify_readonly_integrity(checkout, artifact, evidence)
         if not cp_ok:
-            TS.finish_attempt(db, row["id"], "integrity-violation")
+            finish_terminal_attempt(db, row["id"], "integrity-violation",
+                                        probe_cache=quota_probe_cache)
             fresh = TS.get_task(db, task_id)
             TS.transition(db, task_id, fresh["version"], "coordinator", "integrity-violation",
                           {"detail": cp_detail}, state="blocked", owner=None,
                           next_action="human review required: read-only phase modified the checkout")
             return "integrity-violation", cp_detail
-        TS.finish_attempt(db, row["id"], artifact["status"])
+        finish_terminal_attempt(db, row["id"], artifact["status"],
+                                    probe_cache=quota_probe_cache)
         fresh = TS.get_task(db, task_id)
         action, detail = reconcile(db, fresh, artifact, pol)
         task = TS.get_task(db, task_id)
         if task["state"] in TS.ACTIVE_STATES and task["phase"] == "checks":
             vaction, vdetail = run_validation(
                 db, task, checkout, inventory, pol, launcher, root=root,
-                allow_supervised_read_only=allow_supervised_read_only)
+                allow_supervised_read_only=allow_supervised_read_only,
+                              capacity_probe=capacity_probe,
+                              quota_probe_cache=quota_probe_cache)
             return action, f"{detail}; validation: {vdetail}"
         if task["state"] in TS.ACTIVE_STATES:
             ok, launch_detail = dispatch(db, task, checkout, inventory, pol, launcher, root=root,
-                                         allow_supervised_read_only=allow_supervised_read_only)
+                                         allow_supervised_read_only=allow_supervised_read_only,
+                              capacity_probe=capacity_probe,
+                              quota_probe_cache=quota_probe_cache)
             return action, f"{detail}; next dispatch: {launch_detail}"
         return action, detail
 
     # no pending attempt: dispatch current phase
     if task["state"] in TS.ACTIVE_STATES or task["state"] == "planned":
         ok, detail = dispatch(db, task, checkout, inventory, pol, launcher, root=root,
-                              allow_supervised_read_only=allow_supervised_read_only)
+                              allow_supervised_read_only=allow_supervised_read_only,
+                              capacity_probe=capacity_probe,
+                              quota_probe_cache=quota_probe_cache)
         return "dispatched" if ok else "deferred", detail
     return "noop", task["state"]
 
@@ -929,7 +1422,7 @@ def verify_readonly_integrity(checkout, artifact, dispatch_evidence):
 
 
 def run_validation(db, task, checkout, inventory, pol, launcher, root=None, now=None,
-                   allow_supervised_read_only=False):
+                   allow_supervised_read_only=False, capacity_probe=None, quota_probe_cache=None):
     """Validation is deterministic: the coordinator runs configured commands
     itself, records results and reconciles — no model is involved."""
     import subprocess
@@ -946,7 +1439,9 @@ def run_validation(db, task, checkout, inventory, pol, launcher, root=None, now=
         after = TS.get_task(db, task["id"])
         if after["state"] in TS.ACTIVE_STATES and after["phase"] not in (None, "checks"):
             ok, launch_detail = dispatch(db, after, checkout, inventory, pol, launcher, root=root,
-                                         allow_supervised_read_only=allow_supervised_read_only)
+                                         allow_supervised_read_only=allow_supervised_read_only,
+                              capacity_probe=capacity_probe,
+                              quota_probe_cache=quota_probe_cache)
             return action, f"{detail} (worker-reported); next: {launch_detail}"
         return action, detail + " (worker-reported)"
     checks = []
@@ -968,6 +1463,8 @@ def run_validation(db, task, checkout, inventory, pol, launcher, root=None, now=
     after = TS.get_task(db, task["id"])
     if after["state"] in TS.ACTIVE_STATES and after["phase"] not in (None, "checks"):
         ok, launch_detail = dispatch(db, after, checkout, inventory, pol, launcher, root=root,
-                                     allow_supervised_read_only=allow_supervised_read_only)
+                                     allow_supervised_read_only=allow_supervised_read_only,
+                              capacity_probe=capacity_probe,
+                              quota_probe_cache=quota_probe_cache)
         return action, f"{detail}; next: {launch_detail}"
     return action, detail

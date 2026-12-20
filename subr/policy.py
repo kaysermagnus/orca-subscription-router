@@ -22,7 +22,8 @@ FRONTIER_ROLES = {"plan", "review", "diagnose"}
 CAPACITY_KEYS = {
     "quota_freshness_seconds", "probe_timeout_seconds", "failover_count",
     "artifact_settling_grace_seconds", "cost_weights", "unknown_conversion_fractions",
-    "review_conservation",
+    "review_conservation", "output_reserve_tokens", "cost_class_thresholds",
+    "quota_conversion_units_per_window",
 }
 REVIEW_CONSERVATION_KEYS = {
     "allow_focused_delta", "allow_lower_cost_independent",
@@ -39,6 +40,9 @@ DEFAULT_REVIEW_CONSERVATION = {
     "allow_lower_cost_independent": True,
     "require_exact_coverage_for_reduction": True,
 }
+DEFAULT_OUTPUT_RESERVE_TOKENS = 4096
+DEFAULT_COST_CLASS_THRESHOLDS = {"medium": 20000, "large": 80000}
+COST_CLASS_THRESHOLD_KEYS = {"medium", "large"}
 
 
 def load_capacity_policy(raw):
@@ -50,6 +54,16 @@ def load_capacity_policy(raw):
     cap.setdefault("probe_timeout_seconds", 10)
     cap.setdefault("failover_count", 1)
     cap.setdefault("artifact_settling_grace_seconds", 30)
+    cap.setdefault("output_reserve_tokens", DEFAULT_OUTPUT_RESERVE_TOKENS)
+    if "cost_class_thresholds" not in cap:
+        cap["cost_class_thresholds"] = dict(DEFAULT_COST_CLASS_THRESHOLDS)
+    elif isinstance(cap["cost_class_thresholds"], dict):
+        cap["cost_class_thresholds"] = {
+            **DEFAULT_COST_CLASS_THRESHOLDS, **cap["cost_class_thresholds"]}
+    if "quota_conversion_units_per_window" not in cap:
+        cap["quota_conversion_units_per_window"] = {}
+    elif isinstance(cap["quota_conversion_units_per_window"], dict):
+        cap["quota_conversion_units_per_window"] = dict(cap["quota_conversion_units_per_window"])
     if "cost_weights" not in cap:
         cap["cost_weights"] = dict(DEFAULT_COST_WEIGHTS)
     elif isinstance(cap["cost_weights"], dict):
@@ -97,6 +111,54 @@ def validate_capacity_policy(capacity):
     grace = capacity.get("artifact_settling_grace_seconds")
     if not _finite_number(grace) or not 1 <= grace <= 300:
         problems.append("artifact_settling_grace_seconds must be a number in 1..300")
+
+    reserve = capacity.get("output_reserve_tokens")
+    if (not isinstance(reserve, int) or isinstance(reserve, bool)
+            or not 1 <= reserve <= 32768):
+        problems.append("output_reserve_tokens must be an integer in 1..32768")
+
+    thresholds = capacity.get("cost_class_thresholds")
+    if not isinstance(thresholds, dict):
+        problems.append("cost_class_thresholds must be an object with medium and large integer thresholds")
+    else:
+        unknown_thresholds = sorted(set(thresholds) - COST_CLASS_THRESHOLD_KEYS, key=str)
+        if unknown_thresholds:
+            problems.append("unknown cost_class_thresholds keys: "
+                            + ", ".join(map(str, unknown_thresholds)))
+        for key in sorted(COST_CLASS_THRESHOLD_KEYS):
+            value = thresholds.get(key)
+            if (not isinstance(value, int) or isinstance(value, bool)
+                    or not 1 <= value <= 10000000):
+                problems.append(f"cost_class_thresholds.{key} must be an integer in 1..10000000")
+        if (isinstance(thresholds.get("medium"), int) and not isinstance(thresholds.get("medium"), bool)
+                and isinstance(thresholds.get("large"), int) and not isinstance(thresholds.get("large"), bool)
+                and thresholds["medium"] >= thresholds["large"]):
+            problems.append("cost_class_thresholds.medium must be lower than cost_class_thresholds.large")
+
+    conversion = capacity.get("quota_conversion_units_per_window")
+    if not isinstance(conversion, dict):
+        problems.append("quota_conversion_units_per_window must be an integration->group->window object")
+    else:
+        for integration, groups in conversion.items():
+            if not isinstance(integration, str) or not integration.strip():
+                problems.append("quota_conversion_units_per_window integration keys must be non-empty strings")
+            if not isinstance(groups, dict):
+                problems.append(f"quota_conversion_units_per_window.{integration} must be an object")
+                continue
+            for group, windows in groups.items():
+                prefix = f"quota_conversion_units_per_window.{integration}.{group}"
+                if not isinstance(group, str) or not group.strip():
+                    problems.append(f"quota_conversion_units_per_window.{integration} group keys must be non-empty strings")
+                if not isinstance(windows, dict):
+                    problems.append(prefix + " must be an object keyed by window")
+                    continue
+                if not windows:
+                    problems.append(prefix + " must not be empty")
+                for window, units in windows.items():
+                    if not isinstance(window, str) or not window.strip():
+                        problems.append(prefix + " window keys must be non-empty strings")
+                    if not _finite_number(units) or units <= 0:
+                        problems.append(f"{prefix}.{window} must be a positive finite number")
 
     weights = capacity.get("cost_weights")
     if not isinstance(weights, dict):
