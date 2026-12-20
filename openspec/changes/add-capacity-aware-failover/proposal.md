@@ -16,7 +16,7 @@ repeated reviews can reread more context than necessary.
   that can consume metered subscription or hosted frontier capacity, including
   review, escalation and other auxiliary launches.
 - Treat provider quota as shared-group, volatile evidence: refresh it close to
-  launch, serialize or reserve concurrent admission against shared windows,
+  launch, serialize and reserve concurrent admission against shared windows,
   exclude every model in an exhausted group, and let a high-confidence provider
   exhaustion error override stale positive probe evidence.
 - Reconcile terminal worker outcomes independently of result artifacts so a dead
@@ -40,7 +40,9 @@ repeated reviews can reread more context than necessary.
 
 - None. This adds a new enforcement/evidence capability alongside the active
   phase-routing and task-continuity changes rather than rewriting their core
-  requirements.
+  requirements. It supplies additional evidence and narrower recovery semantics;
+  existing independence, review, preview-immutability and checkpoint gates remain
+  minimum requirements.
 
 ## Impact
 

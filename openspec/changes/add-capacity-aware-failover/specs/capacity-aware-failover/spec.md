@@ -1,13 +1,13 @@
 ## ADDED Requirements
 
 ### Requirement: Capacity-governed launch admission
-Every coordinator-initiated worker launch that can consume metered subscription
-or hosted frontier capacity SHALL use the inventory/eligibility admission path
-before launch, including auxiliary review, escalation and diagnosis. Admission
-evidence SHALL be persisted before launch and bound to the attempt, role, model,
-family, integration, quota evidence, cost estimate, alternatives, blockers and
-instruction fingerprint. Production metered launches without valid admission
-SHALL fail closed.
+Every coordinator-initiated metered or hosted-frontier worker launch,
+including auxiliary review, escalation and diagnosis, SHALL use capacity
+admission before launch. Final admission evidence SHALL be persisted after
+instruction assembly and launch-time quota evaluation, bound to attempt, role,
+model, family, integration, quota evidence, cost estimate, alternatives,
+blockers and instruction fingerprint. Production metered launches without valid
+final admission SHALL fail closed.
 
 #### Scenario: Auxiliary review bypasses selection
 - **WHEN** a coordinator helper attempts to launch an independent review directly through the low-level launcher without a prior admission record
@@ -16,6 +16,10 @@ SHALL fail closed.
 #### Scenario: Admitted launch proceeds
 - **WHEN** a review candidate passes inventory selection, fresh quota admission and integration pinning
 - **THEN** the launch proceeds and its receipt can be traced to the persisted admission evidence
+
+#### Scenario: Refresh supersedes provisional admission
+- **WHEN** launch-time quota evaluation after final instruction assembly disagrees with earlier admission evidence
+- **THEN** the coordinator supersedes the provisional record, re-evaluates eligibility and reservation, persists the final admission version, and binds the receipt to that version or does not launch
 
 ### Requirement: Fresh shared-quota evidence
 Hosted frontier admission SHALL resolve the exact shared provider quota group and
@@ -50,8 +54,9 @@ Before admission the coordinator SHALL estimate and record capacity cost class
 from instructions, included context or diff size, output reserve, role and
 optional provider cost weights. Estimates are evidence, not exact billing, and
 SHALL feed eligibility/shortfall decisions. Large noncritical frontier work
-SHALL NOT use critical-only or opt-in capacity without explicit approval.
-Unknown quota conversion SHALL be disclosed and handled conservatively.
+SHALL remain ineligible in critical-only capacity and SHALL use opt-in capacity
+only with explicit per-phase approval. Unknown quota conversion SHALL be
+disclosed and handled conservatively.
 
 #### Scenario: Large review in near-exhausted band
 - **WHEN** a full architectural review is estimated as large and the only eligible frontier group is in the opt-in band
@@ -63,23 +68,34 @@ Unknown quota conversion SHALL be disclosed and handled conservatively.
 
 ### Requirement: Serialized capacity admission
 Capacity admission for the same integration, quota group and window SHALL
-serialize admit-and-launch or reserve estimated cost until launch outcome is
-known, preventing concurrent coordinators from spending the same headroom
-twice. Reservations SHALL be bounded, attempt-scoped and released or reconciled
-when launches terminate. Stale or malformed reservations SHALL fail closed or
-expire under validated policy.
+serialize decisions and reserve estimated cost until the worker terminates,
+preventing concurrent coordinators from spending the same headroom twice.
+Reservations SHALL be bounded, attempt-scoped, durable across coordinator
+restart and counted as consumed headroom while active. Instruction assembly
+SHALL complete before the serialized admission decision opens.
 
 #### Scenario: Concurrent same-group admissions
 - **WHEN** two tasks concurrently seek frontier launches from the same near-empty shared group and window
 - **THEN** the second admission is serialized behind or charged against the first reservation and reselects or defers if insufficient headroom remains
 
-#### Scenario: Terminated launch reconciles reservation
-- **WHEN** a launch using reserved estimated capacity reaches a terminal outcome
-- **THEN** the reservation is released or replaced by actual usage evidence exactly once before later admission
-
 #### Scenario: Crash during admission
-- **WHEN** the coordinator crashes after persisting a reservation but before launch outcome is known
-- **THEN** the stale reservation is visible, bounded and reconciled or expired under validated policy rather than silently disappearing or blocking forever
+- **WHEN** the coordinator crashes after persisting a reservation but before worker outcome is known
+- **THEN** the reservation remains visible and is reconciled from terminal evidence rather than silently disappearing, expiring while active or ambiguous, or blocking forever
+
+### Requirement: Reservation outcome reconciliation
+Reservations SHALL reconcile exactly once at a proven terminal outcome. Release
+requires proof of no consumption; otherwise convert to actual usage or a
+conservative estimate. Running, ambiguous or unproven attempts SHALL NOT free
+headroom. Stale or malformed reservations SHALL remain visible and SHALL fail
+closed or expire only when consumption is disproven under validated policy.
+
+#### Scenario: Terminated launch reconciles reservation
+- **WHEN** a launch using reserved estimated capacity reaches a proven terminal outcome
+- **THEN** the reservation is released only when evidence proves no consumption, otherwise it is replaced exactly once by actual usage or a conservative estimate before later admission
+
+#### Scenario: Ambiguous worker retains reservation
+- **WHEN** terminal evidence is ambiguous or the worker may still be alive
+- **THEN** the reservation remains counted as consumed headroom and no later admission may reuse that headroom
 
 ### Requirement: Terminal outcome reconciliation
 Each integration SHALL normalize terminal outcomes as running, succeeded,
@@ -135,9 +151,9 @@ Confirmed capacity exhaustion SHALL close the attempt distinctly and trigger
 fresh admission for an eligible replacement or deferral. Replacement SHALL use a
 new attempt, remain bounded per task/phase, exclude the exhausted group and not
 weaken safety or independence. Failover lineage/count SHALL survive resume.
-Automatic restart requires authoritative proof of no mutating action,
-externally visible effect or checkout change; otherwise use checkpointed
-handoff or human review.
+Automatic restart requires authoritative proof that no mutating action,
+externally visible effect or checkout change occurred; otherwise use
+checkpointed handoff or human review.
 
 #### Scenario: Read-only review fails before effect
 - **WHEN** a read-only review dies with capacity exhaustion before writing an artifact, action evidence shows no externally visible mutation and the checkout fingerprint is unchanged
@@ -153,7 +169,7 @@ handoff or human review.
 
 #### Scenario: Only same-group alternatives remain
 - **WHEN** every otherwise suitable alternative belongs to the same exhausted shared quota group
-- **THEN** the task defers with the reset time instead of retrying that group
+- **THEN** the task defers with the reset time when known instead of retrying that group
 
 #### Scenario: Failover loop
 - **WHEN** successive replacement candidates also fail for capacity reasons beyond the configured bounded failover count
@@ -193,12 +209,11 @@ unknown conversion SHALL remain unconverted evidence rather than zero cost.
 
 ### Requirement: Frontier review conservation
 Independent review SHALL use the smallest scope satisfying the configured
-assurance floor. Scope reduction SHALL NOT skip re-review of changed revisions
-or weaken independence, evidence binding or blocking rules. Prior artifacts
-count only when machine-readable and exactly bound to commit/range, findings,
-files and limitations. Delta reviews SHALL verify the delta and interactions
-without overstating coverage. Empty or excluded production selections are not
-clean coverage.
+assurance floor: required reviewer tier, family independence and final-revision
+coverage. Scope reduction SHALL NOT skip re-review or weaken evidence binding
+or blocking rules. Prior artifacts count only when machine-readable and exactly
+bound to commit/range, findings, files and limitations. Empty or excluded
+production selections are not clean coverage.
 
 #### Scenario: Test-only final amendment
 - **WHEN** a final commit changes only tests after an exact architectural frontier review and execution evidence validates those tests
@@ -212,9 +227,29 @@ clean coverage.
 - **WHEN** a critical task planned by one family has a lower-cost review candidate only within the same family
 - **THEN** conservation does not treat that candidate as satisfying critical-review family independence
 
+#### Scenario: Lower-cost reviewer below required tier
+- **WHEN** a high or critical task requires a frontier reviewer and the lower-cost candidate is SWE or local tier
+- **THEN** conservation does not treat that candidate as satisfying the required reviewer tier
+
 #### Scenario: Missing prior coverage
 - **WHEN** prior review artifacts are absent, malformed, unbound or do not cover the relevant production files
 - **THEN** the coordinator escalates to the required full or frontier review instead of treating zero comments as approval
+
+### Requirement: Bounded capacity configuration
+Capacity configuration SHALL provide safe defaults when keys are absent: quota
+freshness default 30 seconds (range 0-120), failover count default 1 per
+task/phase (range 0-3), artifact-settling grace default 30 seconds (range
+1-300), and full review scope unless exact coverage supports reduction.
+Invalid or out-of-range values SHALL fail validation. Optional provider cost
+weights SHALL NOT convert unknown quota units into a proven fit.
+
+#### Scenario: Missing capacity configuration
+- **WHEN** capacity configuration keys are absent
+- **THEN** the safe defaults apply instead of unlimited failover, instantaneous artifact closure or automatic reduced review scope
+
+#### Scenario: Out-of-range capacity configuration
+- **WHEN** freshness, failover count or artifact-settling grace is outside its validated range
+- **THEN** configuration validation fails rather than silently disabling the safety contract
 
 ### Requirement: Capacity-deferred operator visibility
 The coordinator SHALL expose capacity-deferred tasks and launches with the

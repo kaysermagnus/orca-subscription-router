@@ -41,18 +41,24 @@ Non-goals:
 
 ## Decisions
 
-1. **Admission is a first-class pre-launch object.** Selection produces a
-   durable `capacity_admission` record before launch. It contains a stable
-   admission ID, task/review identity, attempt, role, agent, catalog model,
+1. **Admission is a first-class pre-launch object.** Planning selections may
+   be provisional, but instruction assembly completes before the serialized
+   final admission decision opens. Launch-time quota evidence is authoritative:
+   if it disagrees with a provisional record, the coordinator supersedes that
+   record, re-evaluates eligibility and reservation, and binds the receipt only
+   to the final admission version. The final record contains a stable admission
+   ID/lineage, task/review identity, attempt, role, agent, catalog model,
    model family, hosting integration, quota group, probe timestamp, window
-   fractions, estimated cost inputs, alternatives, blockers and a fingerprint
-   of the instruction payload. Production launch helpers require that record
-   for metered frontier launches. Admission for the same shared group/window
-   is serialized through admit-and-launch or backed by bounded attempt-scoped
-   reservations so two coordinators cannot spend the same headroom twice.
-   Test seams inject fake admission explicitly through dependency injection;
-   they are structurally unavailable as production config or environment
-   overrides.
+   fractions, estimated cost inputs, alternatives, blockers and instruction
+   fingerprint. Production launch helpers require it for metered frontier
+   launches. Admission decisions for the same shared group/window are
+   serialized and backed by bounded attempt-scoped reservations counted as
+   consumed headroom until worker termination. A reservation is released only
+   when evidence proves no consumption; otherwise proven termination converts
+   it exactly once to actual usage or a conservative estimate. Running,
+   ambiguous or unproven attempts never free headroom. Test seams inject fake
+   admission explicitly through dependency injection; they are structurally
+   unavailable as production config or environment overrides.
 
 2. **Provider evidence is authoritative but hard errors override positive
    cache.** Live quota probes remain the preferred evidence because they see
@@ -82,9 +88,10 @@ Non-goals:
    configuration. If no calibrated conversion exists, the record says so and
    conservative banding applies. The estimate feeds the same eligibility and
    shortfall decision as measured window capacity rather than becoming a
-   parallel advisory. This avoids pretending that token totals are exact quota
-   units while still preventing large noncritical work from using near-empty
-   capacity by default.
+   parallel advisory. Approval can unlock only the existing explicit opt-in
+   band; it never converts the critical-only band into noncritical eligibility.
+   This avoids pretending that token totals are exact quota units while still
+   preventing large noncritical work from using near-empty capacity by default.
 
 5. **Terminal outcome is an integration-normalized contract.** Launch
    integrations expose `running`, `succeeded`, `failed`,
@@ -128,17 +135,21 @@ Non-goals:
    review for high-assurance or insufficiently covered work, focused delta
    review when a prior exact review plus a small delta is sufficient, and
    lower-cost independent review when it meets the configured assurance floor.
-   Scope reduction never skips required re-review of a changed revision and
-   never weakens family independence, evidence binding or blocking rules. The
-   review that satisfies completion is bound to the final revision; prior
-   artifacts only reduce its scope. Every artifact states what it did and did
-   not cover. OCR-style zero selections remain non-evidence for excluded
-   production files.
+   That floor is conjunctive: required reviewer tier, family independence and
+   final-revision coverage. Scope reduction never skips required re-review of
+   a changed revision and never weakens tier, family independence, evidence
+   binding or blocking rules. The review that satisfies completion is bound to
+   the final revision; prior artifacts only reduce its scope. Every artifact
+   states what it did and did not cover. OCR-style zero selections remain
+   non-evidence for excluded production files.
 
-10. **Configuration is bounded and validated.** Freshness interval, failover
-    count, artifact-settling grace period, cost-estimate weights and
-    review-assurance policy live in the orchestration config. Invalid values
-    fail validation rather than silently disabling the safety contract.
+10. **Configuration is bounded and validated with safe defaults.** Missing
+    keys use quota freshness 30 seconds, failover count 1 per task/phase,
+    artifact-settling grace 30 seconds, provider-neutral cost inputs and full
+    review scope unless exact coverage supports reduction. Validated ranges are
+    freshness 0-120 seconds, failover 0-3 and grace 1-300 seconds. Invalid or
+    out-of-range values fail validation rather than silently disabling the
+    safety contract.
 
 ## Data and state
 
@@ -169,9 +180,10 @@ and existing task databases must open without losing in-flight task state.
   that could have fit. This is intentional; silent exhaustion and repeated
   large retries are worse.
 - **Reservation complexity:** local serialization cannot prevent external
-  users of the same subscription from consuming capacity. It does prevent
-  coordinator-managed tasks from racing each other and keeps stale
-  reservations visible and bounded.
+  users of the same subscription from consuming capacity. It prevents
+  coordinator-managed tasks from racing each other, but only because running,
+  ambiguous or unproven attempts keep their reserved headroom instead of
+  freeing it early.
 - **Reduced review scope:** delta chaining can become self-referential if
   artifacts are weak. Exact commit binding, findings, limitations and file
   coverage are mandatory inputs.
