@@ -11,6 +11,7 @@ import hashlib
 import inspect
 import json
 import os
+import stat
 import time
 import uuid
 
@@ -468,11 +469,32 @@ def collect_evidence(db, root, task, role, checkout=None):
 
 # --- reconciliation --------------------------------------------------------------
 
-def read_artifact(path):
+def read_regular_file(path):
     try:
-        with open(path) as f:
-            return json.load(f)
-    except (OSError, json.JSONDecodeError):
+        fd = os.open(path or "", os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+    except OSError:
+        return None
+    try:
+        stream = os.fdopen(fd, "rb")
+    except OSError:
+        os.close(fd)
+        return None
+    try:
+        with stream:
+            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                return None
+            return stream.read()
+    except OSError:
+        return None
+
+
+def read_artifact(path):
+    raw = read_regular_file(path)
+    if raw is None:
+        return None
+    try:
+        return json.loads(raw.decode())
+    except (UnicodeDecodeError, RecursionError, json.JSONDecodeError):
         return None
 
 
@@ -591,11 +613,10 @@ def completion_catalog_pin(row, evidence, checkout=None):
     if checkout is None or not launchmod._same_path(stored.get("checkout"), checkout):
         return None, None, "stored pre-launch pin evidence has the wrong checkout binding"
     instructions = evidence.get("instructions")
-    try:
-        with open(instructions or "", "rb") as f:
-            prompt_hash = hashlib.sha256(f.read()).hexdigest()
-    except OSError:
+    instruction_bytes = read_regular_file(instructions)
+    if instruction_bytes is None:
         return None, None, "stored pre-launch pin evidence cannot bind to missing worker instructions"
+    prompt_hash = hashlib.sha256(instruction_bytes).hexdigest()
     if stored.get("prompt_sha256") != prompt_hash:
         return None, None, "stored pre-launch pin evidence does not match the attempt instructions"
     stored_verification = stored.get("verification")
@@ -660,12 +681,11 @@ def completion_pin_status(row, evidence, checkout, pin_auditor):
     if not isinstance(runtime, dict):
         return {"status": "unsupported", "detail": "missing runtime model pin evidence"}
     prompt = None
-    instructions = evidence.get("instructions")
-    if instructions:
+    instruction_bytes = read_regular_file(evidence.get("instructions"))
+    if instruction_bytes is not None:
         try:
-            with open(instructions) as f:
-                prompt = f.read()
-        except OSError:
+            prompt = instruction_bytes.decode()
+        except UnicodeDecodeError:
             prompt = None
     if prompt is None and runtime.get("status") != "verified":
         return {"status": "unsupported",

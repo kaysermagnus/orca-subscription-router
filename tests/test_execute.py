@@ -602,6 +602,50 @@ class TestCompletionEvidence(ExecCase):
         self.assertEqual(action, "held")
         self.assertEqual(len(self.launched), calls)
 
+    def test_non_utf8_artifact_blocks_instead_of_crashing_resume(self):
+        tid, _, _ = self.start()
+        row = self.db.execute("SELECT evidence FROM attempts WHERE task_id=?", (tid,)).fetchone()
+        evidence = json.loads(row["evidence"])
+        with open(evidence["artifact"], "wb") as f:
+            f.write(b"\xff\xfe\x00")
+        old = time.time() - 10
+        os.utime(evidence["artifact"], (old, old))
+        task = TS.get_task(self.db, tid)
+        action, detail = supervised_resume(self.db, task, self.checkout, self.inv, self.pol, self.launcher)
+        self.assertEqual(action, "invalid-artifact")
+        self.assertIn("not valid JSON", detail)
+        self.assertEqual(TS.get_task(self.db, tid)["state"], "blocked")
+
+    def test_fifo_artifact_blocks_instead_of_hanging_resume(self):
+        tid, _, _ = self.start()
+        row = self.db.execute("SELECT evidence FROM attempts WHERE task_id=?", (tid,)).fetchone()
+        evidence = json.loads(row["evidence"])
+        if not hasattr(os, "mkfifo"):
+            self.skipTest("FIFOs unavailable")
+        os.mkfifo(evidence["artifact"])
+        old = time.time() - 10
+        os.utime(evidence["artifact"], (old, old))
+        task = TS.get_task(self.db, tid)
+        action, detail = supervised_resume(self.db, task, self.checkout, self.inv, self.pol, self.launcher)
+        self.assertEqual(action, "invalid-artifact")
+        self.assertIn("not valid JSON", detail)
+        self.assertEqual(TS.get_task(self.db, tid)["state"], "blocked")
+
+    def test_excessively_nested_artifact_blocks_instead_of_crashing_resume(self):
+        tid, _, _ = self.start()
+        row = self.db.execute("SELECT evidence FROM attempts WHERE task_id=?", (tid,)).fetchone()
+        evidence = json.loads(row["evidence"])
+        depth = 2000
+        with open(evidence["artifact"], "w") as f:
+            f.write("[" * depth + "]" * depth)
+        old = time.time() - 10
+        os.utime(evidence["artifact"], (old, old))
+        task = TS.get_task(self.db, tid)
+        action, detail = supervised_resume(self.db, task, self.checkout, self.inv, self.pol, self.launcher)
+        self.assertEqual(action, "invalid-artifact")
+        self.assertIn("artifact is not a JSON object", detail)
+        self.assertEqual(TS.get_task(self.db, tid)["state"], "blocked")
+
     def test_fresh_malformed_artifact_waits_as_a_possible_partial_write(self):
         tid, _, _ = self.start()
         row = self.db.execute("SELECT evidence FROM attempts WHERE task_id=?", (tid,)).fetchone()
@@ -657,6 +701,21 @@ class TestCompletionEvidence(ExecCase):
         self.assertEqual(TS.get_task(self.db, tid)["state"], "blocked")
         status = self.db.execute("SELECT status FROM attempts WHERE id=?", (row["id"],)).fetchone()["status"]
         self.assertEqual(status, "pin-unverified")
+
+    def test_fifo_instructions_block_pin_verification_instead_of_hanging(self):
+        tid, _, _ = self.start()
+        row = self.db.execute("SELECT id, evidence FROM attempts WHERE task_id=?", (tid,)).fetchone()
+        evidence = json.loads(row["evidence"])
+        if not hasattr(os, "mkfifo"):
+            self.skipTest("FIFOs unavailable")
+        os.unlink(evidence["instructions"])
+        os.mkfifo(evidence["instructions"])
+        task = TS.get_task(self.db, tid)
+        self.artifact(task, "research")
+        action, detail = supervised_resume(self.db, task, self.checkout, self.inv, self.pol, self.launcher)
+        self.assertEqual(action, "pin-unverified")
+        self.assertIn("instructions", detail)
+        self.assertEqual(TS.get_task(self.db, tid)["state"], "blocked")
 
     def test_receipt_does_not_replace_prelaunch_pin_file(self):
         tid, _, _ = self.start()
