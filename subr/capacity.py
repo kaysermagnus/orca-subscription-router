@@ -833,11 +833,31 @@ def reconcile_attempt_reservations(db, attempt_id, terminal, zero_usage=False,
     return outcome
 
 
-CRASH_STALE_ZERO_USAGE_STATUSES = {"dispatch-superseded", "pin-unverified", "launch-unsupported"}
-CRASH_STALE_CONSUMED_STATUSES = {
-    "success", "failed", "blocked", "invalid-artifact", "integrity-violation",
-    "pin-mismatch", "launch-failed",
-}
+def _durable_zero_usage_proof(raw_evidence):
+    """Return the host zero-consumption proof recorded atomically at close.
+
+    Bare attempt statuses are not consumption evidence: the same status string
+    can be written pre-effect (launch-time catalog refusal) or post-effect
+    (runtime pin failure after the worker ran). Only a proof object merged into
+    the atomic close write authorizes release; anything else is conservative
+    consumption. Malformed attempt evidence never frees headroom.
+    """
+    if not raw_evidence:
+        return None
+    try:
+        evidence = json.loads(raw_evidence)
+    except (TypeError, json.JSONDecodeError):
+        return None
+    if not isinstance(evidence, dict):
+        return None
+    proof = evidence.get("capacity_zero_usage_proof")
+    if not isinstance(proof, dict) or not _nonempty_str(proof.get("kind")):
+        return None
+    try:
+        json.dumps(proof, allow_nan=False)
+    except (TypeError, ValueError):
+        return None
+    return proof
 
 
 def reconcile_crash_stale_reservations(db, probe_cache=None, now=None):
@@ -845,27 +865,19 @@ def reconcile_crash_stale_reservations(db, probe_cache=None, now=None):
 
     This is the restart/crash sweep. It never uses age as evidence: running,
     dispatch-pending and launch-ambiguous attempts are skipped and continue to
-    count against group headroom. Statuses that are structurally pre-effect
-    carry coordinator proof for release; other terminal outcomes reconcile as
-    conservative consumption when usage evidence is unavailable.
+    count against group headroom. Release requires the durable zero-usage proof
+    written atomically with the attempt close; every other terminal outcome
+    reconciles as conservative consumption when usage evidence is unavailable.
     """
     now = time.time() if now is None else now
-    rows = db.execute("""SELECT r.attempt_id, a.status AS attempt_status, a.ended_ts
+    rows = db.execute("""SELECT r.attempt_id, a.status AS attempt_status, a.ended_ts, a.evidence
         FROM capacity_reservations r JOIN attempts a ON a.id=r.attempt_id
         WHERE r.status='active' AND a.ended_ts IS NOT NULL
         GROUP BY r.attempt_id ORDER BY a.ended_ts, r.attempt_id""").fetchall()
     result = {"reconciled": 0, "released": 0, "skipped": 0, "errors": []}
     for row in rows:
-        status = row["attempt_status"]
-        if status in CRASH_STALE_ZERO_USAGE_STATUSES:
-            zero_usage = True
-            proof = {"kind": "coordinator-pre-effect-status", "attempt_status": status}
-        elif status in CRASH_STALE_CONSUMED_STATUSES:
-            zero_usage = False
-            proof = None
-        else:
-            result["skipped"] += 1
-            continue
+        proof = _durable_zero_usage_proof(row["evidence"])
+        zero_usage = proof is not None
         try:
             outcome = reconcile_attempt_reservations(
                 db, row["attempt_id"], terminal=True, zero_usage=zero_usage,

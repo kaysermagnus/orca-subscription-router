@@ -369,6 +369,16 @@ class TestCapacityAdmissionDispatch(ExecCase):
             evidence = json.loads(row["evidence"])
             self.assertEqual(evidence["resolution"], "zero-usage-release")
             self.assertEqual(evidence["zero_usage_proof"]["kind"], "launcher-pre-effect")
+        # The zero-consumption proof is written atomically with the attempt close,
+        # so a crash before reconciliation still authorizes the sweep to release.
+        attempt = self.db.execute(
+            "SELECT evidence FROM attempts WHERE task_id=? AND status='launch-failed'",
+            (tid,)).fetchone()
+        self.assertIsNotNone(attempt)
+        attempt_evidence = json.loads(attempt["evidence"])
+        self.assertEqual(attempt_evidence["capacity_zero_usage_proof"]["kind"],
+                         "launcher-pre-effect")
+        self.assertIn("fingerprint", attempt_evidence)  # dispatch evidence preserved
 
     def test_receipt_without_final_admission_binding_is_launch_ambiguous(self):
         def unbound_launcher(agent, model, prompt, cwd, **kwargs):

@@ -218,7 +218,6 @@ class AntigravityQuotaNormalizationTests(unittest.TestCase):
         self.assertIsNone(rows["claude-opus-5-5"]["quota_group"])
         self.assertTrue(rows["claude-opus-5-5"]["capacity_unmapped"])
 
-
     def test_advisory_route_skips_unmapped_model_without_key_error(self):
         cfg = {"local": {"enabled": False}, "subscriptions": {"antigravity": {
             "enabled": True, "windows": {},
@@ -231,7 +230,6 @@ class AntigravityQuotaNormalizationTests(unittest.TestCase):
         }}}
         result = router.route(cfg, "review the architectural change")
         self.assertIsNone(result["sub"])
-
 
     def test_refresh_retains_cataloged_unmapped_models_as_fail_closed_entries(self):
         cfg = {"subscriptions": {"antigravity": {"enabled": True, "models": {
@@ -247,4 +245,3 @@ class AntigravityQuotaNormalizationTests(unittest.TestCase):
         self.assertEqual(live["models"], {"gemini-4-neon": "Gemini Models"})
         self.assertIn("claude-opus-5-5", live["unmapped_models"])
         self.assertIn("gpt-5.5", live["unmapped_models"])
-

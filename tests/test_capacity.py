@@ -1115,16 +1115,44 @@ class TestReservationPrimitives(CapacityCase):
         self.assertEqual(outcome["reconciled"], 0)
         self.assertEqual(self.reservation_rows(), before)
 
-    def test_crash_stale_pre_effect_attempt_releases_with_status_proof(self):
+    def test_crash_stale_bare_terminal_status_is_consumed_without_durable_proof(self):
+        # The same status string can be pre-effect (launch-time catalog refusal)
+        # or post-effect (runtime pin failure after the worker ran). A bare
+        # terminal close carries no consumption evidence, so the sweep must
+        # reconcile conservatively rather than freeing headroom.
         CAP.finalize_admission(self.db, self.admission())
         TS.finish_attempt(self.db, "att-base", "pin-unverified")
+        outcome = CAP.reconcile_crash_stale_reservations(self.db)
+        self.assertEqual(outcome["errors"], [])
+        self.assertEqual(outcome["released"], 0)
+        self.assertEqual(outcome["reconciled"], 2)
+        self.assertEqual({row["status"] for row in self.reservation_rows()}, {"reconciled"})
+
+    def test_crash_stale_durable_zero_usage_proof_releases(self):
+        CAP.finalize_admission(self.db, self.admission())
+        attempt = self.db.execute(
+            "SELECT evidence FROM attempts WHERE id='att-base'").fetchone()
+        merged = json.loads(attempt["evidence"] or "{}")
+        merged["capacity_zero_usage_proof"] = {
+            "kind": "launcher-pre-effect-contract", "error": "catalog refused"}
+        TS.finish_attempt(self.db, "att-base", "pin-unverified", evidence=merged)
         outcome = CAP.reconcile_crash_stale_reservations(self.db)
         self.assertEqual(outcome["errors"], [])
         self.assertEqual(outcome["released"], 2)
         rows = self.reservation_rows()
         self.assertEqual({row["status"] for row in rows}, {"released"})
         evidence = json.loads(rows[0]["evidence"])
-        self.assertEqual(evidence["zero_usage_proof"]["kind"], "coordinator-pre-effect-status")
+        self.assertEqual(evidence["zero_usage_proof"]["kind"], "launcher-pre-effect-contract")
+
+    def test_crash_stale_malformed_attempt_evidence_never_frees_headroom(self):
+        CAP.finalize_admission(self.db, self.admission())
+        TS.finish_attempt(self.db, "att-base", "dispatch-superseded")
+        self.db.execute("UPDATE attempts SET evidence='not-json' WHERE id='att-base'")
+        self.db.commit()
+        outcome = CAP.reconcile_crash_stale_reservations(self.db)
+        self.assertEqual(outcome["errors"], [])
+        self.assertEqual(outcome["released"], 0)
+        self.assertEqual(outcome["reconciled"], 2)
 
     def test_crash_stale_active_reservations_remain_visible_without_time_expiry(self):
         CAP.finalize_admission(self.db, self.admission())

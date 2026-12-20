@@ -133,8 +133,25 @@ def finish_terminal_attempt(db, attempt_id, status, usage=None, evidence=None,
     """Close an attempt and reconcile any capacity reservation exactly once.
 
     ``zero_usage`` is accepted only with explicit host/launcher proof. Without
-    that proof a terminal worker is accounted as consumed conservatively.
+    that proof a terminal worker is accounted as consumed conservatively. The
+    proof is merged into the same atomic close write so a crash before
+    reconciliation still leaves durable zero-consumption evidence; the restart
+    sweep never infers consumption outcomes from bare status strings.
     """
+    if zero_usage and proof is not None:
+        row = db.execute("SELECT evidence FROM attempts WHERE id=?", (attempt_id,)).fetchone()
+        merged = {}
+        if row is not None and row["evidence"]:
+            try:
+                loaded = json.loads(row["evidence"])
+                if isinstance(loaded, dict):
+                    merged = loaded
+            except (TypeError, json.JSONDecodeError):
+                merged = {}
+        if evidence:
+            merged.update(evidence)
+        merged["capacity_zero_usage_proof"] = proof
+        evidence = merged
     TS.finish_attempt(db, attempt_id, status, usage=usage, evidence=evidence)
     try:
         return CAP.reconcile_attempt_reservations(
