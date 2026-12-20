@@ -40,7 +40,7 @@ model in that group.
 
 #### Scenario: Probe timeout during serialized admission
 - **WHEN** the launch-time provider probe exceeds the configured timeout while admission for a group is serialized
-- **THEN** the probe is treated as unavailable, the serialized decision is abandoned or retried within its bound, and the group lock is not held open indefinitely
+- **THEN** the probe is treated as unavailable, the serialized decision is abandoned and reselects or defers, and the group lock is not held open indefinitely
 
 #### Scenario: Model group mapping unavailable
 - **WHEN** a configured model lacks a resolvable shared quota-group binding
@@ -130,6 +130,21 @@ reservations SHALL remain visible and fail closed.
 - **WHEN** terminal evidence remains ambiguous and no terminal zero-usage evidence, authoritative host proof or recorded human resolution exists
 - **THEN** time-based expiry alone cannot free the reservation headroom
 
+### Requirement: Live-probe reservation reconciliation
+When a consumed reservation reconciles on a live-probe group, cached probe
+evidence predating termination SHALL NOT admit later work. The coordinator
+SHALL require authoritative post-termination probe evidence before reuse.
+Conservative local deductions on such groups SHALL be superseded by
+post-termination probe evidence or window reset.
+
+#### Scenario: Fast consecutive admissions
+- **WHEN** a worker terminates within the probe freshness interval after consuming capacity whose conversion is unknown
+- **THEN** a cached pre-termination probe cannot admit the next launch; fresh post-termination evidence or the reconciled deduction governs admission
+
+#### Scenario: Post-termination probe supersedes deduction
+- **WHEN** a conservative reconciled deduction exists and authoritative post-termination probe evidence or window reset becomes available
+- **THEN** the deduction is superseded exactly once rather than accumulating indefinitely
+
 ### Requirement: Terminal outcome reconciliation
 Each integration SHALL normalize terminal outcomes as running, succeeded,
 failed, capacity-exhausted or ambiguous, with usage evidence when available. The
@@ -159,9 +174,7 @@ High-confidence structured or tightly patterned provider errors SHALL be
 classified as capacity exhaustion when they contain `RESOURCE_EXHAUSTED` or
 explicit usage-limit/quota evidence. Bare HTTP 429 is transient/generic.
 Preserve available provider, model, group, window and reset evidence. This
-outcome SHALL NOT increment correction or failure-signature counters. The
-affected shared group SHALL remain excluded until reset passes or a later
-authoritative probe shows capacity.
+outcome SHALL NOT increment correction or failure-signature counters.
 
 #### Scenario: Resource exhausted after launch
 - **WHEN** an Antigravity stream contains a terminal `RESOURCE_EXHAUSTED` usage-limit error for a Claude-family model
@@ -174,6 +187,23 @@ authoritative probe shows capacity.
 #### Scenario: Transient rate limiting
 - **WHEN** a provider returns HTTP 429 without explicit usage-limit, window or quota exhaustion evidence
 - **THEN** the coordinator handles it as a transient or generic provider failure and does not quarantine the shared quota group as exhausted
+
+### Requirement: Exhaustion quarantine lifting
+When reset evidence exists, the affected shared group SHALL remain excluded
+until reset passes and a post-reset authoritative probe shows capacity. Without
+reset evidence, lifting requires an authoritative recovery transition or
+recorded human resolution; a single positive probe is insufficient. The
+transition SHALL include post-exhaustion probe evidence that the window was
+exhausted before later capacity. Lifting evidence SHALL post-date the
+exhaustion observation.
+
+#### Scenario: Positive probe before recorded reset
+- **WHEN** hard exhaustion evidence records a future reset but a lagging or demand-smoothed probe soon reports capacity
+- **THEN** the group remains excluded until reset passes and a post-reset authoritative probe confirms capacity
+
+#### Scenario: Positive probe without reset evidence
+- **WHEN** no reset evidence exists and the first post-error probe still reports capacity
+- **THEN** that single positive probe cannot lift quarantine; only a probe-observed recovery transition or recorded human resolution can
 
 #### Scenario: Positive probe after reset
 - **WHEN** the recorded reset time has passed and a fresh provider probe shows eligible headroom
@@ -269,20 +299,20 @@ production selections are not clean coverage.
 - **THEN** the coordinator escalates to the required full or frontier review instead of treating zero comments as approval
 
 ### Requirement: Bounded capacity configuration
-Capacity configuration SHALL provide safe defaults when keys are absent: quota
-freshness default 30 seconds (range 0-120), probe timeout default 10 seconds
-(range 1-30), failover count default 1 per task/phase (range 0-3),
-artifact-settling grace default 30 seconds (range 1-300), and full review scope
-unless exact coverage supports reduction. Invalid or out-of-range values
-SHALL fail validation. Optional provider cost
-weights SHALL NOT convert unknown quota units into a proven fit.
+Capacity configuration SHALL provide safe defaults when keys are absent:
+freshness 30s (range 0-120), probe timeout 10s (range 1-30), failover count 1
+per task/phase (range 0-3), artifact-settling grace 30s (range 1-300),
+unknown-conversion estimates capped at 25% per window/attempt, and full review
+scope unless exact coverage supports reduction. Invalid or out-of-range values
+SHALL fail validation. Optional cost weights SHALL NOT convert unknown quota
+units into proven fit.
 
 #### Scenario: Missing capacity configuration
 - **WHEN** capacity configuration keys are absent
 - **THEN** the safe defaults apply instead of unlimited failover, instantaneous artifact closure or automatic reduced review scope
 
 #### Scenario: Out-of-range capacity configuration
-- **WHEN** freshness, probe timeout, failover count or artifact-settling grace is outside its validated range
+- **WHEN** freshness, probe timeout, failover count, artifact-settling grace or unknown-conversion estimate is outside its validated range
 - **THEN** configuration validation fails rather than silently disabling the safety contract
 
 ### Requirement: Capacity-deferred operator visibility
@@ -304,3 +334,7 @@ launch and SHALL NOT become a standing authorization.
 #### Scenario: Stuck reservation visible
 - **WHEN** an ambiguous attempt reservation continues to block a shared group
 - **THEN** the operator surface shows the reservation, attempt identity, supporting evidence and safe human-resolution action
+
+#### Scenario: Abandoned task reservation remains visible
+- **WHEN** an operator abandons a task whose active or ambiguous attempt holds a reservation
+- **THEN** abandonment ends task dispatch but does not release the reservation, which remains visible until terminal proof or explicit recorded resolution

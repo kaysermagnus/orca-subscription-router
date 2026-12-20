@@ -56,7 +56,10 @@ Non-goals:
    reservations counted as consumed headroom in each window until worker
    termination. A reservation is released only when evidence proves no
    consumption; otherwise proven termination reconciles it exactly once against
-   actual usage/probe evidence or a conservative reserved estimate. Running,
+   actual usage/probe evidence or a conservative reserved estimate. On a
+   live-probe group, consuming a reservation invalidates cached probes predating
+   termination, and a conservative local deduction is superseded by authoritative
+   post-termination probe evidence or window reset. Running,
    ambiguous or unproven attempts never free headroom, and time alone never
    expires them; terminal zero-usage evidence, authoritative host proof or a
    recorded human resolution is required. Test seams inject fake
@@ -70,12 +73,15 @@ Non-goals:
    probe has its own bounded timeout so a hung provider cannot hold a serialized
    group decision open indefinitely. A structured
    high-confidence exhaustion error creates a durable quota observation for
-   the exact shared group. That observation excludes the group until reset
-   passes or a later authoritative probe demonstrates capacity. This handles
-   the common reality that demand-smoothed capacity can change faster than a
-   probe cadence. A single admission pass may reuse one probe per group/window
-   to avoid probe storms, but not across the freshness boundary. Quarantine
-   lifting evidence must post-date the exhaustion observation. Preview paths
+   the exact shared group. With reset evidence, that observation excludes the
+   group until reset passes and a post-reset authoritative probe demonstrates
+   capacity. Without reset evidence, lifting requires a probe-observed recovery
+   transition or recorded human resolution; one lagging positive probe is not
+   enough. This handles the common reality that demand-smoothed capacity can
+   change faster than a probe cadence. A single admission pass may reuse one
+   probe per group/window to avoid probe storms, but not across the freshness
+   boundary or a consumed reservation's termination. Quarantine lifting evidence
+   must post-date the exhaustion observation. Preview paths
    may read or probe capacity only in memory; they never persist admission,
    quarantine, usage or ledger state.
 
@@ -160,16 +166,18 @@ Non-goals:
     count 1 per task/phase, artifact-settling grace 30 seconds,
     provider-neutral cost inputs and full review scope unless exact coverage
     supports reduction. Validated ranges are freshness 0-120 seconds, probe
-    timeout 1-30 seconds, failover 0-3 and grace 1-300 seconds. Invalid or
-    out-of-range values fail validation rather than silently disabling the
+    timeout 1-30 seconds, failover 0-3, grace 1-300 seconds and
+    unknown-conversion estimates at most 25 percent per window/attempt. Invalid
+    or out-of-range values fail validation rather than silently disabling the
     safety contract.
 
 11. **Operators can see and resolve capacity deferral.** Deferred tasks and
     active/stale reservation blocks expose model, family, provider, group,
     window, reset evidence when known, cost class, rejected alternatives and
     next safe action. Human resolution identifies the attempt/reservation and
-    supporting evidence. Opt-in is per phase or launch rather than a standing
-    authorization.
+    supporting evidence. Abandoning a task ends dispatch without releasing
+    active or ambiguous reservations. Opt-in is per phase or launch rather than
+    a standing authorization.
 
 ## Data and state
 
