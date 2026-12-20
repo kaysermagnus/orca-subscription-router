@@ -1,11 +1,14 @@
 """Launcher contract tests. All Orca calls are fake runners; no live workers."""
 import json
 import os
+import shlex
+import sqlite3
 import subprocess
 import sys
 import tempfile
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -19,40 +22,49 @@ def completed(payload, returncode=0):
 
 
 def catalog_ok(agent, model):
-    return {"method": "fake-catalog", "agent": agent, "model": model}
-
-
-def capabilities_ok():
-    return None
+    verification = {"method": "fake-catalog", "agent": agent, "model": model}
+    if agent == "devin":
+        verification["devin_path"] = "/test/bin/devin"
+    if agent == "antigravity":
+        verification.update(cli_model=model + "-high", cli_label="Fake Model (High)",
+                            effort="high", resolution="test-default-effort",
+                            agy_path="/test/bin/agy")
+    return verification
 
 
 class LaunchCase(unittest.TestCase):
     def setUp(self):
         self.checkout = tempfile.mkdtemp()
+        self.evidence = tempfile.mkdtemp()
+        self.artifact = os.path.join(self.evidence, "att-1.result.json")
+        self.instructions = os.path.join(self.evidence, "att-1.instructions.md")
+        self.pin_evidence = os.path.join(self.evidence, "att-1.pin.json")
         self._old_db = os.environ.get("SUBR_DEVIN_DB")
         os.environ["SUBR_DEVIN_DB"] = os.path.join(self.checkout, "absent-devin.db")
         self.commands = []
+        self._sandbox_patch = patch(
+            "subr.integrations.antigravity_write_sandbox_available", return_value=True)
+        self._sandbox_patch.start()
 
     def tearDown(self):
+        self._sandbox_patch.stop()
         if self._old_db is None:
             os.environ.pop("SUBR_DEVIN_DB", None)
         else:
             os.environ["SUBR_DEVIN_DB"] = self._old_db
+
+    def metadata(self, attempt="att-1"):
+        return {"attempt_id": attempt,
+                "artifact_path": self.artifact.replace("att-1", attempt),
+                "evidence_dir": self.evidence,
+                "instructions_path": self.instructions.replace("att-1", attempt),
+                "pin_evidence_path": self.pin_evidence.replace("att-1", attempt)}
 
     def runner(self, payload, returncode=0):
         def fake(cmd, **kwargs):
             self.commands.append((list(cmd), kwargs))
             return completed(payload, returncode)
         return fake
-
-    def agent_success(self, operation_id="op-1", prompt_outcome="handed-to-terminal"):
-        return {"ok": True, "result": {
-            "outcome": {"kind": "terminal", "handle": "agent-handle-1"},
-            "operationId": operation_id,
-            "worktreeId": "worktree-1",
-            "receipt": {"detail": "launched in existing worktree"},
-            "prompt": {"outcome": prompt_outcome},
-        }}
 
     def terminal_success(self, title="subr-att-1"):
         return {"ok": True, "result": {"terminal": {
@@ -62,30 +74,117 @@ class LaunchCase(unittest.TestCase):
 
 class TestEnforcementMatrix(unittest.TestCase):
     def test_matrix_is_fail_closed_and_artifact_compatible(self):
-        for agent in ("devin", "antigravity"):
-            self.assertTrue(integrations.launch_supported(agent))
-            self.assertEqual(integrations.readonly_mode(agent), integrations.SUPERVISED)
-            evidence = integrations.readonly_enforcement_evidence(agent)
-            self.assertEqual(evidence["enforcement_flags"], [])
-            self.assertEqual(evidence["fingerprint"], "required")
-            self.assertTrue(evidence["supervised_flags"])
+        with patch("subr.integrations.antigravity_write_sandbox_available", return_value=True):
+            self.assertEqual(integrations.readonly_mode("devin"), integrations.SUPERVISED)
+            self.assertEqual(integrations.readonly_mode("antigravity"), integrations.ENFORCED)
+            agy = integrations.readonly_enforcement_evidence("antigravity")
+        flags = "\n".join(agy["enforcement_flags"])
+        self.assertIn("write_file(<checkout>)", flags)
+        self.assertIn("command(*)", flags)
+        self.assertIn("mcp(*)", flags)
+        self.assertIn("write_file(<result-artifact>)", "\n".join(agy["enforcement_flags"]))
+        self.assertIn("sandbox-exec", flags)
+        self.assertEqual(agy["fingerprint"], "required")
+        devin = integrations.readonly_enforcement_evidence("devin")
+        self.assertEqual(devin["enforcement_flags"], [])
+        self.assertTrue(devin["supervised_flags"])
         for agent in ("claude", "codex", "copilot", "unknown"):
             self.assertFalse(integrations.launch_supported(agent))
             self.assertEqual(integrations.readonly_mode(agent), integrations.UNSUPPORTED)
 
+    def test_antigravity_enforcement_requires_a_verified_os_write_sandbox(self):
+        with patch("subr.integrations.antigravity_write_sandbox_available", return_value=False):
+            self.assertEqual(integrations.readonly_mode("antigravity"), integrations.SUPERVISED)
+            evidence = integrations.readonly_enforcement_evidence("antigravity")
+        self.assertEqual(evidence["mode"], integrations.SUPERVISED)
+        self.assertTrue(evidence["supervised_flags"])
+
     def test_matrix_documentation_names_receipt_recovery(self):
         text = integrations.matrix_markdown()
-        self.assertIn("--retry-launch", text)
         self.assertIn("terminal title", text)
+        self.assertIn("write_file(<checkout>)", text)
+        self.assertIn("stream-json init", text)
         self.assertIn("none verified; fingerprint mandatory", text)
+
+
+class TestModelPinResolution(unittest.TestCase):
+    def orca_catalog(self, models):
+        return {"result": {"origin": "test", "fetchedAt": "now", "models": models}}
+
+    def agy_models(self):
+        return {
+            "gemini-4-neon-high": "Gemini Neon (High)",
+            "gemini-4-neon-medium": "Gemini Neon (Medium)",
+            "gemini-4-neon-low": "Gemini Neon (Low)",
+            "claude-opus-5-5-high": "Claude Opus 5.5 (High)",
+            "gemini-pro-orchestrator": "Orchestrator (Carbon)",
+        }
+
+    def test_base_orca_model_resolves_to_exact_declared_agy_slug(self):
+        entry = {"id": "gemini-4-neon", "label": "Gemini Neon", "defaultEffort": "high",
+                 "efforts": [{"value": "low"}, {"value": "medium"}, {"value": "high"}]}
+        with patch("subr.launch.providers.probe", return_value=self.orca_catalog([entry])), \
+             patch("subr.launch.antigravity_cli_models", return_value=self.agy_models()):
+            verification = launchmod.verify_model_pin("antigravity", "gemini-4-neon")
+        self.assertEqual(verification["model"], "gemini-4-neon")
+        self.assertEqual(verification["cli_model"], "gemini-4-neon-high")
+        self.assertEqual(verification["effort"], "high")
+        self.assertEqual(verification["resolution"], "provider-default-effort")
+
+    def test_provider_declared_effort_wins_over_contextual_default(self):
+        entry = {"id": "gemini-4-neon", "label": "Gemini Neon",
+                 "defaultEffort": "low", "declaredDefaultEffort": "medium",
+                 "efforts": [{"value": "low"}, {"value": "medium"}, {"value": "high"}]}
+        with patch("subr.launch.providers.probe", return_value=self.orca_catalog([entry])), \
+             patch("subr.launch.antigravity_cli_models", return_value=self.agy_models()):
+            verification = launchmod.verify_model_pin("antigravity", "gemini-4-neon")
+        self.assertEqual(verification["cli_model"], "gemini-4-neon-medium")
+        self.assertEqual(verification["resolution"], "provider-default-effort")
+
+    def test_missing_declared_default_uses_deterministic_high_effort(self):
+        entry = {"id": "claude-opus-5-5", "label": "Claude Opus 5.5", "defaultEffort": None,
+                 "efforts": [{"value": "low"}, {"value": "medium"}, {"value": "high"}]}
+        with patch("subr.launch.providers.probe", return_value=self.orca_catalog([entry])), \
+             patch("subr.launch.antigravity_cli_models", return_value=self.agy_models()):
+            verification = launchmod.verify_model_pin("antigravity", "claude-opus-5-5")
+        self.assertEqual(verification["cli_model"], "claude-opus-5-5-high")
+        self.assertEqual(verification["resolution"], "subr-default-high-effort")
+
+    def test_exact_orchestrator_slug_is_used_without_inventing_an_effort(self):
+        entry = {"id": "gemini-pro-orchestrator", "label": "Orchestrator (Carbon)", "efforts": []}
+        with patch("subr.launch.providers.probe", return_value=self.orca_catalog([entry])), \
+             patch("subr.launch.antigravity_cli_models", return_value=self.agy_models()):
+            verification = launchmod.verify_model_pin("antigravity", "gemini-pro-orchestrator")
+        self.assertEqual(verification["cli_model"], "gemini-pro-orchestrator")
+        self.assertEqual(verification["resolution"], "exact-cli-slug")
+
+    def test_no_exact_agy_slug_fails_closed(self):
+        entry = {"id": "gemini-4-neon", "label": "Gemini Neon", "defaultEffort": "xhigh",
+                 "efforts": [{"value": "xhigh"}]}
+        with patch("subr.launch.providers.probe", return_value=self.orca_catalog([entry])), \
+             patch("subr.launch.antigravity_cli_models", return_value=self.agy_models()):
+            with self.assertRaises(launchmod.PinVerificationError):
+                launchmod.verify_model_pin("antigravity", "gemini-4-neon")
+
+    def test_agy_catalog_requires_the_enforced_launch_capability_flags(self):
+        def fake_run(cmd, **kwargs):
+            if cmd[:2] == ["/test/bin/agy", "--help"]:
+                return subprocess.CompletedProcess(cmd, 0, stdout="--settings\n--print\nstream-json\n", stderr="")
+            return subprocess.CompletedProcess(cmd, 0, stdout="slug\tLabel\n", stderr="")
+        with patch("subr.launch.antigravity_executable", return_value="/test/bin/agy"), \
+             patch("subr.launch.subprocess.run", side_effect=fake_run):
+            with self.assertRaises(launchmod.PinVerificationError) as cm:
+                launchmod.antigravity_cli_models()
+        self.assertIn("--no-server", str(cm.exception))
 
 
 class TestLauncherReceipts(LaunchCase):
     def test_devin_launch_pins_exact_cli_model_and_focuses_supervised_terminal(self):
         receipt = launchmod.orca_launcher(
             "devin", "swe-2-1-high", "inspect the diff", self.checkout,
-            attempt_id="att-1", read_only=True, supervised=True,
-            catalog_verifier=catalog_ok, runner=self.runner(self.terminal_success()))
+            read_only=True, supervised=True,
+            catalog_verifier=catalog_ok, runner=self.runner(self.terminal_success()),
+            **self.metadata())
         cmd, kwargs = self.commands[0]
         self.assertEqual(cmd[:3], ["orca", "terminal", "create"])
         self.assertIn("--json", cmd)
@@ -94,70 +193,159 @@ class TestLauncherReceipts(LaunchCase):
         self.assertIn("--title", cmd)
         self.assertEqual(kwargs.get("cwd"), self.checkout)
         shell_command = cmd[cmd.index("--command") + 1]
-        self.assertIn("devin --model swe-2-1-high", shell_command)
+        self.assertIn("/test/bin/devin --model swe-2-1-high", shell_command)
         self.assertIn("--permission-mode normal", shell_command)
         self.assertEqual(receipt["handle"], "term-1")
         self.assertEqual(receipt["model_verification"]["model"], "swe-2-1-high")
+        self.assertEqual(receipt["runtime_pin"]["method"], "devin-session-db")
+        self.assertEqual(receipt["runtime_pin"]["pin"], "swe-2-1-high")
         self.assertEqual(receipt["recovery"]["kind"], "terminal-title")
+        with open(self.pin_evidence) as f:
+            pin = json.load(f)
+        self.assertEqual(pin["verification"]["model"], "swe-2-1-high")
 
-    def test_antigravity_launch_records_handle_operation_and_prompt_delivery(self):
+    def test_terminal_receipt_without_checkout_binding_is_ambiguous(self):
+        payload = {"ok": True, "result": {"terminal": {
+            "handle": "term-unbound", "title": "subr-att-1", "worktreePath": "",
+        }}}
+        with self.assertRaises(launchmod.AmbiguousLaunch):
+            launchmod.orca_launcher(
+                "devin", "swe-2-1-high", "inspect the diff", self.checkout,
+                catalog_verifier=catalog_ok, runner=self.runner(payload), **self.metadata())
+
+    def test_antigravity_launch_uses_direct_headless_cli_and_write_boundary(self):
         receipt = launchmod.orca_launcher(
             "antigravity", "gemini-4-neon", "review this", self.checkout,
-            attempt_id="att-2", catalog_verifier=catalog_ok,
-            capability_verifier=capabilities_ok,
-            runner=self.runner(self.agent_success(operation_id="op-42")))
+            read_only=True, catalog_verifier=catalog_ok,
+            runner=self.runner(self.terminal_success("subr-att-2")),
+            **self.metadata("att-2"))
+        cmd, kwargs = self.commands[0]
+        self.assertEqual(cmd[:3], ["orca", "terminal", "create"])
+        self.assertNotIn("--focus", cmd)
+        self.assertEqual(kwargs.get("cwd"), self.checkout)
+        shell_command = cmd[cmd.index("--command") + 1]
+        parts = shlex.split(shell_command)
+        self.assertEqual(parts[:2], ["/usr/bin/sandbox-exec", "-f"])
+        profile_path = parts[2]
+        self.assertEqual(parts[3], "/test/bin/agy")
+        self.assertIn("--no-server", parts)
+        self.assertEqual(parts[parts.index("--model") + 1], "gemini-4-neon-high")
+        self.assertEqual(parts[parts.index("--output-format") + 1], "stream-json")
+        self.assertIn("--print=review this", parts)
+        settings_path = parts[parts.index("--settings") + 1]
+        with open(profile_path) as f:
+            profile = f.read()
+        self.assertIn("(deny file-write*", profile)
+        self.assertIn(f'(subpath "{os.path.realpath(self.checkout)}")', profile)
+        self.assertTrue(settings_path.endswith("att-2.agy-settings.json"))
+        stream_path = receipt["runtime_pin"]["stream_log"]
+        stderr_path = receipt["runtime_pin"]["stderr_log"]
+        for protected in (stream_path, stderr_path, settings_path,
+                          self.instructions.replace("att-1", "att-2"),
+                          self.pin_evidence.replace("att-1", "att-2"), profile_path):
+            self.assertIn(f'(literal "{os.path.realpath(protected)}")', profile)
+        self.assertNotIn(f'(literal "{os.path.realpath(self.artifact.replace("att-1", "att-2"))}")', profile)
+        self.assertIn(">", parts)
+        self.assertEqual(parts[parts.index(">") + 1], stream_path)
+        self.assertEqual(parts[-1], stderr_path)
+
+        with open(settings_path) as f:
+            settings = json.load(f)
+        self.assertEqual(settings["agentMode"], "auto")
+        self.assertTrue(settings["enableTerminalSandbox"])
+        allow = settings["permissions"]["allow"]
+        deny = settings["permissions"]["deny"]
+        artifact = self.artifact.replace("att-1", "att-2")
+        self.assertIn(f"write_file({os.path.realpath(artifact)})", allow)
+        self.assertIn(f"write_file({os.path.realpath(self.checkout)})", deny)
+        self.assertIn("command(*)", deny)
+        self.assertIn("mcp(*)", deny)
+        self.assertIn(f"write_file({os.path.realpath(stream_path)})", deny)
+        self.assertIn(f"write_file({os.path.realpath(stderr_path)})", deny)
+        self.assertEqual(receipt["handle"], "term-1")
+        self.assertEqual(receipt["runtime_pin"]["status"], "pending")
+        self.assertEqual(receipt["runtime_pin"]["pin"], "gemini-4-neon-high")
+        self.assertEqual(receipt["model_verification"]["cli_model"], "gemini-4-neon-high")
+        self.assertEqual(receipt["recovery"]["kind"], "terminal-title")
+        self.assertEqual(receipt["recovery"]["runtime_pin"]["stream_log"], stream_path)
+
+        pin_path = self.pin_evidence.replace("att-1", "att-2")
+        with open(pin_path) as f:
+            pin = json.load(f)
+        self.assertEqual(pin["verification"]["cli_model"], "gemini-4-neon-high")
+
+    def test_mutable_antigravity_does_not_deny_checkout_or_commands(self):
+        launchmod.orca_launcher(
+            "antigravity", "gemini-4-neon", "implement this", self.checkout,
+            read_only=False, catalog_verifier=catalog_ok,
+            runner=self.runner(self.terminal_success()), **self.metadata())
         cmd, _ = self.commands[0]
-        self.assertEqual(cmd[:4], ["orca", "agent", "launch", "--agent"])
-        self.assertEqual(cmd[cmd.index("--model") + 1], "gemini-4-neon")
-        self.assertIn("--json", cmd)
-        self.assertEqual(receipt["handle"], "agent-handle-1")
-        self.assertEqual(receipt["operationId"], "op-42")
-        self.assertEqual(receipt["prompt"]["outcome"], "handed-to-terminal")
-        self.assertEqual(receipt["recovery"]["operationId"], "op-42")
+        parts = shlex.split(cmd[cmd.index("--command") + 1])
+        settings_path = parts[parts.index("--settings") + 1]
+        with open(settings_path) as f:
+            settings = json.load(f)
+        deny = settings["permissions"]["deny"]
+        self.assertNotIn(f"write_file({os.path.realpath(self.checkout)})", deny)
+        self.assertNotIn("command(*)", deny)
+        self.assertNotIn("mcp(*)", deny)
 
-    def test_unknown_agent_launch_error_preserves_operation_id_for_replay(self):
-        payload = {"ok": False, "error": {
-            "code": "agent_session_operation_unknown",
-            "message": "the launch outcome was lost",
-            "data": {"launchOutcome": "unknown", "retrySafe": True,
-                     "operationId": "op-lost"},
-        }}
-        with self.assertRaises(launchmod.AmbiguousLaunch) as cm:
-            launchmod.orca_launcher(
-                "antigravity", "gemini-4-neon", "do work", self.checkout,
-                catalog_verifier=catalog_ok, capability_verifier=capabilities_ok,
-                runner=self.runner(payload, returncode=1))
-        self.assertEqual(cm.exception.recovery["operationId"], "op-lost")
-        self.assertEqual(cm.exception.recovery["kind"], "orca-agent-retry")
+    def test_unattended_readonly_requires_os_write_sandbox(self):
+        with patch("subr.integrations.antigravity_write_sandbox_available", return_value=False):
+            with self.assertRaises(launchmod.UnsupportedIntegration):
+                launchmod.orca_launcher(
+                    "antigravity", "gemini-4-neon", "review this", self.checkout,
+                    read_only=True, supervised=False, catalog_verifier=catalog_ok,
+                    runner=self.runner(self.terminal_success()), **self.metadata())
+        self.assertEqual(self.commands, [])
 
-    def test_pre_effect_error_is_definite_not_ambiguous(self):
-        payload = {"ok": False, "error": {
-            "code": "invalid_argument", "message": "bad model",
-            "data": {"effectsApplied": False},
-        }}
-        with self.assertRaises(launchmod.LaunchError):
+    def test_supervised_readonly_may_launch_without_os_write_sandbox(self):
+        with patch("subr.integrations.antigravity_write_sandbox_available", return_value=False):
             launchmod.orca_launcher(
-                "antigravity", "bad-model", "do work", self.checkout,
-                catalog_verifier=catalog_ok, capability_verifier=capabilities_ok,
-                runner=self.runner(payload, returncode=1))
+                "antigravity", "gemini-4-neon", "review this", self.checkout,
+                read_only=True, supervised=True, catalog_verifier=catalog_ok,
+                runner=self.runner(self.terminal_success()), **self.metadata())
+        cmd, _ = self.commands[0]
+        self.assertIn("--focus", cmd)
+        parts = shlex.split(cmd[cmd.index("--command") + 1])
+        self.assertEqual(parts[0], "/test/bin/agy")
 
-    def test_unconfirmed_prompt_delivery_is_ambiguous(self):
-        payload = self.agent_success(operation_id="op-unconfirmed", prompt_outcome="unconfirmed")
-        with self.assertRaises(launchmod.AmbiguousLaunch) as cm:
+    def test_permission_pattern_characters_in_paths_fail_closed(self):
+        wildcard_checkout = os.path.join(self.checkout, "wild*checkout")
+        os.makedirs(wildcard_checkout)
+        with self.assertRaises(launchmod.UnsupportedIntegration):
             launchmod.orca_launcher(
-                "antigravity", "gemini-4-neon", "do work", self.checkout,
-                catalog_verifier=catalog_ok, capability_verifier=capabilities_ok,
-                runner=self.runner(payload))
-        self.assertEqual(cm.exception.recovery["operationId"], "op-unconfirmed")
+                "antigravity", "gemini-4-neon", "review this", wildcard_checkout,
+                read_only=True, catalog_verifier=catalog_ok,
+                runner=self.runner(self.terminal_success()), **self.metadata())
+        self.assertEqual(self.commands, [])
 
-    def test_receipt_model_echo_mismatch_is_hard_failure(self):
-        payload = self.agent_success()
-        payload["result"]["model"] = "wrong-model"
-        with self.assertRaises(launchmod.PinMismatchError):
+        for suffix in ("space", "unicode"):
+            evidence_dir = os.path.join(self.evidence, suffix)
+            os.makedirs(evidence_dir)
+            filename = "att space.result.json" if suffix == "space" else "att-ü.result.json"
+            metadata = {
+                "artifact_path": os.path.join(evidence_dir, filename),
+                "evidence_dir": evidence_dir,
+                "instructions_path": os.path.join(evidence_dir, "att-1.instructions.md"),
+                "pin_evidence_path": os.path.join(evidence_dir, "att-1.pin.json"),
+            }
+            with self.assertRaises(launchmod.UnsupportedIntegration, msg=suffix):
+                launchmod.orca_launcher(
+                    "antigravity", "gemini-4-neon", "review this", self.checkout,
+                    read_only=True, catalog_verifier=catalog_ok,
+                    runner=self.runner(self.terminal_success()), **metadata)
+
+    def test_readonly_artifact_inside_checkout_is_not_enforceable(self):
+        inside = os.path.join(self.checkout, "att-1.result.json")
+        with self.assertRaises(launchmod.UnsupportedIntegration):
             launchmod.orca_launcher(
-                "antigravity", "gemini-4-neon", "do work", self.checkout,
-                catalog_verifier=catalog_ok, capability_verifier=capabilities_ok,
-                runner=self.runner(payload))
+                "antigravity", "gemini-4-neon", "review this", self.checkout,
+                read_only=True, catalog_verifier=catalog_ok,
+                runner=self.runner(self.terminal_success()),
+                attempt_id="att-1", artifact_path=inside,
+                evidence_dir=self.evidence, instructions_path=self.instructions,
+                pin_evidence_path=self.pin_evidence)
+        self.assertEqual(self.commands, [])
 
     def test_timeout_is_ambiguous_and_does_not_retry_inside_launcher(self):
         def timeout_runner(cmd, **kwargs):
@@ -166,31 +354,137 @@ class TestLauncherReceipts(LaunchCase):
         with self.assertRaises(launchmod.AmbiguousLaunch):
             launchmod.orca_launcher(
                 "antigravity", "gemini-4-neon", "do work", self.checkout,
-                catalog_verifier=catalog_ok, capability_verifier=capabilities_ok,
-                runner=timeout_runner)
+                catalog_verifier=catalog_ok, runner=timeout_runner, **self.metadata())
         self.assertEqual(len(self.commands), 1)
+        self.assertTrue(os.path.exists(self.pin_evidence))
+
+
+class TestRuntimePinAudit(LaunchCase):
+    def runtime(self, stream_path, status="pending"):
+        return {"method": "agy-stream-json-init", "status": status,
+                "pin": "gemini-4-neon-high", "stream_log": stream_path}
+
+    def write_stream(self, events):
+        path = os.path.join(self.evidence, "stream.jsonl")
+        with open(path, "w") as f:
+            for event in events:
+                f.write(json.dumps(event) + "\n")
+        return path
+
+    def init_event(self, model="gemini-4-neon-high", cwd=None):
+        return {"event": "init", "conversation_id": "conv-1",
+                "init": {"cwd": cwd or self.checkout, "model": model,
+                         "permission_mode": "request-review", "tools": []}}
+
+    def test_stream_init_verifies_exact_cli_model_and_checkout(self):
+        path = self.write_stream([self.init_event(),
+                                  {"event": "result", "result": {"status": "SUCCESS"}}])
+        audit = launchmod.audit_runtime_pin(
+            "antigravity", "gemini-4-neon", "prompt", self.checkout,
+            self.runtime(path), expected_pin="gemini-4-neon-high")
+        self.assertEqual(audit["status"], "verified")
+        self.assertEqual(audit["observed_model"], "gemini-4-neon-high")
+        self.assertEqual(audit["conversation_id"], "conv-1")
+
+    def test_stream_init_model_mismatch_is_hard_failure(self):
+        path = self.write_stream([self.init_event(model="gemini-4-neon-low")])
+        with self.assertRaises(launchmod.PinMismatchError):
+            launchmod.audit_runtime_pin(
+                "antigravity", "gemini-4-neon", "prompt", self.checkout,
+                self.runtime(path), expected_pin="gemini-4-neon-high")
+
+    def test_missing_stream_is_pending_not_acceptance(self):
+        audit = launchmod.audit_runtime_pin(
+            "antigravity", "gemini-4-neon", "prompt", self.checkout,
+            self.runtime(os.path.join(self.evidence, "absent.jsonl")),
+            expected_pin="gemini-4-neon-high")
+        self.assertEqual(audit["status"], "pending")
+
+    def test_terminal_error_before_init_is_unsupported_completion_evidence(self):
+        path = self.write_stream([{"event": "result", "result": {
+            "status": "ERROR", "error": "invalid model selection"}}])
+        audit = launchmod.audit_runtime_pin(
+            "antigravity", "gemini-4-neon", "prompt", self.checkout,
+            self.runtime(path), expected_pin="gemini-4-neon-high")
+        self.assertEqual(audit["status"], "unsupported")
+        self.assertIn("before init", audit["reason"])
+
+    def test_coordinator_recorded_verified_evidence_is_reused(self):
+        runtime = self.runtime("missing", status="verified")
+        runtime["observed_model"] = "gemini-4-neon-high"
+        runtime["cwd"] = self.checkout
+        audit = launchmod.audit_runtime_pin(
+            "antigravity", "gemini-4-neon", "prompt", self.checkout,
+            runtime, expected_pin="gemini-4-neon-high")
+        self.assertEqual(audit["status"], "verified")
+        self.assertIs(audit, runtime)
+
+    def test_verified_stream_evidence_from_wrong_checkout_is_mismatch(self):
+        runtime = self.runtime("missing", status="verified")
+        runtime["observed_model"] = "gemini-4-neon-high"
+        runtime["cwd"] = "/elsewhere"
+        with self.assertRaises(launchmod.PinMismatchError):
+            launchmod.audit_runtime_pin(
+                "antigravity", "gemini-4-neon", "prompt", self.checkout,
+                runtime, expected_pin="gemini-4-neon-high")
+
+    def test_incomplete_verified_stream_evidence_is_not_trusted(self):
+        runtime = {"method": "agy-stream-json-init", "status": "verified",
+                   "pin": "gemini-4-neon-high", "observed_model": "gemini-4-neon-high"}
+        audit = launchmod.audit_runtime_pin(
+            "antigravity", "gemini-4-neon", "prompt", self.checkout,
+            runtime, expected_pin="gemini-4-neon-high")
+        self.assertNotEqual(audit["status"], "verified")
+
+    def test_incomplete_verified_devin_evidence_is_not_trusted(self):
+        runtime = {"method": "devin-session-db", "status": "verified",
+                   "pin": "swe-2-1-high", "observed_model": "swe-2-1-high"}
+        audit = launchmod.audit_runtime_pin(
+            "devin", "swe-2-1-high", "the exact prompt", self.checkout,
+            runtime, expected_pin="swe-2-1-high")
+        self.assertNotEqual(audit["status"], "verified")
+
+    def write_devin_db(self, model="swe-2-1-high", workdir=None):
+        path = os.path.join(self.evidence, "sessions.db")
+        db = sqlite3.connect(path)
+        db.execute("CREATE TABLE sessions(id TEXT, model TEXT, agent_mode TEXT, working_directory TEXT)")
+        db.execute("CREATE TABLE prompt_history(content TEXT, timestamp INTEGER, session_id TEXT, is_shell INTEGER)")
+        db.execute("INSERT INTO sessions VALUES (?,?,?,?)",
+                   ("sess-1", model, "normal", self.checkout if workdir is None else workdir))
+        db.execute("INSERT INTO prompt_history VALUES (?,?,?,?)",
+                   ("the exact prompt", 100, "sess-1", 0))
+        db.commit()
+        db.close()
+        return path
+
+    def test_devin_session_database_verifies_exact_model(self):
+        os.environ["SUBR_DEVIN_DB"] = self.write_devin_db()
+        audit = launchmod.audit_runtime_pin(
+            "devin", "swe-2-1-high", "the exact prompt", self.checkout,
+            {"method": "devin-session-db", "status": "pending", "pin": "swe-2-1-high"},
+            expected_pin="swe-2-1-high")
+        self.assertEqual(audit["status"], "verified")
+        self.assertEqual(audit["session_id"], "sess-1")
+
+    def test_devin_session_database_model_mismatch_is_hard_failure(self):
+        os.environ["SUBR_DEVIN_DB"] = self.write_devin_db(model="swe-2-1-max")
+        with self.assertRaises(launchmod.PinMismatchError):
+            launchmod.audit_runtime_pin(
+                "devin", "swe-2-1-high", "the exact prompt", self.checkout,
+                {"method": "devin-session-db", "status": "pending", "pin": "swe-2-1-high"},
+                expected_pin="swe-2-1-high")
+
+    def test_devin_session_without_checkout_binding_is_not_accepted(self):
+        os.environ["SUBR_DEVIN_DB"] = self.write_devin_db(workdir="")
+        audit = launchmod.audit_runtime_pin(
+            "devin", "swe-2-1-high", "the exact prompt", self.checkout,
+            {"method": "devin-session-db", "status": "pending", "pin": "swe-2-1-high"},
+            expected_pin="swe-2-1-high")
+        self.assertEqual(audit["status"], "pending")
+        self.assertNotEqual(audit.get("observed_model"), "swe-2-1-high")
 
 
 class TestRecovery(LaunchCase):
-    def test_agent_replay_reissues_exact_command_with_operation_id(self):
-        base = ["orca", "agent", "launch", "--agent", "antigravity", "--model", "gemini-4-neon",
-                "--prompt", "do work", "--json"]
-        recovery = {"kind": "orca-agent-retry", "command": base, "operationId": "op-42"}
-        receipt = launchmod.orca_recovery(recovery, self.checkout,
-                                          runner=self.runner(self.agent_success("op-42")))
-        cmd, kwargs = self.commands[0]
-        self.assertEqual(cmd[:-2], base)
-        self.assertEqual(cmd[-2:], ["--retry-launch", "op-42"])
-        self.assertEqual(kwargs.get("cwd"), self.checkout)
-        self.assertEqual(receipt["operationId"], "op-42")
-
-    def test_agent_replay_without_operation_id_refuses_duplicate_launch(self):
-        recovery = {"kind": "orca-agent-retry",
-                    "command": ["orca", "agent", "launch", "--prompt", "x"]}
-        with self.assertRaises(launchmod.AmbiguousLaunch):
-            launchmod.orca_recovery(recovery, self.checkout, runner=self.runner({}))
-        self.assertEqual(self.commands, [])
-
     def test_terminal_title_reconciliation_recovers_unique_handle(self):
         payload = {"ok": True, "result": {"terminals": [
             {"handle": "wrong-checkout", "title": "subr-att-9", "worktreePath": "/elsewhere"},
@@ -202,6 +496,28 @@ class TestRecovery(LaunchCase):
         self.assertEqual(cmd[:3], ["orca", "terminal", "list"])
         self.assertEqual(receipt["handle"], "term-9")
         self.assertTrue(receipt["recovered"])
+
+    def test_terminal_recovery_preserves_pin_and_runtime_evidence(self):
+        payload = {"ok": True, "result": {"terminals": [
+            {"handle": "term-9", "title": "subr-att-9", "worktreePath": self.checkout},
+        ]}}
+        runtime = {"method": "agy-stream-json-init", "status": "pending",
+                   "pin": "gemini-4-neon-high", "stream_log": "/tmp/stream"}
+        verification = {"method": "fake-catalog", "model": "gemini-4-neon",
+                        "cli_model": "gemini-4-neon-high"}
+        recovery = {"kind": "terminal-title", "title": "subr-att-9",
+                    "runtime_pin": runtime, "model_verification": verification}
+        receipt = launchmod.orca_recovery(recovery, self.checkout, runner=self.runner(payload))
+        self.assertEqual(receipt["runtime_pin"], runtime)
+        self.assertEqual(receipt["model_verification"], verification)
+
+    def test_terminal_without_checkout_binding_is_not_accepted(self):
+        payload = {"ok": True, "result": {"terminals": [
+            {"handle": "term-unbound", "title": "subr-att-9", "worktreePath": ""},
+        ]}}
+        with self.assertRaises(launchmod.AmbiguousLaunch):
+            launchmod.orca_recovery({"kind": "terminal-title", "title": "subr-att-9"},
+                                    self.checkout, runner=self.runner(payload))
 
     def test_terminal_title_conflict_or_absence_remains_ambiguous(self):
         for terminals in ([], [

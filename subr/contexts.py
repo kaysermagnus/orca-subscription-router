@@ -5,9 +5,11 @@ Token counting is a conservative chars-per-token estimate (no tokenizer in the
 standard library); fingerprints come from git state, never file mtimes.
 """
 
+import difflib
 import hashlib
 import json
 import os
+import stat
 import subprocess
 
 CHARS_PER_TOKEN = 4  # conservative for code+prose; overestimates tokens slightly
@@ -37,7 +39,7 @@ def _ephemeral(relpath):
 
 def checkpoint(path):
     """Fingerprint of a checkout: HEAD + staged/unstaged diff hashes + untracked
-    non-ignored, non-ephemeral file contents. Returns dict."""
+    non-ignored, non-ephemeral file contents, modes and symlink targets."""
     head = _git(path, "rev-parse", "HEAD").strip()
     unstaged = _git(path, "diff")
     staged = _git(path, "diff", "--cached")
@@ -48,14 +50,22 @@ def checkpoint(path):
             if _ephemeral(rel):
                 continue
             full = os.path.join(path, rel)
-            if not os.path.isfile(full):
-                continue
             try:
-                with open(full, "rb") as f:
-                    content = f.read()
-            except OSError:
-                continue
-            untracked.append((rel, hashlib.sha256(content).hexdigest()))
+                info = os.lstat(full)
+                if stat.S_ISLNK(info.st_mode):
+                    content = os.readlink(full).encode(errors="surrogateescape")
+                    kind = "symlink"
+                elif stat.S_ISREG(info.st_mode):
+                    with open(full, "rb") as f:
+                        content = f.read()
+                    kind = "file"
+                else:
+                    content = b""
+                    kind = "special"
+            except OSError as exc:
+                raise RuntimeError(f"untracked checkout entry changed while fingerprinting: {rel}") from exc
+            digest = hashlib.sha256(content).hexdigest()
+            untracked.append((rel, digest, stat.S_IMODE(info.st_mode), kind))
     untracked.sort()
     h = hashlib.sha256()
     h.update(head.encode())
@@ -63,14 +73,15 @@ def checkpoint(path):
     h.update(hashlib.sha256(staged.encode()).hexdigest().encode())
     h.update(b"\x00unstaged\x00")
     h.update(hashlib.sha256(unstaged.encode()).hexdigest().encode())
-    for rel, digest in untracked:
-        h.update(b"\x00file\x00" + rel.encode() + digest.encode())
+    for rel, digest, mode, kind in untracked:
+        h.update(b"\x00file\x00" + rel.encode() + digest.encode() +
+                 str(mode).encode() + kind.encode())
     return {
         "head": head,
         "fingerprint": h.hexdigest(),
         "staged_changes": bool(staged.strip()),
         "unstaged_changes": bool(unstaged.strip()),
-        "untracked": [rel for rel, _ in untracked],
+        "untracked": [rel for rel, _, _, _ in untracked],
     }
 
 
@@ -85,6 +96,42 @@ def verify_checkpoint(path, expected):
     if current["fingerprint"] != expected.get("fingerprint"):
         return False, "working tree differs from checkpoint"
     return True, "checkpoint matches"
+
+
+def checkout_diff(path):
+    """Coordinator-computed review diff: tracked changes plus untracked files.
+
+    Review workers do not need shell access to reconstruct the diff. Binary or
+    non-UTF8 content is lossily marked rather than trusted as clean.
+    """
+    out = subprocess.run(["git", "-C", path, "diff", "--find-renames", "HEAD", "--"],
+                         capture_output=True, timeout=30)
+    if out.returncode != 0:
+        raise RuntimeError(f"git diff failed: {out.stderr.decode(errors='replace')[:200]}")
+    pieces = [out.stdout.decode(errors="replace")]
+    for line in _git(path, "status", "--porcelain", "--untracked-files=all").splitlines():
+        if not line.startswith("?? "):
+            continue
+        rel = line[3:].strip()
+        if _ephemeral(rel):
+            continue
+        full = os.path.join(path, rel)
+        if not os.path.isfile(full):
+            continue
+        try:
+            with open(full, "rb") as f:
+                content = f.read()
+        except OSError:
+            continue
+        text = content.decode(errors="replace")
+        lines = text.splitlines(keepends=True)
+        if lines:
+            pieces.append("".join(difflib.unified_diff(
+                [], lines, fromfile="/dev/null", tofile="b/" + rel)))
+        else:
+            pieces.append(f"diff --git a/dev/null b/{rel}\nnew file\n(empty file)\n")
+    diff = "\n".join(piece for piece in pieces if piece.strip())
+    return diff or "(no diff: checkout matches HEAD)"
 
 
 # --- briefs ---------------------------------------------------------------------

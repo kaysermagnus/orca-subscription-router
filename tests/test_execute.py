@@ -1,11 +1,13 @@
 """State machine tests for supervised execution. Fake launchers only —
 these tests never launch a real agent."""
+import hashlib
 import json
 import os
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -14,7 +16,7 @@ from subr import inventory as invmod
 from subr import launch as launchmod
 from subr import policy as P
 from subr import taskstore as TS
-from tests.test_plan import full_inventory
+from tests.test_plan import frontier, full_inventory
 
 
 def supervised_run(db, task_text, checkout, inventory, pol, launcher):
@@ -39,6 +41,30 @@ def git_repo():
     return path
 
 
+def fake_verified_receipt(agent, model, handle, checkout=None, evidence_dir=None, attempt=None):
+    """Launcher-seam attestation shaped like the real coordinator receipt."""
+    verification = {"method": "fake-catalog", "model": model}
+    pin = model
+    if agent == "antigravity":
+        pin = model if model.startswith("gemini-pro-orchestrator") else model + "-high"
+        verification["cli_model"] = pin
+        stream = os.path.join(evidence_dir or "/fake-evidence",
+                              f"{attempt or 'fake'}.agy-stream.jsonl")
+        runtime = {"method": "agy-stream-json-init", "status": "verified",
+                   "pin": pin, "observed_model": pin, "stream_log": stream,
+                   "cwd": checkout or "/fake-checkout", "conversation_id": "fake-conversation"}
+    else:
+        runtime = {"method": "devin-session-db", "status": "verified",
+                   "pin": pin, "observed_model": pin, "session_id": "fake-session",
+                   "timestamp": 1}
+    return {
+        "format": "fake",
+        "handle": handle,
+        "model_verification": verification,
+        "runtime_pin": runtime,
+    }
+
+
 class ExecCase(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp()
@@ -49,17 +75,35 @@ class ExecCase(unittest.TestCase):
         self.inv = full_inventory()
         self.pol = P.load_policy({"orchestration": {}})
         self.launched = []
+        self._sandbox_patch = patch(
+            "subr.integrations.antigravity_write_sandbox_available", return_value=True)
+        self._sandbox_patch.start()
 
     def tearDown(self):
+        self._sandbox_patch.stop()
         self.db.close()
         if self._old is None:
             os.environ.pop("SUBR_HOME", None)
         else:
             os.environ["SUBR_HOME"] = self._old
 
-    def launcher(self, agent, model, prompt, cwd):
-        self.launched.append({"agent": agent, "model": model, "prompt": prompt})
-        return f"receipt-{len(self.launched)}"
+    def launcher(self, agent, model, prompt, cwd, **kwargs):
+        self.launched.append({"agent": agent, "model": model, "prompt": prompt,
+                              "metadata": kwargs})
+        pin_path = kwargs.get("pin_evidence_path")
+        if pin_path:
+            verification = {"method": "fake-catalog", "model": model}
+            if agent == "antigravity":
+                verification["cli_model"] = (model if model.startswith("gemini-pro-orchestrator")
+                                             else model + "-high")
+            os.makedirs(os.path.dirname(pin_path), exist_ok=True)
+            with open(pin_path, "x") as f:
+                json.dump({"schema": 1, "agent": agent, "model": model,
+                           "prompt_sha256": hashlib.sha256(prompt.encode()).hexdigest(),
+                           "verification": verification}, f)
+        return fake_verified_receipt(agent, model, f"receipt-{len(self.launched)}",
+                                     checkout=cwd, evidence_dir=kwargs.get("evidence_dir"),
+                                     attempt=kwargs.get("attempt_id"))
 
     def artifact(self, task, role, status="success", checks=None, findings=None, summary="done"):
         """Write a result artifact for the task's pending attempt."""
@@ -335,6 +379,14 @@ class TestDeferredAndBlocked(ExecCase):
         self.assertIsNone(tid)
         self.assertEqual(action, "blocked")
 
+    def test_unsupported_subscription_inventory_never_reaches_launcher(self):
+        inv = [frontier("claude", "claude-opus-4-5", "anthropic", 0.9)]
+        tid, action, detail = EX.run_task(self.db, "implement a small feature", self.checkout,
+                                          inv, self.pol, self.launcher)
+        self.assertIsNone(tid)
+        self.assertEqual(action, "blocked")
+        self.assertEqual(self.launched, [])
+
     def test_launch_failure_blocks_safely(self):
         def bad_launcher(agent, model, prompt, cwd):
             raise RuntimeError("orca exploded")
@@ -346,6 +398,16 @@ class TestDeferredAndBlocked(ExecCase):
 
 
 class TestReadOnlySupervisionGate(ExecCase):
+    def test_enforced_antigravity_research_launches_without_explicit_supervision(self):
+        inv = [frontier("antigravity", "gemini-4-neon", "google", 0.9, ctx=1000000)]
+        tid, action, detail = EX.run_task(self.db, "implement a small feature", self.checkout,
+                                          inv, self.pol, self.launcher)
+        self.assertIsNotNone(tid)
+        self.assertEqual(action, "dispatched", detail)
+        self.assertEqual(self.launched[0]["agent"], "antigravity")
+        self.assertTrue(self.launched[0]["metadata"]["read_only"])
+        self.assertFalse(self.launched[0]["metadata"]["supervised"])
+
     def test_unsandboxed_research_does_not_launch_without_explicit_supervision(self):
         tid, action, detail = EX.run_task(self.db, "implement a small feature", self.checkout,
                                           self.inv, self.pol, self.launcher)
@@ -376,16 +438,26 @@ class TestReadOnlySupervisionGate(ExecCase):
             task_id = self.db.execute("SELECT id FROM tasks ORDER BY created_ts DESC LIMIT 1").fetchone()["id"]
             row = self.db.execute("SELECT id, evidence FROM attempts WHERE task_id=?", (task_id,)).fetchone()
             observed.update(json.loads(row["evidence"]))
-            return {"handle": "fake-handle", "format": "fake"}
+            self.launched.append({"agent": agent, "model": model, "prompt": prompt,
+                                  "metadata": kwargs})
+            return fake_verified_receipt(agent, model, "fake-handle", checkout=cwd,
+                                         evidence_dir=kwargs.get("evidence_dir"),
+                                         attempt=kwargs.get("attempt_id"))
 
         tid, action, detail = supervised_run(self.db, "implement a small feature", self.checkout,
                                              self.inv, self.pol, observing_launcher)
         self.assertEqual(action, "dispatched")
-        for key in ("artifact", "fingerprint", "head", "model_pin", "enforcement", "completion_channel"):
+        for key in ("artifact", "fingerprint", "head", "model_pin", "enforcement",
+                    "completion_channel", "pin_evidence"):
             self.assertIn(key, observed)
         self.assertTrue(observed["read_only"])
         self.assertEqual(observed["enforcement"]["fingerprint"], "required")
         self.assertEqual(observed["model_pin"]["method"], "exact-inventory-id")
+        metadata = self.launched[-1]["metadata"]
+        for key in ("artifact_path", "evidence_dir", "instructions_path", "pin_evidence_path"):
+            self.assertIn(key, metadata)
+        self.assertEqual(metadata["artifact_path"], observed["artifact"])
+        self.assertEqual(metadata["pin_evidence_path"], observed["pin_evidence"])
         row = self.db.execute("SELECT evidence FROM attempts WHERE task_id=?", (tid,)).fetchone()
         stored = json.loads(row["evidence"])
         self.assertEqual(stored["receipt"]["handle"], "fake-handle")
@@ -446,6 +518,190 @@ class TestCompletionEvidence(ExecCase):
         action, detail = supervised_resume(self.db, task, self.checkout, self.inv, self.pol, self.launcher)
         self.assertEqual(action, "waiting")
 
+    def test_missing_catalog_pin_evidence_blocks_completion(self):
+        tid, _, _ = self.start()
+        row = self.db.execute("SELECT id, evidence FROM attempts WHERE task_id=?", (tid,)).fetchone()
+        evidence = json.loads(row["evidence"])
+        evidence["receipt"].pop("model_verification", None)
+        with open(evidence["pin_evidence"]) as f:
+            stored_pin = json.load(f)
+        stored_pin.pop("verification", None)
+        with open(evidence["pin_evidence"], "w") as f:
+            json.dump(stored_pin, f)
+        self.db.execute("UPDATE attempts SET evidence=? WHERE id=?",
+                        (json.dumps(evidence), row["id"]))
+        self.db.commit()
+        task = TS.get_task(self.db, tid)
+        self.artifact(task, "research")
+        action, detail = supervised_resume(self.db, task, self.checkout, self.inv, self.pol, self.launcher)
+        self.assertEqual(action, "pin-unverified")
+        self.assertIn("catalog", detail)
+        self.assertEqual(TS.get_task(self.db, tid)["state"], "blocked")
+        status = self.db.execute("SELECT status FROM attempts WHERE id=?", (row["id"],)).fetchone()["status"]
+        self.assertEqual(status, "pin-unverified")
+
+    def test_receipt_does_not_replace_prelaunch_pin_file(self):
+        tid, _, _ = self.start()
+        row = self.db.execute("SELECT id, evidence FROM attempts WHERE task_id=?", (tid,)).fetchone()
+        evidence = json.loads(row["evidence"])
+        os.remove(evidence["pin_evidence"])
+        task = TS.get_task(self.db, tid)
+        self.artifact(task, "research")
+        action, detail = supervised_resume(self.db, task, self.checkout, self.inv, self.pol, self.launcher)
+        self.assertEqual(action, "pin-unverified")
+        self.assertIn("pre-launch pin evidence", detail)
+        self.assertEqual(TS.get_task(self.db, tid)["state"], "blocked")
+
+    def test_pin_file_hash_is_checked_even_when_receipt_has_catalog_evidence(self):
+        tid, _, _ = self.start()
+        row = self.db.execute("SELECT id, evidence FROM attempts WHERE task_id=?", (tid,)).fetchone()
+        evidence = json.loads(row["evidence"])
+        with open(evidence["pin_evidence"]) as f:
+            stored = json.load(f)
+        stored["prompt_sha256"] = "0" * 64
+        with open(evidence["pin_evidence"], "w") as f:
+            json.dump(stored, f)
+        task = TS.get_task(self.db, tid)
+        self.artifact(task, "research")
+        action, detail = supervised_resume(self.db, task, self.checkout, self.inv, self.pol, self.launcher)
+        self.assertEqual(action, "pin-unverified")
+        self.assertIn("instructions", detail)
+        self.assertEqual(TS.get_task(self.db, tid)["state"], "blocked")
+
+    def test_fallback_pin_file_must_bind_to_attempt_instructions(self):
+        tid, _, _ = self.start()
+        row = self.db.execute("SELECT id, agent, model, evidence FROM attempts WHERE task_id=?",
+                              (tid,)).fetchone()
+        evidence = json.loads(row["evidence"])
+        verification = dict(evidence["receipt"]["model_verification"])
+        with open(evidence["pin_evidence"], "w") as f:
+            json.dump({"schema": 1, "agent": row["agent"], "model": row["model"],
+                       "prompt_sha256": "0" * 64, "verification": verification}, f)
+        evidence.pop("receipt", None)
+        _, _, problem = EX.completion_catalog_pin(row, evidence)
+        self.assertIsNotNone(problem)
+        self.assertIn("instructions", problem)
+
+    def test_unverifiable_runtime_pin_blocks_completion(self):
+        tid, _, _ = self.start()
+        task = TS.get_task(self.db, tid)
+        self.artifact(task, "research")
+
+        def unsupported_auditor(agent, model, prompt, checkout, runtime, expected_pin=None):
+            return {"status": "unsupported", "reason": "runtime journal unavailable"}
+
+        action, detail = EX.resume(self.db, task, self.checkout, self.inv, self.pol, self.launcher,
+                                   allow_supervised_read_only=True, pin_auditor=unsupported_auditor)
+        self.assertEqual(action, "pin-unverified")
+        self.assertIn("runtime journal", detail)
+        self.assertEqual(TS.get_task(self.db, tid)["state"], "blocked")
+
+    def test_runtime_pin_mismatch_blocks_even_before_artifact(self):
+        tid, _, _ = self.start()
+        task = TS.get_task(self.db, tid)
+
+        def mismatching_auditor(agent, model, prompt, checkout, runtime, expected_pin=None):
+            raise launchmod.PinMismatchError("stream reports wrong-model")
+
+        action, detail = EX.resume(self.db, task, self.checkout, self.inv, self.pol, self.launcher,
+                                   allow_supervised_read_only=True, pin_auditor=mismatching_auditor)
+        self.assertEqual(action, "pin-mismatch")
+        self.assertIn("wrong-model", detail)
+        self.assertEqual(TS.get_task(self.db, tid)["state"], "blocked")
+
+    def test_pending_runtime_pin_waits_without_accepting_artifact(self):
+        tid, _, _ = self.start()
+        task = TS.get_task(self.db, tid)
+        self.artifact(task, "research")
+
+        def pending_auditor(agent, model, prompt, checkout, runtime, expected_pin=None):
+            return {"status": "pending", "reason": "runtime journal not visible yet"}
+
+        action, detail = EX.resume(self.db, task, self.checkout, self.inv, self.pol, self.launcher,
+                                   allow_supervised_read_only=True, pin_auditor=pending_auditor)
+        self.assertEqual(action, "waiting")
+        self.assertIn("runtime model pin", detail)
+        row = self.db.execute("SELECT status FROM attempts WHERE task_id=?", (tid,)).fetchone()
+        self.assertEqual(row["status"], "dispatched")
+        self.assertEqual(TS.get_task(self.db, tid)["state"], "researching")
+
+    def test_runtime_pin_mismatch_blocks_for_human_review(self):
+        tid, _, _ = self.start()
+        task = TS.get_task(self.db, tid)
+        self.artifact(task, "research")
+
+        def mismatching_auditor(agent, model, prompt, checkout, runtime, expected_pin=None):
+            raise launchmod.PinMismatchError("observed wrong-model")
+
+        action, detail = EX.resume(self.db, task, self.checkout, self.inv, self.pol, self.launcher,
+                                   allow_supervised_read_only=True, pin_auditor=mismatching_auditor)
+        self.assertEqual(action, "pin-mismatch")
+        self.assertIn("wrong-model", detail)
+        self.assertEqual(TS.get_task(self.db, tid)["state"], "blocked")
+        row = self.db.execute("SELECT status FROM attempts WHERE task_id=?", (tid,)).fetchone()
+        self.assertEqual(row["status"], "pin-mismatch")
+
+    def test_antigravity_completion_waits_for_then_verifies_stream_init(self):
+        inv = [frontier("antigravity", "gemini-4-neon", "google", 0.9, ctx=1000000)]
+        tid, action, detail = EX.run_task(self.db, "implement a small feature", self.checkout,
+                                          inv, self.pol, self.launcher)
+        self.assertEqual(action, "dispatched", detail)
+        row = self.db.execute("SELECT id, evidence FROM attempts WHERE task_id=?", (tid,)).fetchone()
+        evidence = json.loads(row["evidence"])
+        stream = os.path.join(evidence["evidence_dir"], row["id"] + ".agy-stream.jsonl")
+        evidence["receipt"]["runtime_pin"] = {
+            "method": "agy-stream-json-init", "status": "pending",
+            "pin": "gemini-4-neon-high", "stream_log": stream,
+        }
+        self.db.execute("UPDATE attempts SET evidence=? WHERE id=?",
+                        (json.dumps(evidence), row["id"]))
+        self.db.commit()
+        task = TS.get_task(self.db, tid)
+        self.artifact(task, "research")
+
+        action, detail = EX.resume(self.db, task, self.checkout, inv, self.pol, self.launcher)
+        self.assertEqual(action, "waiting")
+        self.assertIn("stream-json", detail)
+
+        with open(stream, "w") as f:
+            f.write(json.dumps({"event": "init", "conversation_id": "conv-test",
+                                "init": {"cwd": self.checkout, "model": "gemini-4-neon-high",
+                                         "permission_mode": "request-review", "tools": []}}) + "\n")
+        action, detail = EX.resume(self.db, TS.get_task(self.db, tid), self.checkout,
+                                   inv, self.pol, self.launcher)
+        self.assertEqual(action, "phase-complete", detail)
+        row = self.db.execute("SELECT evidence, status FROM attempts WHERE id=?", (row["id"],)).fetchone()
+        stored = json.loads(row["evidence"])
+        self.assertEqual(stored["receipt"]["runtime_pin"]["status"], "verified")
+        self.assertEqual(stored["receipt"]["runtime_pin"]["observed_model"], "gemini-4-neon-high")
+
+    def test_review_prompt_contains_coordinator_computed_diff(self):
+        tid, _, _ = self.start()
+        for role in ("research", "plan"):
+            task = TS.get_task(self.db, tid)
+            self.artifact(task, role)
+            supervised_resume(self.db, task, self.checkout, self.inv, self.pol, self.launcher)
+        with open(os.path.join(self.checkout, "a.py"), "a") as f:
+            f.write("feature = True\n")
+        task = TS.get_task(self.db, tid)
+        self.artifact(task, "implement", checks=[{"name": "tests", "result": "pass"}])
+        supervised_resume(self.db, task, self.checkout, self.inv, self.pol, self.launcher)
+        review_prompt = self.launched[-1]["prompt"]
+        self.assertIn("+feature = True", review_prompt)
+        self.assertNotIn("reviewer reads the actual diff", review_prompt)
+
+    def test_readonly_evidence_inside_checkout_blocks_before_launch(self):
+        inside_root = os.path.join(self.checkout, "orchestrator")
+        tid, action, detail = EX.run_task(
+            self.db, "implement a small feature", self.checkout, self.inv, self.pol,
+            self.launcher, root=inside_root, allow_supervised_read_only=True)
+        self.assertIsNotNone(tid)
+        self.assertEqual(action, "deferred")
+        self.assertIn("outside the checkout", detail)
+        self.assertEqual(self.launched, [])
+        count = self.db.execute("SELECT COUNT(*) c FROM attempts WHERE task_id=?", (tid,)).fetchone()["c"]
+        self.assertEqual(count, 0)
+
 
 class TestLostLaunchReceipts(ExecCase):
     def ambiguous_start(self):
@@ -475,7 +731,7 @@ class TestLostLaunchReceipts(ExecCase):
 
         def recovery(rec, checkout):
             recovered.append(rec)
-            return {"handle": "handle-1", "format": "fake-recovery"}
+            return fake_verified_receipt("devin", "swe-2-1-high", "handle-1", checkout=self.checkout)
 
         action, detail = EX.resume(self.db, TS.get_task(self.db, tid), self.checkout,
                                    self.inv, self.pol, self.launcher,
@@ -488,6 +744,83 @@ class TestLostLaunchReceipts(ExecCase):
         self.assertEqual(row["status"], "dispatched")
         self.assertEqual(json.loads(row["evidence"])["receipt"]["handle"], "handle-1")
         self.assertEqual(TS.get_task(self.db, tid)["state"], "researching")
+
+    def test_recovered_receipt_can_reconstruct_runtime_evidence_from_attempt_metadata(self):
+        tid, _, _ = self.start()
+        row = self.db.execute("SELECT id, agent, model, evidence FROM attempts WHERE task_id=?",
+                              (tid,)).fetchone()
+        evidence = json.loads(row["evidence"])
+        verification = dict(evidence["receipt"]["model_verification"])
+        with open(evidence["instructions"], "rb") as f:
+            prompt_hash = hashlib.sha256(f.read()).hexdigest()
+        with open(evidence["pin_evidence"], "w") as f:
+            json.dump({"schema": 1, "agent": row["agent"], "model": row["model"],
+                       "prompt_sha256": prompt_hash, "verification": verification}, f)
+        evidence.pop("receipt", None)
+        evidence["recovery"] = {"kind": "terminal-title", "title": "subr-lost"}
+        self.db.execute("UPDATE attempts SET evidence=? WHERE id=?",
+                        (json.dumps(evidence), row["id"]))
+        self.db.commit()
+        task = TS.get_task(self.db, tid)
+        self.artifact(task, "research")
+
+        def recovery(rec, checkout):
+            return {"handle": "recovered-handle", "format": "fake-recovery"}
+
+        seen = []
+
+        def auditor(agent, model, prompt, checkout, runtime, expected_pin=None):
+            seen.append(dict(runtime))
+            return {"status": "verified", "pin": expected_pin, "observed_model": expected_pin}
+
+        action, detail = EX.resume(self.db, task, self.checkout, self.inv, self.pol, self.launcher,
+                                   allow_supervised_read_only=True,
+                                   recovery_launcher=recovery, pin_auditor=auditor)
+        self.assertEqual(action, "phase-complete", detail)
+        self.assertEqual(seen[0]["method"], "devin-session-db")
+        self.assertEqual(seen[0]["pin"], row["model"])
+
+    def test_antigravity_hard_crash_recovers_pin_and_stream_from_attempt_metadata(self):
+        inv = [frontier("antigravity", "gemini-4-neon", "google", 0.9, ctx=1000000)]
+        tid, action, detail = EX.run_task(self.db, "implement a small feature", self.checkout,
+                                          inv, self.pol, self.launcher)
+        self.assertEqual(action, "dispatched", detail)
+        row = self.db.execute("SELECT id, agent, model, evidence FROM attempts WHERE task_id=?",
+                              (tid,)).fetchone()
+        evidence = json.loads(row["evidence"])
+        verification = dict(evidence["receipt"]["model_verification"])
+        with open(evidence["instructions"], "rb") as f:
+            prompt_hash = hashlib.sha256(f.read()).hexdigest()
+        with open(evidence["pin_evidence"], "w") as f:
+            json.dump({"schema": 1, "agent": row["agent"], "model": row["model"],
+                       "prompt_sha256": prompt_hash, "verification": verification}, f)
+        stream = os.path.join(evidence["evidence_dir"], row["id"] + ".agy-stream.jsonl")
+        with open(stream, "w") as f:
+            f.write(json.dumps({"event": "init", "conversation_id": "conv-crash",
+                                "init": {"cwd": self.checkout, "model": "gemini-4-neon-high",
+                                         "permission_mode": "request-review", "tools": []}}) + "\n")
+        evidence.pop("receipt", None)
+        evidence["recovery"] = {"kind": "terminal-title", "title": "subr-" + row["id"]}
+        reconstructed = EX.completion_runtime_pin(row, evidence, expected_pin="gemini-4-neon-high")
+        self.assertEqual(
+            reconstructed["sandbox_profile"],
+            os.path.join(evidence["evidence_dir"], row["id"] + ".agy-sandbox.sb"))
+        self.db.execute("UPDATE attempts SET evidence=? WHERE id=?",
+                        (json.dumps(evidence), row["id"]))
+        self.db.commit()
+        task = TS.get_task(self.db, tid)
+        self.artifact(task, "research")
+
+        def recovery(rec, checkout):
+            return {"handle": "recovered-handle", "format": "fake-recovery"}
+
+        action, detail = EX.resume(self.db, task, self.checkout, inv, self.pol, self.launcher,
+                                   recovery_launcher=recovery)
+        self.assertEqual(action, "phase-complete", detail)
+        row = self.db.execute("SELECT evidence FROM attempts WHERE id=?", (row["id"],)).fetchone()
+        stored = json.loads(row["evidence"])
+        self.assertEqual(stored["receipt"]["runtime_pin"]["status"], "verified")
+        self.assertEqual(stored["receipt"]["runtime_pin"]["observed_model"], "gemini-4-neon-high")
 
     def test_artifact_with_missing_receipt_is_reconciled_before_acceptance(self):
         tid, _, _ = self.start()
@@ -504,7 +837,7 @@ class TestLostLaunchReceipts(ExecCase):
 
         def recovery(rec, checkout):
             recovered.append(rec)
-            return {"handle": "recovered-handle", "format": "fake-recovery"}
+            return fake_verified_receipt("devin", "swe-2-1-high", "recovered-handle", checkout=self.checkout)
 
         action, detail = EX.resume(self.db, task, self.checkout, self.inv, self.pol, self.launcher,
                                    allow_supervised_read_only=True,

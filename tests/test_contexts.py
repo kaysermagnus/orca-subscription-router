@@ -58,6 +58,42 @@ class TestCheckpoints(unittest.TestCase):
         ok, _ = C.verify_checkpoint(path, cp)
         self.assertFalse(ok)
 
+    def test_binary_tracked_content_change_invalidates(self):
+        path = git_repo()
+        target = os.path.join(path, "blob.bin")
+        with open(target, "wb") as f:
+            f.write(b"\x00\x01\x00\x02")
+        subprocess.run(["git", "-C", path, "add", "blob.bin"], check=True)
+        subprocess.run(["git", "-C", path, "commit", "-qm", "binary"], check=True)
+        cp = C.checkpoint(path)
+        with open(target, "wb") as f:
+            f.write(b"\x00\x03\x00\x04")
+        ok, _ = C.verify_checkpoint(path, cp)
+        self.assertFalse(ok)
+
+    def test_untracked_mode_change_invalidates(self):
+        path = git_repo()
+        target = os.path.join(path, "script.py")
+        with open(target, "w") as f:
+            f.write("print('x')\n")
+        cp = C.checkpoint(path)
+        os.chmod(target, 0o755)
+        ok, _ = C.verify_checkpoint(path, cp)
+        self.assertFalse(ok)
+
+    def test_untracked_symlink_retarget_invalidates(self):
+        path = git_repo()
+        for name in ("one.txt", "two.txt"):
+            with open(os.path.join(path, name), "w") as f:
+                f.write("same\n")
+        link = os.path.join(path, "link.txt")
+        os.symlink("one.txt", link)
+        cp = C.checkpoint(path)
+        os.unlink(link)
+        os.symlink("two.txt", link)
+        ok, _ = C.verify_checkpoint(path, cp)
+        self.assertFalse(ok)
+
     def test_gitignored_files_excluded(self):
         path = git_repo()
         with open(os.path.join(path, ".gitignore"), "w") as f:
@@ -80,6 +116,26 @@ class TestCheckpoints(unittest.TestCase):
         ok, detail = C.verify_checkpoint(path, cp)
         self.assertFalse(ok)
         self.assertIn("HEAD", detail)
+
+
+class TestCheckoutDiff(unittest.TestCase):
+    def test_diff_includes_tracked_edits_and_untracked_files(self):
+        path = git_repo()
+        with open(os.path.join(path, "a.py"), "a") as f:
+            f.write("feature = True\n")
+        with open(os.path.join(path, "new_module.py"), "w") as f:
+            f.write("new_value = 3\n")
+        diff = C.checkout_diff(path)
+        self.assertIn("+feature = True", diff)
+        self.assertIn("new_module.py", diff)
+        self.assertIn("+new_value = 3", diff)
+
+    def test_empty_untracked_file_is_represented(self):
+        path = git_repo()
+        open(os.path.join(path, "empty.py"), "w").close()
+        diff = C.checkout_diff(path)
+        self.assertIn("empty.py", diff)
+        self.assertIn("empty", diff.lower())
 
 
 class TestBriefs(unittest.TestCase):

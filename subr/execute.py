@@ -7,6 +7,7 @@ and returns; `resume` reconciles. Tests inject fake launchers — nothing here
 launches a real agent unless wired through the CLI.
 """
 
+import hashlib
 import inspect
 import json
 import os
@@ -30,6 +31,16 @@ def evidence_dir(root, repo_id, task_id):
 
 def artifact_path(root, repo_id, task_id, attempt_id):
     return os.path.join(evidence_dir(root, repo_id, task_id), f"{attempt_id}.{RESULT_NAME}")
+
+
+def path_within(path, parent):
+    """True when path is the parent or inside it after symlink resolution."""
+    try:
+        real_path = os.path.realpath(path)
+        real_parent = os.path.realpath(parent)
+        return os.path.commonpath([real_path, real_parent]) == real_parent
+    except (OSError, TypeError, ValueError):
+        return False
 
 
 def invoke_launcher(launcher, agent, model, prompt, checkout, **metadata):
@@ -254,8 +265,20 @@ def dispatch(db, task, checkout, inventory, pol, launcher, root=None, now=None,
 
     cp = contexts.checkpoint(checkout)
     attempt_id = new_attempt_id()
-    target = artifact_path(root, task["repo_id"], task_id, attempt_id)
-    evidence = collect_evidence(db, root, task, role)
+    task_evidence_dir = os.path.join(root, "repositories", task["repo_id"], "tasks", task_id)
+    target = os.path.join(task_evidence_dir, f"{attempt_id}.{RESULT_NAME}")
+    inst_path = os.path.join(task_evidence_dir, f"{attempt_id}.instructions.md")
+    pin_path = os.path.join(task_evidence_dir, f"{attempt_id}.pin.json")
+    if read_only and any(path_within(p, checkout) for p in
+                         (task_evidence_dir, target, inst_path, pin_path)):
+        TS.transition(db, task_id, task["version"], "coordinator", "readonly-evidence-inside-checkout",
+                      {"role": role, "evidence_dir": task_evidence_dir},
+                      state="blocked", owner=None, return_phase=role,
+                      next_action="move SUBR_HOME/orchestrator evidence outside the checkout and resume")
+        return False, ("read-only completion evidence must live outside the checkout; "
+                       "refusing to let evidence writes invalidate the fingerprint")
+    os.makedirs(task_evidence_dir, exist_ok=True)
+    evidence = collect_evidence(db, root, task, role, checkout=checkout)
     brief = contexts.assemble_brief(
         {"request": task["request"], "level": task.get("level"),
          "plan_revision": task.get("plan_revision", 0)},
@@ -263,18 +286,18 @@ def dispatch(db, task, checkout, inventory, pol, launcher, root=None, now=None,
         model_context=None)
     if brief["overflow"]:
         return False, "mandatory brief context exceeds model capacity; reselection required"
-    inst_path = os.path.join(evidence_dir(root, task["repo_id"], task_id),
-                             f"{attempt_id}.instructions.md")
     prompt = write_instructions(inst_path, brief["text"], target, role, read_only)
 
     initial_recovery = {"kind": "inspect-only"}
-    if agent == "devin":
+    if agent in ("devin", "antigravity"):
         initial_recovery = {"kind": "terminal-title", "title": f"subr-{attempt_id}"}
     base_evidence = {
         "schema": 1,
         "attempt": attempt_id,
         "artifact": target,
         "instructions": inst_path,
+        "pin_evidence": pin_path,
+        "evidence_dir": task_evidence_dir,
         "dispatch_ts": now,
         "fingerprint": cp["fingerprint"],
         "head": cp["head"],
@@ -300,7 +323,10 @@ def dispatch(db, task, checkout, inventory, pol, launcher, root=None, now=None,
     try:
         receipt = invoke_launcher(launcher, agent, model, prompt, checkout,
                                   attempt_id=attempt_id, read_only=read_only,
-                                  supervised=supervised)
+                                  supervised=supervised, artifact_path=target,
+                                  evidence_dir=task_evidence_dir,
+                                  instructions_path=inst_path,
+                                  pin_evidence_path=pin_path)
     except launchmod.AmbiguousLaunch as exc:
         patch = {"launch_error": str(exc), "recovery": exc.recovery}
         if exc.receipt is not None:
@@ -353,7 +379,7 @@ def dispatch(db, task, checkout, inventory, pol, launcher, root=None, now=None,
         detail += " (SUPERVISED read-only launch: no enforceable sandbox; watch the focused worker)"
     return True, detail
 
-def collect_evidence(db, root, task, role):
+def collect_evidence(db, root, task, role, checkout=None):
     """Assemble phase evidence from prior validated artifacts in this task.
     The planner's output reaches the implementer; failures reach corrections."""
     evidence = {}
@@ -383,8 +409,8 @@ def collect_evidence(db, root, task, role):
     if check_results and role == "review":
         evidence["check_results"] = "\n".join(check_results[-10:])
     # the diff under review: coordinator-computed, never worker-supplied
-    if role == "review":
-        evidence["diff"] = "(reviewer reads the actual diff from the checkout directly)"
+    if role == "review" and checkout:
+        evidence["diff"] = contexts.checkout_diff(checkout)
     return evidence
 
 
@@ -496,6 +522,111 @@ def reactivate_return_phase(db, task, kind, data=None):
     return TS.get_task(db, task["id"])
 
 
+def completion_catalog_pin(row, evidence):
+    """Extract exact pre-launch catalog evidence and the runtime pin to expect."""
+    receipt = evidence.get("receipt") if isinstance(evidence.get("receipt"), dict) else {}
+    recovery = evidence.get("recovery") if isinstance(evidence.get("recovery"), dict) else {}
+    pin_path = evidence.get("pin_evidence")
+    stored = read_artifact(pin_path) if pin_path else None
+    if not isinstance(stored, dict):
+        return None, None, "missing or unreadable stored pre-launch pin evidence"
+    if stored.get("schema") != 1:
+        return None, None, "stored pre-launch pin evidence has an unsupported schema"
+    if stored.get("agent") != row["agent"] or stored.get("model") != row["model"]:
+        return None, None, "stored pre-launch pin evidence is for a different agent/model"
+    instructions = evidence.get("instructions")
+    try:
+        with open(instructions or "", "rb") as f:
+            prompt_hash = hashlib.sha256(f.read()).hexdigest()
+    except OSError:
+        return None, None, "stored pre-launch pin evidence cannot bind to missing worker instructions"
+    if stored.get("prompt_sha256") != prompt_hash:
+        return None, None, "stored pre-launch pin evidence does not match the attempt instructions"
+    stored_verification = stored.get("verification")
+    if not isinstance(stored_verification, dict):
+        return None, None, "stored pre-launch pin evidence lacks catalog verification"
+    verification = receipt.get("model_verification") or recovery.get("model_verification")
+    if verification and verification != stored_verification:
+        return None, None, "receipt catalog pin evidence is inconsistent with the stored pre-launch evidence"
+    verification = verification or stored_verification
+    if not isinstance(verification, dict):
+        return None, None, "missing pre-launch catalog pin verification evidence"
+    if verification.get("model") != row["model"]:
+        return None, None, "catalog pin evidence is for a different model"
+    if verification.get("agent") not in (None, row["agent"]):
+        return None, None, "catalog pin evidence is for a different agent"
+    expected_pin = verification.get("cli_model") if row["agent"] == "antigravity" else row["model"]
+    if row["agent"] == "antigravity" and not expected_pin:
+        return None, None, "catalog pin evidence lacks the exact agy CLI model slug"
+    return verification, expected_pin, None
+
+
+def completion_runtime_pin(row, evidence, expected_pin=None):
+    """Return receipt runtime evidence, reconstructing deterministic paths if needed.
+
+    A hard coordinator crash can lose the terminal-create receipt before the
+    launcher's recovery object reaches SQLite. The attempt row still contains the
+    deterministic evidence locations, so recovery can rebind the stream/session
+    audit channel without trusting the worker or launching a duplicate.
+    """
+    receipt = evidence.get("receipt") if isinstance(evidence.get("receipt"), dict) else {}
+    recovery = evidence.get("recovery") if isinstance(evidence.get("recovery"), dict) else {}
+    existing = receipt.get("runtime_pin") or recovery.get("runtime_pin")
+    if isinstance(existing, dict):
+        return existing
+    if row["agent"] == "devin":
+        return {"method": "devin-session-db", "status": "pending", "pin": row["model"]}
+    if row["agent"] != "antigravity" or not expected_pin:
+        return None
+    evidence_dir = evidence.get("evidence_dir")
+    if not evidence_dir and evidence.get("artifact"):
+        evidence_dir = os.path.dirname(evidence["artifact"])
+    if not evidence_dir:
+        return None
+    attempt = row["id"]
+    return {
+        "method": "agy-stream-json-init",
+        "status": "pending",
+        "pin": expected_pin,
+        "stream_log": os.path.join(evidence_dir, f"{attempt}.agy-stream.jsonl"),
+        "stderr_log": os.path.join(evidence_dir, f"{attempt}.agy-stderr.log"),
+        "settings": os.path.join(evidence_dir, f"{attempt}.agy-settings.json"),
+        "sandbox_profile": os.path.join(evidence_dir, f"{attempt}.agy-sandbox.sb"),
+    }
+
+
+def completion_pin_status(row, evidence, checkout, pin_auditor):
+    """Evaluate catalog + runtime model-pin evidence for a completed artifact."""
+    verification, expected_pin, problem = completion_catalog_pin(row, evidence)
+    if problem:
+        return {"status": "unsupported", "detail": problem}
+    runtime = completion_runtime_pin(row, evidence, expected_pin=expected_pin)
+    if not isinstance(runtime, dict):
+        return {"status": "unsupported", "detail": "missing runtime model pin evidence"}
+    prompt = None
+    instructions = evidence.get("instructions")
+    if instructions:
+        try:
+            with open(instructions) as f:
+                prompt = f.read()
+        except OSError:
+            prompt = None
+    if prompt is None and runtime.get("status") != "verified":
+        return {"status": "unsupported",
+                "detail": "worker instructions needed for runtime pin correlation are missing"}
+    audit = pin_auditor(row["agent"], row["model"], prompt or "", checkout, runtime,
+                        expected_pin=expected_pin)
+    status = audit.get("status") if isinstance(audit, dict) else None
+    if status == "verified":
+        return {"status": "verified", "detail": "runtime model pin verified",
+                "audit": audit, "catalog": verification}
+    if status == "pending":
+        return {"status": "pending", "detail": audit.get("reason", "runtime pin evidence is pending"),
+                "audit": audit, "catalog": verification}
+    reason = audit.get("reason", "runtime pin evidence is unsupported") if isinstance(audit, dict) else "runtime pin auditor returned malformed evidence"
+    return {"status": "unsupported", "detail": reason, "audit": audit, "catalog": verification}
+
+
 def artifact_file_problems(target, expected_target, row, evidence):
     """Filesystem-level completion evidence checks beyond JSON schema shape."""
     problems = []
@@ -552,10 +683,21 @@ def recover_ambiguous_launch(db, task, checkout, row, evidence, recovery_launche
         f" (handle {handle})" if handle else "")
 
 
+def block_pin_failure(db, task_id, attempt_id, status, detail):
+    """Close an attempt whose model evidence is contradicted or unprovable."""
+    TS.finish_attempt(db, attempt_id, status)
+    fresh = TS.get_task(db, task_id)
+    TS.transition(db, task_id, fresh["version"], "coordinator", status,
+                  {"detail": detail}, state="blocked", owner=None,
+                  next_action="human review required: model evidence failed")
+    return status, detail
+
+
 def resume(db, task, checkout, inventory, pol, launcher, root=None, now=None,
-           allow_supervised_read_only=False, recovery_launcher=None):
+           allow_supervised_read_only=False, recovery_launcher=None, pin_auditor=None):
     """Reconcile finished phases and dispatch the next one. Returns (action, detail)."""
     root = root or TS.orch_root()
+    pin_auditor = pin_auditor or launchmod.audit_runtime_pin
     task_id = task["id"]
     if task["state"] in TS.TERMINAL_STATES:
         return "terminal", f"task is {task['state']}"
@@ -590,6 +732,13 @@ def resume(db, task, checkout, inventory, pol, launcher, root=None, now=None,
                 if recovered:
                     return "waiting", detail + "; no result artifact yet"
                 return action, detail
+            if evidence.get("receipt"):
+                try:
+                    pin = completion_pin_status(row, evidence, checkout, pin_auditor)
+                except launchmod.PinMismatchError as exc:
+                    return block_pin_failure(db, task_id, row["id"], "pin-mismatch", str(exc))
+                if pin["status"] == "unsupported":
+                    return block_pin_failure(db, task_id, row["id"], "pin-unverified", pin["detail"])
             return "waiting", f"no result artifact yet for {row['id']}"
 
         # A result artifact is completion evidence only when bound to a recorded
@@ -610,6 +759,24 @@ def resume(db, task, checkout, inventory, pol, launcher, root=None, now=None,
         if problems:
             TS.finish_attempt(db, row["id"], "invalid-artifact")
             return "invalid-artifact", "; ".join(problems)
+
+        try:
+            pin = completion_pin_status(row, evidence, checkout, pin_auditor)
+        except launchmod.PinMismatchError as exc:
+            return block_pin_failure(db, task_id, row["id"], "pin-mismatch", str(exc))
+        if pin["status"] == "pending":
+            return "waiting", "runtime model pin evidence is pending: " + pin["detail"]
+        if pin["status"] != "verified":
+            return block_pin_failure(db, task_id, row["id"], "pin-unverified", pin["detail"])
+        audit = pin.get("audit")
+        if isinstance(audit, dict):
+            receipt = dict(evidence.get("receipt") or {})
+            receipt["runtime_pin"] = audit
+            if pin.get("catalog") and not receipt.get("model_verification"):
+                receipt["model_verification"] = pin["catalog"]
+            TS.update_attempt_evidence(db, row["id"], {"receipt": receipt})
+            evidence["receipt"] = receipt
+
         cp_ok, cp_detail = verify_readonly_integrity(checkout, artifact, evidence)
         if not cp_ok:
             TS.finish_attempt(db, row["id"], "integrity-violation")
