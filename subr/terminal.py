@@ -43,7 +43,9 @@ _USAGE_LIMIT_PATTERNS = tuple(re.compile(p, re.IGNORECASE) for p in (
     r"quota_exceeded",
     r"insufficient_quota",
 ))
-_RESET_PATTERN = re.compile(r"resets in ((?:\d+\s*[dhms]\s*)+)", re.IGNORECASE)
+_RESET_PATTERN = re.compile(
+    r"resets in ((?:\d+\s*(?:hours?|days?|minutes?|seconds?|[dhms](?![a-z]))\s*)*?\d+\s*(?:hours?|days?|minutes?|seconds?|[dhms](?![a-z])))(?=\s|$|[.,;)])",
+    re.IGNORECASE)
 _WINDOW_PATTERN = re.compile(r"(\d+)[ -](hour|day|week)(?:ly)?\b", re.IGNORECASE)
 _RATE_LIMIT_PATTERN = re.compile(
     r"\b429\b|rate[ -]?limit|too many requests", re.IGNORECASE)
@@ -117,64 +119,75 @@ def scan_agy_stream(path):
         return scan
     index = 0
     with f:
-        for line in f:
-            if not line.strip():
-                continue
-            try:
-                event = json.loads(line)
-            except json.JSONDecodeError:
-                scan["malformed_events"] += 1
-                continue
-            if not isinstance(event, dict):
-                scan["malformed_events"] += 1
-                continue
-            index += 1
-            kind = event.get("event")
-            if kind == "init" and isinstance(event.get("init"), dict):
-                scan["init_seen"] = True
-                if not scan["conversation_id"] and isinstance(event.get("conversation_id"), str):
-                    scan["conversation_id"] = event["conversation_id"]
-            elif kind == "step_update" and isinstance(event.get("step_update"), dict):
-                step = event["step_update"]
-                if step.get("usage"):
-                    scan["partial_usage_observed"] = True
-                # Any observed invocation of a non-readonly tool is mutating-action
-                # evidence, including ACTIVE steps that never reached DONE: a worker
-                # killed mid-write leaves partial effects, and failover safety must
-                # not inherit a fantasy of zero mutation.
-                if (step.get("step_type") == "tool"
-                        and (not isinstance(step.get("tool_name"), str)
-                             or step["tool_name"] not in READONLY_AGY_TOOLS)):
-                    # missing step indexes can never dedupe: each is distinct evidence
-                    key = (step.get("step_index"), step.get("tool_name")) \
-                        if step.get("step_index") is not None else object()
-                    if key not in scan["_mutating_seen"]:
-                        scan["_mutating_seen"].add(key)
-                        scan["mutating_actions"].append({
-                            "tool": step["tool_name"] if isinstance(step.get("tool_name"), str) else "<unnamed>",
-                            "step_index": step.get("step_index"),
-                            "completed": step.get("state") == "DONE",
-                        })
-                    elif step.get("state") == "DONE" and isinstance(key, tuple):
-                        for action in scan["mutating_actions"]:
-                            if (action["step_index"], action["tool"]) == (key[0], key[1] if isinstance(key[1], str) else "<unnamed>"):
-                                action["completed"] = True
-                                break
-            elif kind == "result" and isinstance(event.get("result"), dict):
-                if scan["terminal"] is None:
-                    scan["terminal"] = event["result"]
-                    scan["terminal_index"] = index
-                    usage = _valid_usage(event["result"].get("usage"))
-                    if usage:
-                        scan["usage"] = usage
-                    if (not scan["conversation_id"]
-                            and isinstance(event["result"].get("conversation_id"), str)):
-                        scan["conversation_id"] = event["result"]["conversation_id"]
-                elif event["result"].get("status") != scan["terminal"].get("status"):
-                    # A real CLI emits exactly one terminal result and then ends.
-                    # Contradictory duplicates mean corrupted or tampered evidence:
-                    # distrust the terminal declaration entirely.
-                    scan["contradictory_terminal"] = True
+        try:
+            for line in f:
+                    if not line.strip():
+                        continue
+                    try:
+                        event = json.loads(line)
+                    except json.JSONDecodeError:
+                        scan["malformed_events"] += 1
+                        continue
+                    if not isinstance(event, dict):
+                        scan["malformed_events"] += 1
+                        continue
+                    index += 1
+                    kind = event.get("event")
+                    if kind == "init" and isinstance(event.get("init"), dict):
+                        scan["init_seen"] = True
+                        if not scan["conversation_id"] and isinstance(event.get("conversation_id"), str):
+                            scan["conversation_id"] = event["conversation_id"]
+                    elif kind == "step_update" and isinstance(event.get("step_update"), dict):
+                        step = event["step_update"]
+                        if step.get("usage"):
+                            scan["partial_usage_observed"] = True
+                        # Any observed invocation of a non-readonly tool is mutating-action
+                        # evidence, including ACTIVE steps that never reached DONE: a worker
+                        # killed mid-write leaves partial effects, and failover safety must
+                        # not inherit a fantasy of zero mutation.
+                        if (step.get("step_type") == "tool"
+                                and (not isinstance(step.get("tool_name"), str)
+                                     or step["tool_name"] not in READONLY_AGY_TOOLS)):
+                            # Only scalar step identities may dedupe; unhashable or
+                            # missing ones make each step distinct evidence rather
+                            # than crashing the scan on malformed worker shapes.
+                            idx, name = step.get("step_index"), step.get("tool_name")
+                            scalar = (isinstance(idx, (int, str)) and not isinstance(idx, bool)
+                                      and (name is None or isinstance(name, (str, int))))
+                            key = (idx, name) if scalar else object()
+                            if key not in scan["_mutating_seen"]:
+                                scan["_mutating_seen"].add(key)
+                                scan["mutating_actions"].append({
+                                    "tool": step["tool_name"] if isinstance(step.get("tool_name"), str) else "<unnamed>",
+                                    "step_index": step.get("step_index"),
+                                    "completed": step.get("state") == "DONE",
+                                })
+                            elif step.get("state") == "DONE" and isinstance(key, tuple):
+                                for action in scan["mutating_actions"]:
+                                    if (action["step_index"], action["tool"]) == (key[0], key[1] if isinstance(key[1], str) else "<unnamed>"):
+                                        action["completed"] = True
+                                        break
+                    elif kind == "result" and isinstance(event.get("result"), dict):
+                        if scan["terminal"] is None:
+                            scan["terminal"] = event["result"]
+                            scan["terminal_index"] = index
+                            usage = _valid_usage(event["result"].get("usage"))
+                            if usage:
+                                scan["usage"] = usage
+                            if (not scan["conversation_id"]
+                                    and isinstance(event["result"].get("conversation_id"), str)):
+                                scan["conversation_id"] = event["result"]["conversation_id"]
+                        elif event["result"].get("status") != scan["terminal"].get("status"):
+                            # A real CLI emits exactly one terminal result and then ends.
+                            # Contradictory duplicates mean corrupted or tampered evidence:
+                            # distrust the terminal declaration entirely.
+                            scan["contradictory_terminal"] = True
+
+        except OSError:
+            # A mid-read I/O error degrades the stream to what was scanned
+            # so far — the same shape as a crash-truncated log — rather
+            # than crashing every future resume of this attempt.
+            pass
     try:
         scan["mtime"] = os.lstat(path).st_mtime
     except OSError:
@@ -293,9 +306,10 @@ def normalize_agy_terminal(scan, process, now=None):
         # stream mtime would let window resets or probes supersede deductions
         # for consumption that may have continued past them.
         exit_ts = process.get("observed_ts") if isinstance(process, dict) else None
+        valid_ts = (isinstance(exit_ts, (int, float)) and not isinstance(exit_ts, bool)
+                    and math.isfinite(exit_ts) and exit_ts > 0)
         base.update(outcome="failed", error_class="unwitnessed-exit",
-                    terminal_ts=exit_ts if isinstance(exit_ts, (int, float))
-                                  and not isinstance(exit_ts, bool) else now,
+                    terminal_ts=exit_ts if valid_ts else now,
                     detail=("worker process exited without a terminal stream event"
                             + ("" if scan.get("present") else " (stream log is missing)")))
         return base
@@ -351,7 +365,8 @@ def devin_session_probe(receipt, evidence):
     pin = receipt.get("runtime_pin") if isinstance(receipt, dict) else None
     pin = pin if isinstance(pin, dict) else {}
     session_id = pin.get("session_id")
-    if pin.get("method") != "devin-session-db" or not isinstance(session_id, str) or not session_id:
+    if (pin.get("method") != "devin-session-db" or pin.get("status") != "verified"
+            or not isinstance(session_id, str) or not session_id):
         return None
     from pathlib import Path
     import sqlite3
@@ -421,9 +436,11 @@ def normalize_terminal_outcome(agent, row, evidence, checkout, *,
             prior_exit = (prior_observation or {}).get("exit_observed_ts") \
                 if isinstance(prior_observation, dict) else None
             probed = dict(probed)
-            if isinstance(prior_exit, (int, float)) and not isinstance(prior_exit, bool):
+            finite = lambda v: (isinstance(v, (int, float)) and not isinstance(v, bool)
+                                and math.isfinite(v) and v > 0)
+            if finite(prior_exit):
                 probed["exit_observed_ts"] = prior_exit
-            elif isinstance(probed.get("observed_ts"), (int, float)) and not isinstance(probed.get("observed_ts"), bool):
+            elif finite(probed.get("observed_ts")):
                 probed["exit_observed_ts"] = probed["observed_ts"]
             else:
                 probed["exit_observed_ts"] = now

@@ -454,6 +454,66 @@ class TestReviewDrivenRegressions(TerminalCase):
         self.assertIn("write_file", tools)
 
 
+
+class TestSecondRoundRegressions(TerminalCase):
+    """Regression coverage for delta-review findings on 472b4ad."""
+
+    def test_unhashable_tool_step_shapes_never_crash_the_scan(self):
+        events = [init_event(),
+                  {"event": "step_update", "step_update": {
+                      "conversation_id": "conv-1", "step_index": 3, "state": "DONE",
+                      "step_type": "tool", "tool_name": {"unexpected": "dict"}}},
+                  {"event": "step_update", "step_update": {
+                      "conversation_id": "conv-1", "step_index": [1], "state": "DONE",
+                      "step_type": "tool", "tool_name": "write_file"}},
+                  result_success()]
+        path = self.write_stream(events)
+        scan = TM.scan_agy_stream(path)
+        self.assertEqual(len(scan["mutating_actions"]), 2)
+        self.assertEqual(scan["terminal"]["status"], "SUCCESS")
+
+    def test_reset_pattern_spelled_out_and_compact_units(self):
+        for text, fragment in (
+                ("usage limit reached. Resets in 4h47m24s.", "4h47m24s"),
+                ("usage limit reached. Resets in 30 minutes", "30 minutes"),
+                ("usage limit reached. Resets in 2 days", "2 days"),
+                ("usage limit reached. Resets in 1 hour", "1 hour")):
+            with self.subTest(text=text):
+                result = TM.classify_provider_error(text)
+                self.assertIn(fragment, result["reset_evidence"])
+                self.assertNotIn(fragment + " ", result["reset_evidence"] + "x")
+
+    def test_reset_pattern_no_truncated_fragments(self):
+        result = TM.classify_provider_error("usage limit reached. Resets in 30 minutes")
+        self.assertNotEqual(result["reset_evidence"], "Resets in 30 m")
+
+    def test_mid_read_oserror_degrades_to_partial_scan(self):
+        from unittest import mock
+        real_open = open
+        path = self.write_stream([init_event(), result_success()])
+        class ExplodingFile:
+            def __init__(self, target):
+                self._f = real_open(target, encoding="utf-8", errors="replace")
+            def __enter__(self):
+                return self
+            def __exit__(self, *a):
+                self._f.close()
+                return False
+            def __iter__(self):
+                raise OSError("simulated device failure")
+        with mock.patch("builtins.open", lambda *a, **k: ExplodingFile(path)):
+            scan = TM.scan_agy_stream(path)
+        # the scan survives with whatever was read — never a crash
+        self.assertTrue(scan["present"])
+
+    def test_devin_probe_requires_verified_binding_not_mere_shape(self):
+        receipt = {"runtime_pin": {"method": "devin-session-db", "status": "pending",
+                                   "pin": "swe-2-1-high", "session_id": "sess-x",
+                                   "working_directory": "/checkout"}}
+        self.assertIsNone(TM.devin_session_probe(receipt, {}),
+                          "a pending pin carrying a session shape must never bind")
+
+
 class FakeCompleted:
     def __init__(self, stdout="", returncode=0):
         self.stdout = stdout

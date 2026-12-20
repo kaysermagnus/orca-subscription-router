@@ -2182,6 +2182,23 @@ class TestTerminalOutcomeResume(ExecCase):
         self.assertEqual(self.attempt_row(tid)["status"], "dispatched")
         task = TS.get_task(self.db, tid)
         self.assertNotEqual(task["state"], "blocked")
+        # the reservation reconciliation must have rolled back with it: rows
+        # stay active rather than partially reconciled
+        rows = self.db.execute(
+            "SELECT status FROM capacity_reservations WHERE attempt_id=?",
+            (row["id"],)).fetchall()
+        self.assertTrue(rows)
+        self.assertTrue(all(r["status"] == "active" for r in rows),
+                        [r["status"] for r in rows])
+        # and the next resume retries the close cleanly
+        action, detail = self.resume(tid, inv, terminal_probe=probe_state("running"))
+        self.assertEqual(action, "capacity-exhausted", detail)
+        self.assertEqual(TS.get_task(self.db, tid)["state"], "blocked")
+        rows = self.db.execute(
+            "SELECT status FROM capacity_reservations WHERE attempt_id=?",
+            (row["id"],)).fetchall()
+        self.assertTrue(all(r["status"] == "reconciled" for r in rows),
+                        [r["status"] for r in rows])
 
     def test_unwitnessed_exit_reservation_terminal_ts_is_observation(self):
         tid, inv, row, evidence = self.start_agy()
@@ -2248,6 +2265,10 @@ class TestTerminalOutcomeResume(ExecCase):
             else:
                 os.environ["SUBR_DEVIN_DB"] = old_env
         self.assertEqual(action, "waiting", detail)
+        # Q7: 'waiting' alone is non-discriminating — prove the outcome was the
+        # contradiction ambiguity rather than any other non-close path.
+        self.assertIn("ambiguous", detail, detail)
+        self.assertIn("postdates the observed process exit", detail, detail)
         attempt = self.attempt_row(tid)
         self.assertEqual(attempt["status"], "dispatched")
         stored = json.loads(attempt["evidence"])

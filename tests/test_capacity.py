@@ -1246,5 +1246,52 @@ class TestReservationPrimitives(CapacityCase):
         self.assertEqual({row["status"] for row in self.reservation_rows()}, {"active"})
 
 
+
+class TestNestedReconcileAtomicity(CapacityCase):
+    """DF1: a reconcile failure inside an outer transaction must not commit
+    partial per-window updates — nested units compose as savepoints."""
+
+    def test_mid_loop_reconcile_failure_commits_no_window_updates(self):
+        repo = TS.resolve_repo(self.db, self.tmp)
+        tid = TS.create_task(self.db, repo, "reserve capacity")
+        TS.record_attempt(self.db, tid, "att-nest", "review", "review",
+                          "antigravity", "claude-opus-5-5")
+        admission = valid_admission(tid, "att-nest")
+        CAP.record_admission(self.db, admission)
+        now = time.time()
+        with self.db:
+            for window in ("5h", "weekly"):
+                self.db.execute("""INSERT INTO capacity_reservations
+                    (id, admission_id, task_id, attempt_id, integration, quota_group, window,
+                     reserved_fraction, exclusive, status, created_ts, updated_ts, evidence)
+                    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    ("res-nest-" + window, admission["id"], tid, "att-nest", "antigravity",
+                     "third-party", window, 0.1, 0, "active", now, now, "{}"))
+        # corrupt the weekly row's evidence: processed after 5h, it fails mid-loop
+        with self.db:
+            self.db.execute("UPDATE capacity_reservations SET evidence='not-json' WHERE id='res-nest-weekly'")
+
+        # mimic finish_terminal_attempt exactly: the reconcile error is caught
+        # INSIDE the outer close transaction, which then commits. Without
+        # savepoint composition the first window's partial update would persist.
+        def close_path():
+            try:
+                CAP.reconcile_attempt_reservations(self.db, "att-nest", terminal=True)
+            except CAP.CapacityReservationError:
+                return "fail-closed"
+            return "reconciled"
+
+        with TS.write_transaction(self.db):
+            outcome = close_path()
+        self.assertEqual(outcome, "fail-closed")
+        rows = self.db.execute(
+            "SELECT id, status, evidence FROM capacity_reservations WHERE attempt_id='att-nest' ORDER BY window").fetchall()
+        for row in rows:
+            self.assertEqual(row["status"], "active",
+                             f"{row['id']} must not be partially reconciled")
+            self.assertNotIn("terminal-consumption", row["evidence"] or "",
+                             f"{row['id']} must not carry partial reconciliation evidence")
+
+
 if __name__ == "__main__":
     unittest.main()

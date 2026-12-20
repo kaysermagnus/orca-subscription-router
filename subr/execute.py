@@ -1550,9 +1550,15 @@ def resume(db, task, checkout, inventory, pol, launcher, root=None, now=None,
                 if pin["status"] == "verified" and isinstance(audit, dict):
                     current = evidence.get("receipt") or {}
                     runtime = current.get("runtime_pin") or {}
-                    if runtime.get("status") != "verified":
+                    # The audit wins on conflicts but launch-time diagnostic keys
+                    # (stdout/stderr logs, sandbox profile) survive only in the
+                    # original pin — merge, never replace. Skipping the writeback
+                    # when the audit adds nothing avoids a write per resume tick.
+                    merged_pin = dict(runtime)
+                    merged_pin.update(audit)
+                    if merged_pin != runtime:
                         receipt = dict(current)
-                        receipt["runtime_pin"] = audit
+                        receipt["runtime_pin"] = merged_pin
                         if pin.get("catalog") and not receipt.get("model_verification"):
                             receipt["model_verification"] = pin["catalog"]
                         TS.update_attempt_evidence(db, row["id"], {"receipt": receipt})
@@ -1624,7 +1630,10 @@ def resume(db, task, checkout, inventory, pol, launcher, root=None, now=None,
         audit = pin.get("audit")
         if isinstance(audit, dict):
             receipt = dict(evidence.get("receipt") or {})
-            receipt["runtime_pin"] = audit
+            runtime = receipt.get("runtime_pin") or {}
+            merged_pin = dict(runtime)
+            merged_pin.update(audit)
+            receipt["runtime_pin"] = merged_pin
             if pin.get("catalog") and not receipt.get("model_verification"):
                 receipt["model_verification"] = pin["catalog"]
             TS.update_attempt_evidence(db, row["id"], {"receipt": receipt})
@@ -1632,12 +1641,13 @@ def resume(db, task, checkout, inventory, pol, launcher, root=None, now=None,
 
         cp_ok, cp_detail = verify_readonly_integrity(checkout, artifact, evidence)
         if not cp_ok:
-            finish_terminal_attempt(db, row["id"], "integrity-violation",
+            with TS.write_transaction(db):
+                finish_terminal_attempt(db, row["id"], "integrity-violation",
                                         probe_cache=quota_probe_cache)
-            fresh = TS.get_task(db, task_id)
-            TS.transition(db, task_id, fresh["version"], "coordinator", "integrity-violation",
-                          {"detail": cp_detail}, state="blocked", owner=None,
-                          next_action="human review required: read-only phase modified the checkout")
+                fresh = TS.get_task(db, task_id)
+                TS.transition(db, task_id, fresh["version"], "coordinator", "integrity-violation",
+                              {"detail": cp_detail}, state="blocked", owner=None,
+                              next_action="human review required: read-only phase modified the checkout")
             return "integrity-violation", cp_detail
         finish_terminal_attempt(db, row["id"], artifact["status"],
                                     probe_cache=quota_probe_cache)

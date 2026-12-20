@@ -44,8 +44,12 @@ class _write_transaction:
 
     sqlite3's ``with conn:`` commits even when nested inside an outer
     transaction, and a nested BEGIN is an error — neither composes. This
-    helper runs the inner work bare when an outer transaction already owns
-    atomicity, and opens BEGIN IMMEDIATE/COMMIT otherwise.
+    helper opens BEGIN IMMEDIATE/COMMIT at the outermost level and composes
+    nested units as SAVEPOINTs, so inner work stays atomic even when the
+    outer transaction commits around it. A failed COMMIT still rolls back:
+    deferred-constraint violations surface at commit time with the
+    transaction still active, and leaving it open would poison every later
+    composition on the connection.
     """
 
     def __init__(self, db):
@@ -53,18 +57,30 @@ class _write_transaction:
 
     def __enter__(self):
         self.nested = self.db.in_transaction
-        if not self.nested:
+        self.savepoint = None
+        if self.nested:
+            self.savepoint = f"subr_sp_{id(self)}"
+            self.db.execute(f"SAVEPOINT {self.savepoint}")
+        else:
             self.db.execute("BEGIN IMMEDIATE")
         return self.db
 
     def __exit__(self, exc_type, exc, tb):
         if self.nested:
+            if exc_type is not None:
+                self.db.execute(f"ROLLBACK TO {self.savepoint}")
+            self.db.execute(f"RELEASE {self.savepoint}")
             return False
         if exc_type is not None:
             if self.db.in_transaction:
                 self.db.rollback()
             return False
-        self.db.commit()
+        try:
+            self.db.commit()
+        except Exception:
+            if self.db.in_transaction:
+                self.db.rollback()
+            raise
         return False
 
 
