@@ -207,19 +207,28 @@ class QuotaProbeCache:
 def probe_antigravity_quota(timeout=10, probe_fn=providers.probe):
     """Fetch and normalize fresh Antigravity shared-quota evidence.
 
-    Both subprocess reads have independent bounded timeouts. The timestamp is
+    Both subprocess reads share one monotonic deadline, so worst-case probe
+    wall time is the configured timeout rather than twice it. The timestamp is
     taken immediately after the usage response, which is the volatile part of
     the evidence; the catalog read only supplies exact label bindings.
     """
+    deadline = time.monotonic() + timeout
+
+    def remaining():
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise QuotaProbeError("fresh Antigravity quota probe exceeded its bounded timeout")
+        return left
+
     try:
         catalog_payload = probe_fn(providers.orca(), "agent", "models", "--agent", "antigravity",
-                                   timeout=timeout)
+                                   timeout=remaining())
         result = catalog_payload["result"]
         if isinstance(result, dict):
             models = result["models"]
         else:
             models = next(a["models"] for a in result if a["agent"] == "antigravity")
-        usage_payload = probe_fn("agy", "usage", timeout=timeout)
+        usage_payload = probe_fn("agy", "usage", timeout=remaining())
         usage_ts = time.time()
         groups = usage_payload["command"]["data"]["groups"]
         normalized = providers.normalize_antigravity_usage(models, groups)
@@ -578,7 +587,13 @@ def _supersede_reconciled_by_probe(db, integration, quota_group, windows, probe_
         window_evidence = (windows or {}).get(row["window"]) or {}
         reset_ts = window_evidence.get("reset_ts")
         post_terminal = (_finite_number(terminal_ts) and probe_ts > terminal_ts)
-        post_reset = (_finite_number(reset_ts) and now > reset_ts)
+        # A window reset ends the window instance a deduction was charged
+        # against, so it supersedes only consumption proven terminal inside the
+        # pre-reset window. Consumption after the reset belongs to the live
+        # window and must never be cleared by the reset boundary; a missing
+        # terminal timestamp proves nothing at all.
+        post_reset = (_finite_number(terminal_ts) and _finite_number(reset_ts)
+                      and terminal_ts <= reset_ts and now > reset_ts)
         if not (post_terminal or post_reset):
             continue
         reason = "post-termination probe" if post_terminal else "window reset"
@@ -640,13 +655,17 @@ def _fit_blockers(headroom, cost_estimate):
     if unknown_exclusive and headroom["counted_reservations"]:
         blockers.append("unknown-conversion group-exclusive admission cannot overlap existing reservations")
     for window, state in headroom["windows"].items():
-        estimate = fractions.get(window)
-        if estimate is None:
-            continue
         effective = state["effective_remaining"]
+        estimate = fractions.get(window)
         if effective is None:
             blockers.append(f"missing usable provider remaining fraction for {window}")
-        elif estimate > effective + 1e-12:
+            continue
+        if effective <= 0:
+            blockers.append(f"window {window} has no usable provider headroom")
+            continue
+        if estimate is None:
+            continue
+        if estimate > effective + 1e-12:
             blockers.append(
                 f"insufficient {window} headroom: estimated {estimate:.6f}, effective {effective:.6f}")
     return blockers
@@ -733,12 +752,15 @@ def evaluate_capacity_fit(db, integration, quota_group, windows, cost_estimate, 
     return _write_transaction(db, work)
 
 
-def finalize_admission(db, record, supersedes=None, now=None):
+def finalize_admission(db, record, supersedes=None, now=None, eligibility=None):
     """Serialize, persist and reserve a final admission in one write transaction.
 
     The headroom check, provisional supersession, final admission insert and all
     per-window reservation inserts are atomic. SQLite's immediate write lock is
     the serialization point for concurrent coordinators using the same group.
+    ``eligibility`` is an optional callback receiving the locked headroom; its
+    returned blockers are enforced inside the same transaction, so policy gates
+    such as band eligibility cannot race concurrent admissions.
     """
     now = time.time() if now is None else now
     problems = validate_admission(record)
@@ -754,6 +776,10 @@ def finalize_admission(db, record, supersedes=None, now=None):
         headroom = _evaluate_headroom(db, record["integration"], record["quota_group"],
                                       record["windows"], record["probe_ts"], now)
         blockers = _fit_blockers(headroom, record["cost_estimate"])
+        if not blockers and eligibility is not None:
+            extra = eligibility(headroom)
+            if extra:
+                blockers.extend(extra)
         if blockers:
             raise CapacityAdmissionRejected(blockers)
         if supersedes is not None:
@@ -929,12 +955,16 @@ def human_resolve_attempt_reservations(db, attempt_id, actor, resolution, note, 
 
 
 def stale_reservations(db, now=None):
-    """Return active crash-stale reservations without applying any time-only expiry."""
+    """Return every counted (active or reconciled) reservation visible to operators.
+
+    Reconciled rows still block shared-group admission until superseded or
+    human-resolved, so hiding them would misrepresent why a group is full.
+    Nothing here applies time-only expiry."""
     now = time.time() if now is None else now
     rows = db.execute("""SELECT r.*, a.status AS attempt_status, a.ended_ts AS attempt_ended_ts
         FROM capacity_reservations r
         LEFT JOIN attempts a ON a.id=r.attempt_id
-        WHERE r.status='active'
+        WHERE r.status IN ('active','reconciled')
         ORDER BY r.created_ts, r.id""").fetchall()
     result = []
     for row in rows:

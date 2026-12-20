@@ -197,6 +197,18 @@ def run_task(db, task_text, checkout, inventory, pol, launcher, root=None, now=N
     execution_inventory = integrations.execution_inventory(inventory)
     preview = planmod.build_preview(task_text, execution_inventory, pol)
     if preview["blocked"]:
+        # Inventory-time band eligibility is opt-in blind. Metered frontier
+        # capacity in the opt-in band is assignable in principle: exact
+        # per-phase admission decides at dispatch on fresh evidence. Accept the
+        # relaxed preview only when every frontier assignment is metered and
+        # therefore governed by serialized capacity admission.
+        relaxed = planmod.build_preview(task_text, execution_inventory, pol, opt_in=True)
+        if not relaxed["blocked"] and all(
+                metered_capacity_agent(ph.get("agent"))
+                for ph in relaxed["phases"]
+                if ph.get("allocation") == "frontier"):
+            preview = relaxed
+    if preview["blocked"]:
         return None, "blocked", "preview has unassignable phases; nothing created"
     contexts.checkpoint(checkout)  # fail before creating anything if the checkout is unusable
     repo_id = TS.resolve_repo(db, checkout)
@@ -272,14 +284,33 @@ def model_quota_binding(quota_evidence, model):
 
 
 def planner_family_for_task(db, task_id, inventory):
-    row = db.execute("""SELECT agent, model FROM attempts
+    """Resolve the planner family from durable evidence before live inventory.
+
+    Independence constraints must survive catalog churn: a planner model that
+    leaves the live catalog must not silently drop the exclusion. Returns
+    (family, attempt_found) so callers can fail closed when independence is
+    required but the family cannot be determined for an existing plan attempt.
+    """
+    row = db.execute("""SELECT id, agent, model, evidence FROM attempts
         WHERE task_id=? AND role='plan' ORDER BY started_ts DESC LIMIT 1""",
         (task_id,)).fetchone()
     if row is None:
-        return None
+        return None, False
+    admission = db.execute(
+        "SELECT family FROM capacity_admissions WHERE attempt_id=? AND status='final' "
+        "ORDER BY version DESC LIMIT 1", (row["id"],)).fetchone()
+    if admission is not None and admission["family"]:
+        return admission["family"], True
+    try:
+        evidence = json.loads(row["evidence"] or "{}")
+    except (TypeError, json.JSONDecodeError):
+        evidence = {}
+    pin = evidence.get("model_pin") or {}
+    if pin.get("family"):
+        return pin["family"], True
     entry = next((m for m in inventory
                   if m.get("sub") == row["agent"] and m.get("model") == row["model"]), None)
-    return (entry or {}).get("family")
+    return (entry or {}).get("family"), True
 
 
 def independent_review_required(task):
@@ -297,9 +328,14 @@ def capacity_candidates(db, task, role, assignment, inventory, pol):
     caps = planmod.role_capabilities(caprole, set(task_caps))
     excluded = set()
     if role in ("review", "diagnose") and independent_review_required(task):
-        planner_family = planner_family_for_task(db, task["id"], inventory)
+        planner_family, plan_attempt_found = planner_family_for_task(db, task["id"], inventory)
         if planner_family:
             excluded.add(planner_family)
+        elif plan_attempt_found:
+            # Independence is required but the planner family cannot be proven
+            # from durable evidence or live inventory. Fail closed rather than
+            # weakening family independence through catalog churn.
+            return []
     prefer = pol["family_priors"].get("planning" if caprole == "plan" else "review")
     frontier_required = assignment.get("allocation") == "frontier"
     candidates = []
@@ -381,21 +417,42 @@ def capacity_cost_fingerprint(prompt):
     return hashlib.sha256(canonical.encode()).hexdigest()
 
 
-def capacity_approval_valid(db, task_id, role, cost_fingerprint, candidate, quota_group):
-    row = db.execute(
-        "SELECT data FROM events WHERE task_id=? AND kind='capacity-approved' "
-        "ORDER BY id DESC LIMIT 1", (task_id,)).fetchone()
-    if row is None:
-        return False
-    try:
-        data = json.loads(row["data"] or "{}")
-    except json.JSONDecodeError:
-        return False
-    return (data.get("role") == role
+def capacity_approval_match(db, task_id, role, cost_fingerprint, candidate, quota_group):
+    """Return the matching unconsumed approval event item, or None.
+
+    An approval is valid only while it is the latest requirement/approval pair,
+    no newer capacity-approval-required event supersedes it, and no admission
+    has consumed it. One approval therefore authorizes exactly one finalized
+    admission: consumption is written atomically inside the finalize
+    transaction, so even a crash or a concurrent coordinator cannot reuse it.
+    """
+    state = TS.capacity_approval_state(db, task_id)
+    if state is None or state["approved"] is None:
+        return None
+    approved = state["approved"]
+    data = approved["data"]
+    if not (data.get("role") == role
             and data.get("capacity_cost_fingerprint") == cost_fingerprint
             and data.get("agent") == candidate.get("sub")
             and data.get("model") == candidate.get("model")
-            and data.get("quota_group") == quota_group)
+            and data.get("quota_group") == quota_group):
+        return None
+    rows = db.execute(
+        "SELECT data FROM events WHERE task_id=? AND kind='capacity-approval-consumed' "
+        "AND id>=?", (task_id, approved["id"])).fetchall()
+    for row in rows:
+        try:
+            cdata = json.loads(row["data"] or "{}")
+        except (TypeError, json.JSONDecodeError):
+            continue
+        if cdata.get("approval_event") == approved["id"]:
+            return None
+    return approved
+
+
+def capacity_approval_valid(db, task_id, role, cost_fingerprint, candidate, quota_group):
+    return capacity_approval_match(
+        db, task_id, role, cost_fingerprint, candidate, quota_group) is not None
 
 
 def unknown_conversion_blocker(cost, task):
@@ -524,16 +581,32 @@ def dispatch(db, task, checkout, inventory, pol, launcher, root=None, now=None,
     # launchable integrations; unsupported capacity is never silently used.
     execution_inventory = integrations.execution_inventory(inventory)
     preview = planmod.build_preview(task["request"], execution_inventory, pol)
-    assignment = None
-    if role == "correct":
-        # corrections use the implementation assignment (same or higher effort)
-        assignment = next((p for p in preview["phases"] if p["role"] == "implement"), None)
-    elif role == "diagnose":
-        assignment = next((p for p in preview["phases"] if p["role"] == "review"), None)
-        if assignment and not assignment.get("blocker") and assignment.get("model"):
-            assignment = dict(assignment, allocation="frontier")
-    else:
-        assignment = next((p for p in preview["phases"] if p["role"] == role), None)
+
+    def phase_assignment(preview_obj):
+        if role == "correct":
+            # corrections use the implementation assignment (same or higher effort)
+            return next((ph for ph in preview_obj["phases"] if ph["role"] == "implement"), None)
+        if role == "diagnose":
+            found = next((ph for ph in preview_obj["phases"] if ph["role"] == "review"), None)
+            if found and not found.get("blocker") and found.get("model"):
+                return dict(found, allocation="frontier")
+            return found
+        return next((ph for ph in preview_obj["phases"] if ph["role"] == role), None)
+
+    assignment = phase_assignment(preview)
+    if (assignment is None or assignment.get("blocker") or not assignment.get("model")):
+        # The preview's band eligibility is inventory-time and opt-in blind.
+        # Metered capacity admission is the authoritative gate for shared-quota
+        # launches: it re-evaluates band policy on fresh probe evidence and
+        # gates the opt-in band on exact per-phase approval. Rebuild with the
+        # opt-in band visible so that work can reach that gate; accept the
+        # looser assignment only when it is metered and therefore governed.
+        relaxed = planmod.build_preview(task["request"], execution_inventory, pol, opt_in=True)
+        relaxed_assignment = phase_assignment(relaxed)
+        if (relaxed_assignment is not None and not relaxed_assignment.get("blocker")
+                and relaxed_assignment.get("model")
+                and metered_capacity_agent(relaxed_assignment.get("agent"))):
+            assignment = relaxed_assignment
     if assignment is None or assignment.get("blocker") or not assignment.get("model"):
         blocker = (assignment or {}).get("blocker") or "phase not assignable"
         TS.transition(db, task_id, task["version"], "coordinator", "deferred",
@@ -817,8 +890,42 @@ def dispatch(db, task, checkout, inventory, pol, launcher, root=None, now=None,
         final_record = admission_record(
             task, attempt_id, role, chosen, group, windows, quota_evidence, cost,
             fingerprint, "final", version, lineage_id, alternatives=alternatives)
+
+        def capacity_eligibility(locked_headroom):
+            """Authoritative band/conversion/approval gates inside the write lock.
+
+            The advisory candidate loop classifies with the same functions, but
+            only this in-transaction evaluation is serialized against concurrent
+            coordinators. Approval consumption is written in the same atomic
+            transaction as the admission it authorizes, so one approval can
+            never authorize two admissions.
+            """
+            blockers = []
+            fraction, band, band_blocker = fresh_band_status(
+                locked_headroom, task, role, pol, frontier_required)
+            if band_blocker:
+                blockers.append(band_blocker)
+            conversion = unknown_conversion_blocker(cost, task)
+            if conversion:
+                blockers.append(conversion)
+            if not blockers and band == "opt-in":
+                approval = capacity_approval_match(
+                    db, task_id, role, capacity_cost_fingerprint(prompt), chosen, group)
+                if approval is None:
+                    blockers.append("explicit capacity approval required for opt-in band")
+                else:
+                    db.execute(
+                        "INSERT INTO events (task_id, ts, kind, actor, data) VALUES (?,?,?,?,?)",
+                        (task_id, time.time(), "capacity-approval-consumed", "coordinator",
+                         json.dumps({"approval_event": approval["id"],
+                                     "admission": final_record["id"],
+                                     "attempt_id": attempt_id,
+                                     "role": role})))
+            return blockers
+
         try:
-            CAP.finalize_admission(db, final_record, supersedes=provisional_id, now=admission_now)
+            CAP.finalize_admission(db, final_record, supersedes=provisional_id, now=admission_now,
+                                   eligibility=capacity_eligibility)
         except CAP.CapacityAdmissionRejected as exc:
             return defer_capacity(attempt_id, "; ".join(exc.blockers),
                                   {"role": role, "blockers": exc.blockers})
@@ -908,13 +1015,23 @@ def dispatch(db, task, checkout, inventory, pol, launcher, root=None, now=None,
                       return_phase=role, next_action="resolve launcher error and resume")
         return False, f"launch failed: {exc}"
     except Exception as exc:
-        TS.finish_attempt(db, attempt_id, "launch-failed")
+        # An unexpected exception is not a verified pre-effect failure: the
+        # terminal may already exist and a worker may be running. Preserve the
+        # ambiguity exactly like a lost receipt — no ended_ts, no terminal
+        # reconciliation, active reservations stay counted — and reconcile the
+        # original launch before anything else may happen on this task.
+        TS.update_attempt_evidence(db, attempt_id,
+                                   {"launch_error": str(exc), "unexpected_launch_exception": True})
+        TS.set_attempt_status(db, attempt_id, "launch-ambiguous")
+        if quota_probe_cache is not None:
+            quota_probe_cache.invalidate(agent)
         fresh = latest_task(db, task_id)
-        TS.transition(db, task_id, fresh["version"], "coordinator", "launch-failed",
-                      {"error": str(exc)}, state="blocked", owner=None,
-                      return_phase=role,
-                      next_action="human review required: unexpected launcher error")
-        return False, f"launch failed: {exc}"
+        TS.transition(db, task_id, fresh["version"], "coordinator", "launch-receipt-lost",
+                      {"attempt": attempt_id, "error": str(exc)},
+                      state="blocked", owner=None, return_phase=role,
+                      next_action="run `subr resume` to reconcile the original launch; "
+                                  "do not start another worker")
+        return False, f"launch outcome ambiguous after unexpected error: {exc}"
 
     patch = {"receipt": normalize_receipt(receipt)}
     if isinstance(receipt, dict) and receipt.get("recovery"):

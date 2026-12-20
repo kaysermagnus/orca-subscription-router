@@ -288,6 +288,231 @@ class TestCapacityAdmissionDispatch(ExecCase):
             "SELECT * FROM capacity_admissions WHERE status='final'").fetchone()
         self.assertIsNotNone(final)
 
+    def opt_in_inventory(self):
+        inv = []
+        for m in full_inventory():
+            m = dict(m)
+            if m.get("tier") == "frontier" and m.get("sub") == "antigravity":
+                m["frontier_fraction"] = 0.03
+            inv.append(m)
+        return inv
+
+    def opt_in_pol(self):
+        return P.load_policy({"orchestration": {"capacity": {
+            "cost_class_thresholds": {"medium": 100, "large": 500},
+            "unknown_conversion_fractions": {"5h": 0.01, "weekly": 0.01},
+        }}})
+
+    def test_opt_in_approval_reachable_when_inventory_reports_opt_in_band(self):
+        """Regression: inventory itself in the opt-in band must reach the
+        capacity approval gate instead of deferring in the preview."""
+        pol = self.opt_in_pol()
+        inv = self.opt_in_inventory()
+        probe = fake_capacity_probe({"Gemini Models": 0.03, "Claude and GPT models": 0.03})
+        tid, action, detail = supervised_run(
+            self.db, "refactor reporting across services", self.checkout,
+            inv, pol, self.launcher, capacity_probe=probe)
+        task = TS.get_task(self.db, tid)
+        self.artifact(task, "research")
+        supervised_resume(self.db, task, self.checkout, inv, pol, self.launcher,
+                          capacity_probe=probe)
+        task = TS.get_task(self.db, tid)
+        self.assertEqual(task["state"], "waiting_user",
+                         f"opt-in band must await approval, not defer: {task['state']} "
+                         f"{task['next_action']}")
+        self.assertIn("capacity", task["next_action"])
+        stdout = StringIO()
+        with redirect_stdout(stdout):
+            rc = climod._task_action(SimpleNamespace(id=tid), "approve")
+        self.assertEqual(rc, 0)
+        task = TS.get_task(self.db, tid)
+        action, detail = supervised_resume(self.db, task, self.checkout, inv, pol,
+                                           self.launcher, capacity_probe=probe)
+        task = TS.get_task(self.db, tid)
+        self.assertEqual(task["state"], "planning",
+                         f"approved opt-in phase must launch: {task['state']} {detail}")
+        self.assertEqual(len(self.launched), 2)
+
+    def test_opt_in_approval_is_single_use(self):
+        """Regression: one approval authorizes exactly one finalized admission;
+        a failed approved attempt needs fresh approval for retry."""
+        pol = self.opt_in_pol()
+        inv = self.opt_in_inventory()
+        probe = fake_capacity_probe({"Gemini Models": 0.03, "Claude and GPT models": 0.03})
+        tid, action, detail = supervised_run(
+            self.db, "refactor reporting across services", self.checkout,
+            inv, pol, self.launcher, capacity_probe=probe)
+        task = TS.get_task(self.db, tid)
+        self.artifact(task, "research")
+        supervised_resume(self.db, task, self.checkout, inv, pol, self.launcher,
+                          capacity_probe=probe)
+        stdout = StringIO()
+        with redirect_stdout(stdout):
+            climod._task_action(SimpleNamespace(id=tid), "approve")
+        task = TS.get_task(self.db, tid)
+        supervised_resume(self.db, task, self.checkout, inv, pol, self.launcher,
+                          capacity_probe=probe)
+        task = TS.get_task(self.db, tid)
+        self.assertEqual(task["state"], "planning")
+        self.assertEqual(len(self.launched), 2)
+        consumed = self.db.execute(
+            "SELECT data FROM events WHERE task_id=? AND kind='capacity-approval-consumed'",
+            (tid,)).fetchone()
+        self.assertIsNotNone(consumed)
+        cdata = json.loads(consumed["data"])
+        approval_event = self.db.execute(
+            "SELECT data FROM events WHERE task_id=? AND kind='capacity-approved'",
+            (tid,)).fetchone()
+        adata = json.loads(approval_event["data"])
+        candidate = {"sub": adata["agent"], "model": adata["model"]}
+        # The consumed approval no longer matches, even for identical parameters.
+        self.assertIsNone(EX.capacity_approval_match(
+            self.db, tid, adata["role"], adata["capacity_cost_fingerprint"],
+            candidate, adata["quota_group"]))
+        # A redispatch of the same phase must re-enter the approval gate rather
+        # than silently launching on the consumed approval.
+        self.artifact(task, "plan", status="failed")
+        action, detail = supervised_resume(self.db, task, self.checkout, inv, pol,
+                                           self.launcher, capacity_probe=probe)
+        metered_launches = [l for l in self.launched if l["agent"] == "antigravity"]
+        self.assertEqual(len(metered_launches), 1,
+                         "no second metered launch may reuse the consumed approval")
+
+    def test_capacity_approval_match_rejects_fingerprint_mismatch(self):
+        pol = self.opt_in_pol()
+        inv = self.opt_in_inventory()
+        probe = fake_capacity_probe({"Gemini Models": 0.03, "Claude and GPT models": 0.03})
+        tid, action, detail = supervised_run(
+            self.db, "refactor reporting across services", self.checkout,
+            inv, pol, self.launcher, capacity_probe=probe)
+        task = TS.get_task(self.db, tid)
+        self.artifact(task, "research")
+        supervised_resume(self.db, task, self.checkout, inv, pol, self.launcher,
+                          capacity_probe=probe)
+        stdout = StringIO()
+        with redirect_stdout(stdout):
+            climod._task_action(SimpleNamespace(id=tid), "approve")
+        approval = self.db.execute(
+            "SELECT data FROM events WHERE task_id=? AND kind='capacity-approved'",
+            (tid,)).fetchone()
+        data = json.loads(approval["data"])
+        fp = data["capacity_cost_fingerprint"]
+        candidate = {"sub": data["agent"], "model": data["model"]}
+        group = data["quota_group"]
+        self.assertIsNotNone(EX.capacity_approval_match(
+            self.db, tid, data["role"], fp, candidate, group))
+        self.assertIsNone(EX.capacity_approval_match(
+            self.db, tid, data["role"], fp + "ff", candidate, group))
+        self.assertIsNone(EX.capacity_approval_match(
+            self.db, tid, "review", fp, candidate, group))
+        other = "Gemini Models" if group != "Gemini Models" else "Claude and GPT models"
+        self.assertIsNone(EX.capacity_approval_match(
+            self.db, tid, data["role"], fp, candidate, other))
+
+    def test_large_noncritical_unknown_conversion_defers(self):
+        """Regression: large noncritical work with unknown conversion and no
+        bounded estimate defers even at high headroom; it never silently
+        launches and never waits for an approval that cannot authorize it."""
+        pol = P.load_policy({"orchestration": {"capacity": {
+            "cost_class_thresholds": {"medium": 100, "large": 500},
+        }}})
+        probe = fake_capacity_probe({"Gemini Models": 0.9, "Claude and GPT models": 0.9})
+        tid, action, detail = supervised_run(
+            self.db, "refactor reporting across services", self.checkout,
+            self.inv, pol, self.launcher, capacity_probe=probe)
+        task = TS.get_task(self.db, tid)
+        self.artifact(task, "research")
+        supervised_resume(self.db, task, self.checkout, self.inv, pol, self.launcher,
+                          capacity_probe=probe)
+        task = TS.get_task(self.db, tid)
+        self.assertEqual(task["state"], "deferred",
+                         f"large unknown-conversion work must defer: {task['state']}")
+        self.assertIn("capacity", task["next_action"])
+        self.assertEqual(len(self.launched), 1)
+        self.assertEqual(self.db.execute(
+            "SELECT COUNT(*) c FROM capacity_reservations").fetchone()["c"], 0)
+
+    def test_planner_family_survives_catalog_churn(self):
+        """Regression: family independence is resolved from durable evidence, so
+        a planner model leaving the live catalog cannot weaken the exclusion."""
+        tid, action, detail = self.start("production payment authorization migration")
+        task = TS.get_task(self.db, tid)
+        self.artifact(task, "research")
+        supervised_resume(self.db, task, self.checkout, self.inv, self.pol, self.launcher)
+        task = TS.get_task(self.db, tid)
+        self.assertEqual(task["state"], "planning")
+        plan_row = self.db.execute(
+            "SELECT agent, model FROM attempts WHERE task_id=? AND role='plan'",
+            (tid,)).fetchone()
+        # Drop the planner's model from the live catalog entirely.
+        inv = [m for m in full_inventory()
+               if not (m.get("sub") == plan_row["agent"] and m.get("model") == plan_row["model"])]
+        family, found = EX.planner_family_for_task(self.db, tid, inv)
+        self.assertTrue(found)
+        self.assertIsNotNone(family, "durable capacity/pin evidence must survive catalog churn")
+        # And the candidates for an independent review still exclude that family.
+        task = TS.get_task(self.db, tid)
+        assignment = {"agent": "antigravity", "model": "gemini-4-neon", "allocation": "frontier"}
+        candidates = EX.capacity_candidates(self.db, task, "review", assignment, inv, self.pol)
+        self.assertTrue(candidates)
+        planner = next(m for m in full_inventory()
+                       if m.get("sub") == plan_row["agent"] and m.get("model") == plan_row["model"])
+        self.assertNotIn(planner.get("family"),
+                         {c.get("family") for c in candidates})
+
+    def test_undeterminable_planner_family_fails_closed(self):
+        """Regression: when independence is required but no durable family
+        evidence exists, reselection fails closed instead of weakening."""
+        repo = TS.resolve_repo(self.db, self.checkout)
+        tid = TS.create_task(self.db, repo, "production payment authorization migration")
+        # A plan attempt exists but carries no durable family evidence at all.
+        TS.record_attempt(self.db, tid, "att-bare-plan", "plan", "plan",
+                          "antigravity", "claude-opus-5-5")
+        inv = [m for m in full_inventory() if m.get("model") != "claude-opus-5-5"]
+        task = dict(TS.get_task(self.db, tid), level="critical")
+        assignment = {"agent": "antigravity", "model": "gemini-4-neon", "allocation": "frontier"}
+        candidates = EX.capacity_candidates(self.db, task, "review", assignment, inv, self.pol)
+        self.assertEqual(candidates, [])
+
+    def test_unexpected_launch_exception_keeps_reservation_counted(self):
+        """Regression: an unexpected launcher exception after admission leaves
+        the attempt launch-ambiguous with no ended_ts; the crash-stale sweep
+        must not free the reservation."""
+        pol = self.opt_in_pol()
+        inv = self.opt_in_inventory()
+        probe = fake_capacity_probe({"Gemini Models": 0.9, "Claude and GPT models": 0.9})
+        real_launcher = self.launcher
+        calls = []
+        def flaky(agent, model, prompt, cwd, **kwargs):
+            calls.append(agent)
+            if agent == "antigravity":
+                raise RuntimeError("receipt pipe exploded")
+            return real_launcher(agent, model, prompt, cwd, **kwargs)
+        tid, action, detail = supervised_run(
+            self.db, "refactor reporting across services", self.checkout,
+            inv, pol, flaky, capacity_probe=probe)
+        task = TS.get_task(self.db, tid)
+        self.artifact(task, "research")
+        supervised_resume(self.db, task, self.checkout, inv, pol, flaky,
+                          capacity_probe=probe)
+        task = TS.get_task(self.db, tid)
+        self.assertEqual(task["state"], "blocked", detail)
+        row = self.db.execute(
+            "SELECT status, ended_ts FROM attempts WHERE task_id=? AND agent='antigravity'",
+            (tid,)).fetchone()
+        self.assertEqual(row["status"], "launch-ambiguous")
+        self.assertIsNone(row["ended_ts"])
+        active = self.db.execute(
+            "SELECT COUNT(*) c FROM capacity_reservations WHERE status='active'").fetchone()["c"]
+        self.assertGreater(active, 0)
+        # Sweep across many resumes: nothing is released while unproven.
+        for _ in range(2):
+            supervised_resume(self.db, task, self.checkout, inv, pol, flaky,
+                              capacity_probe=probe)
+        active_after = self.db.execute(
+            "SELECT COUNT(*) c FROM capacity_reservations WHERE status='active'").fetchone()["c"]
+        self.assertEqual(active, active_after)
+
     def test_terminal_artifact_reconciles_reservation_once_before_later_admission(self):
         tid = self.reach_plan()
         final = self.db.execute(
@@ -865,8 +1090,17 @@ class TestDeferredAndBlocked(ExecCase):
         task = TS.get_task(self.db, tid)
         self.assertEqual(task["state"], "blocked")
         self.assertIsNone(task["owner"])
-        self.assertNotIn("resume", task["next_action"])
-        self.assertIn("human review", task["next_action"])
+        # An unexpected exception is not a verified pre-effect failure: the
+        # attempt must stay launch-ambiguous (no ended_ts) and the task may only
+        # be reconciled, never silently retried.
+        self.assertIn("reconcile", task["next_action"])
+        self.assertIn("do not start another worker", task["next_action"])
+        row = self.db.execute(
+            "SELECT status, ended_ts, evidence FROM attempts WHERE task_id=?", (tid,)).fetchone()
+        self.assertEqual(row["status"], "launch-ambiguous")
+        self.assertIsNone(row["ended_ts"])
+        evidence = json.loads(row["evidence"])
+        self.assertTrue(evidence["unexpected_launch_exception"])
 
     def test_definite_pre_effect_launch_error_is_resumable_deferral(self):
         def bad_launcher(agent, model, prompt, cwd):

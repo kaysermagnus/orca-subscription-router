@@ -852,6 +852,47 @@ class TestReservationPrimitives(CapacityCase):
         self.assertIsNone(CAP.get_admission(self.db, record["id"]))
         self.assertEqual(self.reservation_rows(), [])
 
+    def test_exhausted_window_rejected_even_when_conversion_unknown(self):
+        """Regression: unknown-conversion admissions must fail closed on
+        exhausted or unusable windows instead of skipping the fit check."""
+        record = self.admission(fractions={"5h": None, "weekly": None},
+                                remaining={"5h": 0.0, "weekly": 0.8})
+        with self.assertRaises(CAP.CapacityAdmissionRejected) as raised:
+            CAP.finalize_admission(self.db, record)
+        self.assertTrue(any("no usable provider headroom" in b for b in raised.exception.blockers))
+        self.assertIsNone(CAP.get_admission(self.db, record["id"]))
+        self.assertEqual(self.reservation_rows(), [])
+
+    def test_finalize_eligibility_enforced_inside_transaction(self):
+        """Regression: the eligibility callback runs inside the write
+        transaction; its blockers reject atomically and its writes commit
+        atomically with the admission."""
+        rejected = self.admission("adm-ineligible")
+        calls = []
+        def blocking_eligibility(headroom):
+            calls.append(headroom)
+            return ["fresh band policy denies this work"]
+        with self.assertRaises(CAP.CapacityAdmissionRejected) as raised:
+            CAP.finalize_admission(self.db, rejected, eligibility=blocking_eligibility)
+        self.assertIn("fresh band policy denies this work", raised.exception.blockers)
+        self.assertEqual(len(calls), 1)
+        self.assertIsNone(CAP.get_admission(self.db, rejected["id"]))
+        self.assertEqual(self.reservation_rows(), [])
+
+        accepted = self.admission("adm-eligible")
+        def consuming_eligibility(headroom):
+            self.db.execute(
+                "INSERT INTO events (task_id, ts, kind, actor, data) VALUES (?,?,?,?,?)",
+                (self.task_id, 1.0, "capacity-approval-consumed", "coordinator",
+                 '{"approval_event": 7}'))
+            return []
+        CAP.finalize_admission(self.db, accepted, eligibility=consuming_eligibility)
+        self.assertIsNotNone(CAP.get_admission(self.db, accepted["id"]))
+        event = self.db.execute(
+            "SELECT kind FROM events WHERE task_id=? AND kind='capacity-approval-consumed'",
+            (self.task_id,)).fetchone()
+        self.assertIsNotNone(event)
+
     def test_lineage_version_must_be_the_next_version(self):
         provisional = self.admission("adm-skipped", version=1, status="provisional")
         CAP.record_admission(self.db, provisional)
@@ -1031,12 +1072,34 @@ class TestReservationPrimitives(CapacityCase):
         self.assertEqual(changed, 0)
         rows = {row["window"]: row for row in self.reservation_rows()}
         self.assertEqual(rows["5h"]["status"], "reconciled")
+        # Once the reset passes, consumption terminal in the pre-reset window is
+        # superseded even by a probe that pre-dates termination: the deduction
+        # belonged to the ended window instance, which the reset itself proves.
         changed = CAP.supersede_reconciled_by_probe(
             self.db, "antigravity", "third-party", windows, probe_ts=199.0, now=450.0)
         self.assertEqual(changed, 1)
         rows = {row["window"]: row for row in self.reservation_rows()}
         self.assertEqual(rows["5h"]["status"], "superseded")
         self.assertEqual(rows["weekly"]["status"], "reconciled")
+
+    def test_reset_never_supersedes_post_reset_consumption(self):
+        CAP.finalize_admission(self.db, self.admission())
+        CAP.reconcile_attempt_reservations(
+            self.db, "att-base", terminal=True, zero_usage=False,
+            terminal_ts=405.0, now=406.0)
+        windows = {"5h": {"reset_ts": 400.0}, "weekly": {"reset_ts": None}}
+        # Consumption terminated after the reset: the reset boundary says nothing
+        # about it even after the reset passes, because it belongs to the live
+        # window instance.
+        changed = CAP.supersede_reconciled_by_probe(
+            self.db, "antigravity", "third-party", windows, probe_ts=404.0, now=420.0)
+        self.assertEqual(changed, 0)
+        self.assertEqual({row["status"] for row in self.reservation_rows()}, {"reconciled"})
+        # But post-termination probe evidence still supersedes it honestly.
+        changed = CAP.supersede_reconciled_by_probe(
+            self.db, "antigravity", "third-party", windows, probe_ts=406.0, now=420.0)
+        rows = {row["window"]: row for row in self.reservation_rows()}
+        self.assertEqual(rows["5h"]["status"], "superseded")
 
     def test_unknown_conversion_null_reservation_is_group_exclusive(self):
         record = self.admission(fractions={"5h": None, "weekly": None})
