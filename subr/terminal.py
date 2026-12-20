@@ -44,7 +44,7 @@ _USAGE_LIMIT_PATTERNS = tuple(re.compile(p, re.IGNORECASE) for p in (
     r"insufficient_quota",
 ))
 _RESET_PATTERN = re.compile(
-    r"resets in ((?:\d+\s*(?:hours?|days?|minutes?|seconds?|[dhms](?![a-z]))\s*)*?\d+\s*(?:hours?|days?|minutes?|seconds?|[dhms](?![a-z])))(?=\s|$|[.,;)])",
+    r"resets in ((?:\d+\s*(?:hours?|days?|minutes?|seconds?|[dhms](?![a-z]))\s*)+)",
     re.IGNORECASE)
 _WINDOW_PATTERN = re.compile(r"(\d+)[ -](hour|day|week)(?:ly)?\b", re.IGNORECASE)
 _RATE_LIMIT_PATTERN = re.compile(
@@ -67,7 +67,7 @@ def classify_provider_error(text):
     if exhausted:
         return {
             "class": "usage-limit",
-            "reset_evidence": reset.group(0) if reset else None,
+            "reset_evidence": reset.group(0).rstrip() if reset else None,
             "window_evidence": window.group(0) if window else None,
         }
     return {
@@ -103,7 +103,7 @@ def scan_agy_stream(path):
         "init_seen": False, "terminal": None, "terminal_index": None,
         "usage": None, "partial_usage_observed": False,
         "mutating_actions": [], "conversation_id": None,
-        "contradictory_terminal": False,
+        "contradictory_terminal": False, "scan_error": None,
         "_mutating_seen": set(),
     }
     if not path or not os.path.exists(path):
@@ -183,11 +183,12 @@ def scan_agy_stream(path):
                             # distrust the terminal declaration entirely.
                             scan["contradictory_terminal"] = True
 
-        except OSError:
+        except OSError as exc:
             # A mid-read I/O error degrades the stream to what was scanned
             # so far — the same shape as a crash-truncated log — rather
-            # than crashing every future resume of this attempt.
-            pass
+            # than crashing every future resume of this attempt. The marker
+            # keeps partial evidence distinguishable from a complete scan.
+            scan["scan_error"] = f"stream read truncated: {exc}"
     try:
         scan["mtime"] = os.lstat(path).st_mtime
     except OSError:

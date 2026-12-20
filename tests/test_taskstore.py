@@ -1,5 +1,6 @@
-import sqlite3
 """Tests for the SQLite task store: identity, transitions, interactions."""
+
+import sqlite3
 import os
 import sys
 import tempfile

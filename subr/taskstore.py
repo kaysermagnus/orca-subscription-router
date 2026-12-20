@@ -67,9 +67,11 @@ class _write_transaction:
 
     def __exit__(self, exc_type, exc, tb):
         if self.nested:
-            if exc_type is not None:
-                self.db.execute(f"ROLLBACK TO {self.savepoint}")
-            self.db.execute(f"RELEASE {self.savepoint}")
+            try:
+                if exc_type is not None:
+                    self.db.execute(f"ROLLBACK TO {self.savepoint}")
+            finally:
+                self.db.execute(f"RELEASE {self.savepoint}")
             return False
         if exc_type is not None:
             if self.db.in_transaction:

@@ -507,11 +507,30 @@ class TestSecondRoundRegressions(TerminalCase):
         self.assertTrue(scan["present"])
 
     def test_devin_probe_requires_verified_binding_not_mere_shape(self):
-        receipt = {"runtime_pin": {"method": "devin-session-db", "status": "pending",
-                                   "pin": "swe-2-1-high", "session_id": "sess-x",
-                                   "working_directory": "/checkout"}}
-        self.assertIsNone(TM.devin_session_probe(receipt, {}),
-                          "a pending pin carrying a session shape must never bind")
+        import sqlite3
+        dbpath = os.path.join(self.tmp, "probe-gate.db")
+        db = sqlite3.connect(dbpath)
+        db.execute("CREATE TABLE sessions (id TEXT PRIMARY KEY, last_activity_at INTEGER)")
+        db.execute("INSERT INTO sessions (id, last_activity_at) VALUES ('sess-x', 1700000000)")
+        db.commit()
+        db.close()
+        old_env = os.environ.get("SUBR_DEVIN_DB")
+        os.environ["SUBR_DEVIN_DB"] = dbpath
+        try:
+            receipt = {"runtime_pin": {"method": "devin-session-db", "status": "pending",
+                                       "pin": "swe-2-1-high", "session_id": "sess-x",
+                                       "working_directory": "/checkout"}}
+            self.assertIsNone(TM.devin_session_probe(receipt, {}),
+                              "a pending pin carrying a session shape must never bind")
+            receipt["runtime_pin"]["status"] = "verified"
+            self.assertEqual(TM.devin_session_probe(receipt, {}),
+                             {"session_id": "sess-x", "last_activity_at": 1700000000.0},
+                             "a verified pin with the same shape must bind")
+        finally:
+            if old_env is None:
+                os.environ.pop("SUBR_DEVIN_DB", None)
+            else:
+                os.environ["SUBR_DEVIN_DB"] = old_env
 
 
 class FakeCompleted:
