@@ -291,9 +291,17 @@ def planner_family_for_task(db, task_id, inventory):
     (family, attempt_found) so callers can fail closed when independence is
     required but the family cannot be determined for an existing plan attempt.
     """
+    # The planner whose artifact actually feeds the pipeline is the latest
+    # successful plan attempt; fall back to the latest attempt of any status so
+    # that independence is never silently dropped when planning is struggling.
+    # started_ts ties break deterministically by rowid.
     row = db.execute("""SELECT id, agent, model, evidence FROM attempts
-        WHERE task_id=? AND role='plan' ORDER BY started_ts DESC LIMIT 1""",
-        (task_id,)).fetchone()
+        WHERE task_id=? AND role='plan' AND status='success'
+        ORDER BY started_ts DESC, rowid DESC LIMIT 1""", (task_id,)).fetchone()
+    if row is None:
+        row = db.execute("""SELECT id, agent, model, evidence FROM attempts
+            WHERE task_id=? AND role='plan' ORDER BY started_ts DESC, rowid DESC LIMIT 1""",
+            (task_id,)).fetchone()
     if row is None:
         return None, False
     admission = db.execute(
@@ -305,7 +313,11 @@ def planner_family_for_task(db, task_id, inventory):
         evidence = json.loads(row["evidence"] or "{}")
     except (TypeError, json.JSONDecodeError):
         evidence = {}
-    pin = evidence.get("model_pin") or {}
+    if not isinstance(evidence, dict):
+        evidence = {}
+    pin = evidence.get("model_pin")
+    if not isinstance(pin, dict):
+        pin = {}
     if pin.get("family"):
         return pin["family"], True
     entry = next((m for m in inventory
@@ -437,6 +449,22 @@ def capacity_approval_match(db, task_id, role, cost_fingerprint, candidate, quot
             and data.get("model") == candidate.get("model")
             and data.get("quota_group") == quota_group):
         return None
+    # An approval authorizes one expenditure of the exact approved cost. Any
+    # finalized admission for this phase recorded after the approval — in any
+    # band, opt-in or not — means that expenditure already happened. Because
+    # only final admissions create reservations, reservation existence is the
+    # durable proof; this holds even when the band was green and no opt-in
+    # consumption event was written.
+    row_ts = db.execute("SELECT ts FROM events WHERE id=?", (approved["id"],)).fetchone()
+    approval_ts = row_ts["ts"] if row_ts is not None else None
+    if approval_ts is not None:
+        spent = db.execute(
+            """SELECT COUNT(*) c FROM capacity_reservations r
+               JOIN capacity_admissions a ON a.id=r.admission_id
+               WHERE a.task_id=? AND a.role=? AND r.created_ts>=?""",
+            (task_id, role, approval_ts)).fetchone()["c"]
+        if spent:
+            return None
     rows = db.execute(
         "SELECT data FROM events WHERE task_id=? AND kind='capacity-approval-consumed' "
         "AND id>=?", (task_id, approved["id"])).fetchall()
@@ -444,7 +472,12 @@ def capacity_approval_match(db, task_id, role, cost_fingerprint, candidate, quot
         try:
             cdata = json.loads(row["data"] or "{}")
         except (TypeError, json.JSONDecodeError):
-            continue
+            cdata = None
+        if not isinstance(cdata, dict):
+            # A consumption row that cannot be read proves nothing either way.
+            # Fail closed exactly like malformed reservation evidence: the
+            # approval stays unusable until an operator resolves the evidence.
+            return None
         if cdata.get("approval_event") == approved["id"]:
             return None
     return approved

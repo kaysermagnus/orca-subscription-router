@@ -893,6 +893,24 @@ class TestReservationPrimitives(CapacityCase):
             (self.task_id,)).fetchone()
         self.assertIsNotNone(event)
 
+        # A rejected finalization must roll back eligibility side effects in the
+        # same transaction: no consumption without the admission it authorizes.
+        rolled_back = self.admission("adm-rollback")
+        def writing_then_blocking_eligibility(headroom):
+            self.db.execute(
+                "INSERT INTO events (task_id, ts, kind, actor, data) VALUES (?,?,?,?,?)",
+                (self.task_id, 2.0, "capacity-approval-consumed", "coordinator",
+                 '{"approval_event": 8}'))
+            return ["denied after writing"]
+        with self.assertRaises(CAP.CapacityAdmissionRejected):
+            CAP.finalize_admission(self.db, rolled_back,
+                                   eligibility=writing_then_blocking_eligibility)
+        self.assertIsNone(CAP.get_admission(self.db, rolled_back["id"]))
+        phantom = self.db.execute(
+            "SELECT data FROM events WHERE task_id=? AND kind='capacity-approval-consumed'",
+            (self.task_id,)).fetchall()
+        self.assertEqual([json.loads(row["data"])["approval_event"] for row in phantom], [7])
+
     def test_lineage_version_must_be_the_next_version(self):
         provisional = self.admission("adm-skipped", version=1, status="provisional")
         CAP.record_admission(self.db, provisional)
@@ -1098,8 +1116,10 @@ class TestReservationPrimitives(CapacityCase):
         # But post-termination probe evidence still supersedes it honestly.
         changed = CAP.supersede_reconciled_by_probe(
             self.db, "antigravity", "third-party", windows, probe_ts=406.0, now=420.0)
+        self.assertEqual(changed, 2)
         rows = {row["window"]: row for row in self.reservation_rows()}
         self.assertEqual(rows["5h"]["status"], "superseded")
+        self.assertEqual(rows["weekly"]["status"], "superseded")
 
     def test_unknown_conversion_null_reservation_is_group_exclusive(self):
         record = self.admission(fractions={"5h": None, "weekly": None})

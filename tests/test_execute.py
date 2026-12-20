@@ -369,14 +369,33 @@ class TestCapacityAdmissionDispatch(ExecCase):
         self.assertIsNone(EX.capacity_approval_match(
             self.db, tid, adata["role"], adata["capacity_cost_fingerprint"],
             candidate, adata["quota_group"]))
-        # A redispatch of the same phase must re-enter the approval gate rather
-        # than silently launching on the consumed approval.
-        self.artifact(task, "plan", status="failed")
+        # End-to-end proof through a real same-phase redispatch: rewind the
+        # approved attempt into a verified pre-effect failure (zero usage,
+        # reservations released, phase deferred), then retry. The exact same
+        # plan phase with the exact same fingerprint must re-enter the approval
+        # gate instead of launching on the consumed approval.
+        metered_before = len([l for l in self.launched if l["agent"] == "antigravity"])
+        row = self.db.execute(
+            "SELECT id FROM attempts WHERE task_id=? AND role='plan' AND status='dispatched'",
+            (tid,)).fetchone()
+        EX.finish_terminal_attempt(self.db, row["id"], "launch-failed", zero_usage=True,
+                                   proof=EX.zero_usage_proof("launcher-pre-effect",
+                                                             launchmod.LaunchError("simulated")))
+        fresh = TS.get_task(self.db, tid)
+        TS.transition(self.db, tid, fresh["version"], "coordinator", "launch-failed",
+                      {"error": "simulated"}, state="deferred", owner=None,
+                      return_phase="plan", next_action="resolve launcher error and resume")
+        task = TS.get_task(self.db, tid)
         action, detail = supervised_resume(self.db, task, self.checkout, inv, pol,
                                            self.launcher, capacity_probe=probe)
-        metered_launches = [l for l in self.launched if l["agent"] == "antigravity"]
-        self.assertEqual(len(metered_launches), 1,
-                         "no second metered launch may reuse the consumed approval")
+        task = TS.get_task(self.db, tid)
+        metered = [l for l in self.launched if l["agent"] == "antigravity"]
+        self.assertEqual(len(metered), metered_before,
+                         "no metered relaunch may reuse the consumed approval")
+        self.assertEqual(task["state"], "waiting_user",
+                         f"exact same phase must re-await approval: {task['state']} / "
+                         f"{task['next_action']}")
+        self.assertIn("capacity", task["next_action"])
 
     def test_capacity_approval_match_rejects_fingerprint_mismatch(self):
         pol = self.opt_in_pol()
@@ -432,6 +451,50 @@ class TestCapacityAdmissionDispatch(ExecCase):
         self.assertEqual(self.db.execute(
             "SELECT COUNT(*) c FROM capacity_reservations").fetchone()["c"], 0)
 
+    def test_malformed_consumption_event_fails_closed(self):
+        """Regression: an unreadable capacity-approval-consumed row must not
+        silently reactivate a consumed approval."""
+        pol = self.opt_in_pol()
+        inv = self.opt_in_inventory()
+        probe = fake_capacity_probe({"Gemini Models": 0.03, "Claude and GPT models": 0.03})
+        tid, action, detail = supervised_run(
+            self.db, "refactor reporting across services", self.checkout,
+            inv, pol, self.launcher, capacity_probe=probe)
+        task = TS.get_task(self.db, tid)
+        self.artifact(task, "research")
+        supervised_resume(self.db, task, self.checkout, inv, pol, self.launcher,
+                          capacity_probe=probe)
+        stdout = StringIO()
+        with redirect_stdout(stdout):
+            climod._task_action(SimpleNamespace(id=tid), "approve")
+        approval = self.db.execute(
+            "SELECT id, data FROM events WHERE task_id=? AND kind='capacity-approved'",
+            (tid,)).fetchone()
+        data = json.loads(approval["data"])
+        candidate = {"sub": data["agent"], "model": data["model"]}
+        fp = data["capacity_cost_fingerprint"]
+        group = data["quota_group"]
+        self.assertIsNotNone(EX.capacity_approval_match(self.db, tid, "plan", fp, candidate, group))
+        # Corrupt consumption evidence: not valid JSON at all.
+        self.db.execute(
+            "INSERT INTO events (task_id, ts, kind, actor, data) VALUES (?,?,?,?,?)",
+            (tid, time.time(), "capacity-approval-consumed", "coordinator", "{not json"))
+        self.db.commit()
+        self.assertIsNone(EX.capacity_approval_match(self.db, tid, "plan", fp, candidate, group))
+        # Non-dict JSON consumption evidence fails equally closed — exercised
+        # independently by removing the decode-error row first, so the loop
+        # actually reaches the non-dict row.
+        self.db.execute(
+            "DELETE FROM events WHERE task_id=? AND kind='capacity-approval-consumed'", (tid,))
+        self.db.commit()
+        self.assertIsNotNone(EX.capacity_approval_match(self.db, tid, "plan", fp, candidate, group),
+                             "control: with consumption rows gone the approval matches again")
+        self.db.execute(
+            "INSERT INTO events (task_id, ts, kind, actor, data) VALUES (?,?,?,?,?)",
+            (tid, time.time(), "capacity-approval-consumed", "coordinator", "[1,2]"))
+        self.db.commit()
+        self.assertIsNone(EX.capacity_approval_match(self.db, tid, "plan", fp, candidate, group))
+
     def test_planner_family_survives_catalog_churn(self):
         """Regression: family independence is resolved from durable evidence, so
         a planner model leaving the live catalog cannot weaken the exclusion."""
@@ -473,6 +536,93 @@ class TestCapacityAdmissionDispatch(ExecCase):
         assignment = {"agent": "antigravity", "model": "gemini-4-neon", "allocation": "frontier"}
         candidates = EX.capacity_candidates(self.db, task, "review", assignment, inv, self.pol)
         self.assertEqual(candidates, [])
+
+    def test_intervening_admission_invalidates_approval_in_any_band(self):
+        """Regression: an approval is single-expenditure even when the first
+        launch after it ran in a recovered green band and never wrote an
+        opt-in consumption event."""
+        pol = self.opt_in_pol()
+        inv = self.opt_in_inventory()
+        probe = fake_capacity_probe({"Gemini Models": 0.03, "Claude and GPT models": 0.03})
+        tid, action, detail = supervised_run(
+            self.db, "refactor reporting across services", self.checkout,
+            inv, pol, self.launcher, capacity_probe=probe)
+        task = TS.get_task(self.db, tid)
+        self.artifact(task, "research")
+        supervised_resume(self.db, task, self.checkout, inv, pol, self.launcher,
+                          capacity_probe=probe)
+        stdout = StringIO()
+        with redirect_stdout(stdout):
+            climod._task_action(SimpleNamespace(id=tid), "approve")
+        approval = self.db.execute(
+            "SELECT data FROM events WHERE task_id=? AND kind='capacity-approved'",
+            (tid,)).fetchone()
+        data = json.loads(approval["data"])
+        candidate = {"sub": data["agent"], "model": data["model"]}
+        fp = data["capacity_cost_fingerprint"]
+        group = data["quota_group"]
+        self.assertIsNotNone(EX.capacity_approval_match(self.db, tid, "plan", fp, candidate, group))
+        # Simulate the approved phase having finalized an admission after the
+        # approval (e.g. the band recovered and no opt-in consumption was ever
+        # written): reservations exist for this task/role post-approval.
+        row = self.db.execute(
+            "SELECT id FROM attempts WHERE task_id=? AND role='plan' LIMIT 1", (tid,)).fetchone()
+        if row is None:
+            TS.record_attempt(self.db, tid, "att-sim-plan", "plan", "plan",
+                              data["agent"], data["model"])
+        attempt_id = row["id"] if row else "att-sim-plan"
+        admission = {
+            "id": "adm-intervening", "lineage_id": "adl-intervening", "version": 1,
+            "task_id": tid, "attempt_id": attempt_id, "role": "plan",
+            "agent": data["agent"], "model": data["model"], "family": "google",
+            "integration": "antigravity", "quota_group": group,
+            "windows": {"5h": {"remaining_fraction": 0.9, "reset_ts": None},
+                        "weekly": {"remaining_fraction": 0.9, "reset_ts": None}},
+            "probe_ts": time.time(),
+            "cost_estimate": CAP.estimate_cost("x", {}, "review", pol["capacity"],
+                                               integration="antigravity", quota_group=group,
+                                               windows=["5h", "weekly"]),
+            "alternatives": [], "blockers": [],
+            "instruction_fingerprint": hashlib.sha256(b"x").hexdigest(), "status": "final",
+        }
+        CAP.finalize_admission(self.db, admission)
+        self.assertIsNone(EX.capacity_approval_match(self.db, tid, "plan", fp, candidate, group),
+                          "a post-approval finalized admission must invalidate the approval")
+
+    def test_planner_family_prefers_succeeded_attempt(self):
+        """Regression: the independence family comes from the successful
+        planner, not a later failed or struggling plan attempt."""
+        repo = TS.resolve_repo(self.db, self.checkout)
+        tid = TS.create_task(self.db, repo, "production payment authorization migration")
+        TS.record_attempt(self.db, tid, "att-plan-ok", "plan", "plan",
+                          "antigravity", "claude-opus-5-5",
+                          evidence={"model_pin": {"family": "anthropic"}})
+        self.db.execute("UPDATE attempts SET status='success', started_ts=100.0 WHERE id='att-plan-ok'")
+        TS.record_attempt(self.db, tid, "att-plan-late", "plan", "plan",
+                          "antigravity", "gemini-4-neon",
+                          evidence={"model_pin": {"family": "google"}})
+        self.db.execute("UPDATE attempts SET status='failed', started_ts=200.0 WHERE id='att-plan-late'")
+        self.db.commit()
+        family, found = EX.planner_family_for_task(self.db, tid, full_inventory())
+        self.assertTrue(found)
+        self.assertEqual(family, "anthropic",
+                         "the succeeded planner's family must win over a later failed attempt")
+        # Non-dict evidence and a non-dict model_pin on the successful planner
+        # must not crash or weaken resolution.
+        self.db.execute("UPDATE attempts SET evidence='[1,2]' WHERE id='att-plan-ok'")
+        self.db.commit()
+        inv = [m for m in full_inventory() if m.get("model") != "claude-opus-5-5"]
+        family, found = EX.planner_family_for_task(self.db, tid, inv)
+        self.assertIsNone(family)
+        self.assertTrue(found)
+        self.db.execute("UPDATE attempts SET evidence=? WHERE id='att-plan-ok'",
+                        (json.dumps({"model_pin": [3]}),))
+        self.db.commit()
+        inv = [m for m in full_inventory() if m.get("model") != "claude-opus-5-5"]
+        family, found = EX.planner_family_for_task(self.db, tid, inv)
+        # evidence malformed, inventory missing the model: undeterminable, no crash
+        self.assertIsNone(family)
+        self.assertTrue(found)
 
     def test_unexpected_launch_exception_keeps_reservation_counted(self):
         """Regression: an unexpected launcher exception after admission leaves
