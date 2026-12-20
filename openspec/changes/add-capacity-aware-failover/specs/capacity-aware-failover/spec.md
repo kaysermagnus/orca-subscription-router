@@ -93,7 +93,9 @@ When token-to-quota conversion is unknown, admission SHALL NOT create a
 zero-cost or unbounded reservation. The coordinator SHALL use a configured
 bounded quota-fraction estimate, make the reservation exclusive for the
 integration/group until terminal reconciliation, or defer. Large noncritical
-work SHALL defer when no bounded estimate exists.
+work SHALL defer when no bounded estimate exists. Configured estimates SHALL
+be at most 25 percent of a window per attempt and invalid values SHALL fail
+validation.
 
 #### Scenario: Unknown conversion already reserved
 - **WHEN** a group has an active unknown-conversion reservation and no bounded quota-fraction estimate is configured
@@ -102,6 +104,10 @@ work SHALL defer when no bounded estimate exists.
 #### Scenario: Large noncritical unknown conversion
 - **WHEN** large noncritical work has unknown token-to-quota conversion and no bounded estimate
 - **THEN** it defers instead of reserving zero, an unbounded amount or the whole group by default
+
+#### Scenario: Excessive unknown-conversion estimate
+- **WHEN** a configured unknown-conversion estimate exceeds 25 percent of a window per attempt or is malformed
+- **THEN** configuration validation fails rather than silently reserving that amount
 
 ### Requirement: Reservation outcome reconciliation
 Reservations SHALL reconcile exactly once at proven terminal outcome or
@@ -280,11 +286,12 @@ weights SHALL NOT convert unknown quota units into a proven fit.
 - **THEN** configuration validation fails rather than silently disabling the safety contract
 
 ### Requirement: Capacity-deferred operator visibility
-The coordinator SHALL expose capacity-deferred tasks and launches with the
-affected model, family, provider, quota group, window, reset time when known,
-estimated cost class, rejected alternatives and next safe action. User opt-in
-to consume nearly exhausted capacity SHALL be explicit per phase or launch and
-SHALL NOT become a standing authorization.
+The coordinator SHALL expose capacity-deferred tasks, launches and active or
+stale reservation blocks with affected model, family, provider, quota group,
+window, reset time when known, estimated cost class, rejected alternatives and
+next safe action. Recorded human resolution SHALL identify the
+attempt/reservation and evidence. User opt-in SHALL be per phase or explicit
+launch and SHALL NOT become a standing authorization.
 
 #### Scenario: Deferred until reset
 - **WHEN** no eligible family outside an exhausted group can perform a required critical review
@@ -293,3 +300,7 @@ SHALL NOT become a standing authorization.
 #### Scenario: Explicit near-empty opt-in
 - **WHEN** the user explicitly approves one nearly exhausted frontier launch
 - **THEN** the approval is recorded for that phase or launch only and future launches require a new decision
+
+#### Scenario: Stuck reservation visible
+- **WHEN** an ambiguous attempt reservation continues to block a shared group
+- **THEN** the operator surface shows the reservation, attempt identity, supporting evidence and safe human-resolution action

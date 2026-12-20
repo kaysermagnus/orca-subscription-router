@@ -81,11 +81,12 @@ Non-goals:
 
 3. **Quota identity is the shared group, not the model id.** Antigravity's
    Claude and GPT labels may share one third-party group while Gemini uses
-   another. Admission, quarantine and failover therefore key capacity by
-   `(integration, provider group, window)`. Family independence remains a
-   separate constraint: excluding a shared group can remove multiple families
-   at once, but using a different group never by itself proves family
-   independence.
+   another. Quota observations and quarantines key capacity by
+   `(integration, provider group, window)`, while admission decisions serialize
+   by `(integration, provider group)` across all applicable windows. Family
+   independence remains a separate constraint: excluding a shared group can
+   remove multiple families at once, but using a different group never by
+   itself proves family independence.
 
 4. **Cost is represented as evidence, not false precision.** The coordinator
    estimates input tokens, output reserve and review/diff size before launch.
@@ -97,8 +98,10 @@ Non-goals:
    band; it never converts the critical-only band into noncritical eligibility.
    When conversion is unknown, admission uses a configured bounded quota-fraction
    estimate, makes the reservation group-exclusive until terminal
-   reconciliation, or defers; large noncritical work defers rather than
-   creating zero-cost, unbounded or whole-group reservations by default. This
+   reconciliation, or defers; configured estimates are capped at 25 percent of
+   a window per attempt and invalid values fail validation. Large noncritical
+   work defers rather than creating zero-cost, unbounded or whole-group
+   reservations by default. This
    avoids pretending that token totals are exact quota units while still
    preventing large noncritical work from using near-empty capacity by default.
 
@@ -160,6 +163,13 @@ Non-goals:
     timeout 1-30 seconds, failover 0-3 and grace 1-300 seconds. Invalid or
     out-of-range values fail validation rather than silently disabling the
     safety contract.
+
+11. **Operators can see and resolve capacity deferral.** Deferred tasks and
+    active/stale reservation blocks expose model, family, provider, group,
+    window, reset evidence when known, cost class, rejected alternatives and
+    next safe action. Human resolution identifies the attempt/reservation and
+    supporting evidence. Opt-in is per phase or launch rather than a standing
+    authorization.
 
 ## Data and state
 
