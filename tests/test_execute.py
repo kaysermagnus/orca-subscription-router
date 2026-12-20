@@ -1227,7 +1227,7 @@ class TestDeferredAndBlocked(ExecCase):
     def test_unsupported_subscription_inventory_never_reaches_launcher(self):
         inv = [frontier("claude", "claude-opus-4-5", "anthropic", 0.9)]
         tid, action, detail = EX.run_task(self.db, "implement a small feature", self.checkout,
-                                          inv, self.pol, self.launcher)
+                                          inv, self.pol, self.launcher, **capacity_kwargs())
         self.assertIsNone(tid)
         self.assertEqual(action, "blocked")
         self.assertEqual(self.launched, [])
@@ -1267,7 +1267,7 @@ class TestReadOnlySupervisionGate(ExecCase):
     def test_enforced_antigravity_research_launches_without_explicit_supervision(self):
         inv = [frontier("antigravity", "gemini-4-neon", "google", 0.9, ctx=1000000)]
         tid, action, detail = EX.run_task(self.db, "implement a small feature", self.checkout,
-                                          inv, self.pol, self.launcher)
+                                          inv, self.pol, self.launcher, **capacity_kwargs())
         self.assertIsNotNone(tid)
         self.assertEqual(action, "dispatched", detail)
         self.assertEqual(self.launched[0]["agent"], "antigravity")
@@ -1277,7 +1277,7 @@ class TestReadOnlySupervisionGate(ExecCase):
     def test_enforced_devin_research_launches_without_explicit_supervision(self):
         with patch("subr.integrations.write_sandbox_available", return_value=True):
             tid, action, detail = EX.run_task(self.db, "implement a small feature", self.checkout,
-                                              self.inv, self.pol, self.launcher)
+                                              self.inv, self.pol, self.launcher, **capacity_kwargs())
         self.assertIsNotNone(tid)
         self.assertEqual(action, "dispatched", detail)
         self.assertEqual(self.launched[0]["agent"], "devin")
@@ -1290,7 +1290,7 @@ class TestReadOnlySupervisionGate(ExecCase):
     @patch("subr.integrations.write_sandbox_available", return_value=False)
     def test_unsandboxed_research_does_not_launch_without_explicit_supervision(self, _sandbox):
         tid, action, detail = EX.run_task(self.db, "implement a small feature", self.checkout,
-                                          self.inv, self.pol, self.launcher)
+                                          self.inv, self.pol, self.launcher, **capacity_kwargs())
         self.assertIsNotNone(tid)
         self.assertEqual(action, "deferred")
         self.assertIn("supervision", detail)
@@ -1301,13 +1301,13 @@ class TestReadOnlySupervisionGate(ExecCase):
         self.assertEqual(count, 0)
         self.assertEqual(self.launched, [])
 
-        action, _ = EX.resume(self.db, task, self.checkout, self.inv, self.pol, self.launcher)
+        action, _ = EX.resume(self.db, task, self.checkout, self.inv, self.pol, self.launcher, **capacity_kwargs())
         self.assertEqual(action, "held")
         self.assertEqual(self.launched, [])
 
         action, detail = EX.resume(self.db, TS.get_task(self.db, tid), self.checkout,
                                    self.inv, self.pol, self.launcher,
-                                   allow_supervised_read_only=True)
+                                   allow_supervised_read_only=True, **capacity_kwargs())
         self.assertEqual(action, "dispatched")
         self.assertEqual(len(self.launched), 1)
 
@@ -1599,7 +1599,7 @@ class TestCompletionEvidence(ExecCase):
             return {"status": "unsupported", "reason": "runtime journal unavailable"}
 
         action, detail = EX.resume(self.db, task, self.checkout, self.inv, self.pol, self.launcher,
-                                   allow_supervised_read_only=True, pin_auditor=unsupported_auditor)
+                                   allow_supervised_read_only=True, pin_auditor=unsupported_auditor, **capacity_kwargs())
         self.assertEqual(action, "pin-unverified")
         self.assertIn("runtime journal", detail)
         self.assertEqual(TS.get_task(self.db, tid)["state"], "blocked")
@@ -1612,7 +1612,7 @@ class TestCompletionEvidence(ExecCase):
             raise launchmod.PinMismatchError("stream reports wrong-model")
 
         action, detail = EX.resume(self.db, task, self.checkout, self.inv, self.pol, self.launcher,
-                                   allow_supervised_read_only=True, pin_auditor=mismatching_auditor)
+                                   allow_supervised_read_only=True, pin_auditor=mismatching_auditor, **capacity_kwargs())
         self.assertEqual(action, "pin-mismatch")
         self.assertIn("wrong-model", detail)
         self.assertEqual(TS.get_task(self.db, tid)["state"], "blocked")
@@ -1626,7 +1626,7 @@ class TestCompletionEvidence(ExecCase):
             return {"status": "pending", "reason": "runtime journal not visible yet"}
 
         action, detail = EX.resume(self.db, task, self.checkout, self.inv, self.pol, self.launcher,
-                                   allow_supervised_read_only=True, pin_auditor=pending_auditor)
+                                   allow_supervised_read_only=True, pin_auditor=pending_auditor, **capacity_kwargs())
         self.assertEqual(action, "waiting")
         self.assertIn("runtime model pin", detail)
         row = self.db.execute("SELECT status FROM attempts WHERE task_id=?", (tid,)).fetchone()
@@ -1642,7 +1642,7 @@ class TestCompletionEvidence(ExecCase):
             raise launchmod.PinMismatchError("observed wrong-model")
 
         action, detail = EX.resume(self.db, task, self.checkout, self.inv, self.pol, self.launcher,
-                                   allow_supervised_read_only=True, pin_auditor=mismatching_auditor)
+                                   allow_supervised_read_only=True, pin_auditor=mismatching_auditor, **capacity_kwargs())
         self.assertEqual(action, "pin-mismatch")
         self.assertIn("wrong-model", detail)
         self.assertEqual(TS.get_task(self.db, tid)["state"], "blocked")
@@ -1652,7 +1652,7 @@ class TestCompletionEvidence(ExecCase):
     def test_antigravity_completion_waits_for_then_verifies_stream_init(self):
         inv = [frontier("antigravity", "gemini-4-neon", "google", 0.9, ctx=1000000)]
         tid, action, detail = EX.run_task(self.db, "implement a small feature", self.checkout,
-                                          inv, self.pol, self.launcher)
+                                          inv, self.pol, self.launcher, **capacity_kwargs())
         self.assertEqual(action, "dispatched", detail)
         row = self.db.execute("SELECT id, evidence FROM attempts WHERE task_id=?", (tid,)).fetchone()
         evidence = json.loads(row["evidence"])
@@ -1667,7 +1667,7 @@ class TestCompletionEvidence(ExecCase):
         task = TS.get_task(self.db, tid)
         self.artifact(task, "research")
 
-        action, detail = EX.resume(self.db, task, self.checkout, inv, self.pol, self.launcher)
+        action, detail = EX.resume(self.db, task, self.checkout, inv, self.pol, self.launcher, **capacity_kwargs())
         self.assertEqual(action, "waiting")
         self.assertIn("stream-json", detail)
 
@@ -1676,7 +1676,7 @@ class TestCompletionEvidence(ExecCase):
                                 "init": {"cwd": self.checkout, "model": "gemini-4-neon-high",
                                          "permission_mode": "request-review", "tools": []}}) + "\n")
         action, detail = EX.resume(self.db, TS.get_task(self.db, tid), self.checkout,
-                                   inv, self.pol, self.launcher)
+                                   inv, self.pol, self.launcher, **capacity_kwargs())
         self.assertEqual(action, "phase-complete", detail)
         row = self.db.execute("SELECT evidence, status FROM attempts WHERE id=?", (row["id"],)).fetchone()
         stored = json.loads(row["evidence"])
@@ -1748,7 +1748,7 @@ class TestCompletionEvidence(ExecCase):
         inside_root = os.path.join(self.checkout, "orchestrator")
         tid, action, detail = EX.run_task(
             self.db, "implement a small feature", self.checkout, self.inv, self.pol,
-            self.launcher, root=inside_root, allow_supervised_read_only=True)
+            self.launcher, root=inside_root, allow_supervised_read_only=True, **capacity_kwargs())
         self.assertIsNotNone(tid)
         self.assertEqual(action, "deferred")
         self.assertIn("outside the checkout", detail)
@@ -1778,7 +1778,7 @@ class TestLostLaunchReceipts(ExecCase):
         self.assertEqual(row["status"], "launch-ambiguous")
 
         action, detail = EX.resume(self.db, task, self.checkout, self.inv, self.pol, self.launcher,
-                                   allow_supervised_read_only=True)
+                                   allow_supervised_read_only=True, **capacity_kwargs())
         self.assertEqual(action, "ambiguous-launch")
         self.assertEqual(len(calls), 1)
 
@@ -1791,7 +1791,7 @@ class TestLostLaunchReceipts(ExecCase):
         action, detail = EX.resume(self.db, TS.get_task(self.db, tid), self.checkout,
                                    self.inv, self.pol, self.launcher,
                                    allow_supervised_read_only=True,
-                                   recovery_launcher=recovery)
+                                   recovery_launcher=recovery, **capacity_kwargs())
         self.assertEqual(action, "waiting")
         self.assertEqual(len(recovered), 1)
         self.assertEqual(len(calls), 1)  # no duplicate fresh launch
@@ -1831,7 +1831,7 @@ class TestLostLaunchReceipts(ExecCase):
 
         action, detail = EX.resume(self.db, task, self.checkout, self.inv, self.pol, self.launcher,
                                    allow_supervised_read_only=True,
-                                   recovery_launcher=recovery, pin_auditor=auditor)
+                                   recovery_launcher=recovery, pin_auditor=auditor, **capacity_kwargs())
         self.assertEqual(action, "phase-complete", detail)
         self.assertEqual(seen[0]["method"], "devin-session-db")
         self.assertEqual(seen[0]["pin"], row["model"])
@@ -1839,7 +1839,7 @@ class TestLostLaunchReceipts(ExecCase):
     def test_antigravity_hard_crash_recovers_pin_and_stream_from_attempt_metadata(self):
         inv = [frontier("antigravity", "gemini-4-neon", "google", 0.9, ctx=1000000)]
         tid, action, detail = EX.run_task(self.db, "implement a small feature", self.checkout,
-                                          inv, self.pol, self.launcher)
+                                          inv, self.pol, self.launcher, **capacity_kwargs())
         self.assertEqual(action, "dispatched", detail)
         row = self.db.execute("SELECT id, agent, model, evidence FROM attempts WHERE task_id=?",
                               (tid,)).fetchone()
@@ -1872,7 +1872,7 @@ class TestLostLaunchReceipts(ExecCase):
             return {"handle": "recovered-handle", "format": "fake-recovery"}
 
         action, detail = EX.resume(self.db, task, self.checkout, inv, self.pol, self.launcher,
-                                   recovery_launcher=recovery)
+                                   recovery_launcher=recovery, **capacity_kwargs())
         self.assertEqual(action, "phase-complete", detail)
         row = self.db.execute("SELECT evidence FROM attempts WHERE id=?", (row["id"],)).fetchone()
         stored = json.loads(row["evidence"])
@@ -1897,7 +1897,7 @@ class TestLostLaunchReceipts(ExecCase):
 
         action, detail = EX.resume(self.db, task, self.checkout, self.inv, self.pol, self.launcher,
                                    allow_supervised_read_only=True,
-                                   recovery_launcher=recovery)
+                                   recovery_launcher=recovery, **capacity_kwargs())
         self.assertEqual(action, "waiting", detail)
         self.assertIn("recovered", detail)
         self.assertEqual(len(recovered), 1)
@@ -1924,7 +1924,7 @@ class TestLostLaunchReceipts(ExecCase):
 
         action, detail = EX.resume(self.db, task, self.checkout, self.inv, self.pol, self.launcher,
                                    allow_supervised_read_only=True,
-                                   recovery_launcher=recovery)
+                                   recovery_launcher=recovery, **capacity_kwargs())
         self.assertEqual(len(recovered), 1)
         self.assertEqual(action, "phase-complete")
         self.assertEqual(TS.get_task(self.db, tid)["state"], "planning")
@@ -1940,7 +1940,7 @@ class TestLostLaunchReceipts(ExecCase):
         task = TS.get_task(self.db, tid)
         self.artifact(task, "research")
         action, detail = EX.resume(self.db, task, self.checkout, self.inv, self.pol, self.launcher,
-                                   allow_supervised_read_only=True)
+                                   allow_supervised_read_only=True, **capacity_kwargs())
         self.assertEqual(action, "ambiguous-launch")
         self.assertEqual(TS.get_task(self.db, tid)["state"], "researching")
 
