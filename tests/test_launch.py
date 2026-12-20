@@ -288,6 +288,37 @@ class TestLauncherReceipts(LaunchCase):
         self.assertEqual(receipt["runtime_pin"]["method"], "devin-session-db")
         self.assertEqual(receipt["runtime_pin"]["pin"], "swe-2-1-high")
 
+    def test_devin_linked_worktree_git_metadata_is_inside_readonly_write_boundary(self):
+        main = tempfile.mkdtemp()
+        subprocess.run(["git", "init", "-q", main], check=True)
+        subprocess.run(["git", "-C", main, "config", "user.email", "t@t"], check=True)
+        subprocess.run(["git", "-C", main, "config", "user.name", "t"], check=True)
+        with open(os.path.join(main, "a.py"), "w") as f:
+            f.write("x = 1\n")
+        subprocess.run(["git", "-C", main, "add", "."], check=True)
+        subprocess.run(["git", "-C", main, "commit", "-qm", "init"], check=True)
+        linked = os.path.join(tempfile.mkdtemp(), "linked")
+        subprocess.run(["git", "-C", main, "worktree", "add", "-q", linked], check=True)
+
+        launchmod.orca_launcher(
+            "devin", "swe-2-1-high", "inspect the diff", linked,
+            read_only=True, catalog_verifier=catalog_ok,
+            runner=self.runner({"ok": True, "result": {"terminal": {
+                "handle": "term-1", "title": "subr-att-1",
+                "worktreeId": "repo-test::" + linked,
+            }}}), **self.metadata())
+        cmd, _ = self.commands[0]
+        parts = shlex.split(cmd[cmd.index("--command") + 1])
+        with open(parts[2]) as f:
+            profile = f.read()
+        gitdir = os.path.realpath(subprocess.check_output(
+            ["git", "-C", linked, "rev-parse", "--absolute-git-dir"], text=True).strip())
+        common = os.path.realpath(subprocess.check_output(
+            ["git", "-C", linked, "rev-parse", "--git-common-dir"], text=True).strip())
+        for path in (gitdir, common):
+            with self.subTest(path=path):
+                self.assertIn(f'(subpath "{path}")', profile)
+
     def test_mutable_devin_does_not_use_the_readonly_process_sandbox(self):
         launchmod.orca_launcher(
             "devin", "swe-2-1-high", "implement the diff", self.checkout,
@@ -479,7 +510,7 @@ class TestLauncherReceipts(LaunchCase):
 
     def test_supervised_readonly_may_launch_without_os_write_sandbox(self):
         with patch("subr.integrations.write_sandbox_available", return_value=False):
-            launchmod.orca_launcher(
+            receipt = launchmod.orca_launcher(
                 "antigravity", "gemini-4-neon", "review this", self.checkout,
                 read_only=True, supervised=True, catalog_verifier=catalog_ok,
                 runner=self.runner(self.terminal_success()), **self.metadata())
@@ -497,6 +528,24 @@ class TestLauncherReceipts(LaunchCase):
         self.assertIn("|", parts)
         self.assertEqual(parts[parts.index("|") + 1], "tee")
         self.assertNotIn(">", parts)
+        boundary = receipt["permission_evidence"]["boundary"]
+        self.assertNotIn("sandboxed process cannot write", boundary)
+        self.assertIn("no OS write sandbox", boundary)
+
+    def test_tab_and_crlf_whitespace_in_prompts_is_launchable(self):
+        launchmod.orca_launcher(
+            "antigravity", "gemini-4-neon", "review\tthis\r\ncarefully", self.checkout,
+            read_only=True, catalog_verifier=catalog_ok,
+            runner=self.runner(self.terminal_success()), **self.metadata())
+        self.assertEqual(len(self.commands), 1)
+
+    def test_nul_in_prompt_is_rejected_before_launch(self):
+        with self.assertRaises(launchmod.LaunchError):
+            launchmod.orca_launcher(
+                "antigravity", "gemini-4-neon", "bad\x00prompt", self.checkout,
+                read_only=True, catalog_verifier=catalog_ok,
+                runner=self.runner(self.terminal_success()), **self.metadata())
+        self.assertEqual(self.commands, [])
 
     def test_permission_pattern_characters_in_paths_fail_closed(self):
         wildcard_checkout = os.path.join(self.checkout, "wild*checkout")
@@ -688,6 +737,37 @@ class TestRuntimePinAudit(LaunchCase):
             expected_pin="swe-2-1-high")
         self.assertEqual(audit["status"], "pending")
         self.assertIn("absent", audit["reason"])
+
+    def test_locked_devin_session_database_is_pending_not_terminal(self):
+        path = self.write_devin_db()
+        locker = sqlite3.connect(path)
+        try:
+            locker.execute("BEGIN EXCLUSIVE")
+            locker.execute("INSERT INTO prompt_history VALUES (?,?,?,?)",
+                           ("uncommitted", 101, "sess-1", 0))
+            os.environ["SUBR_DEVIN_DB"] = path
+            audit = launchmod.audit_runtime_pin(
+                "devin", "swe-2-1-high", "the exact prompt", self.checkout,
+                {"method": "devin-session-db", "status": "pending", "pin": "swe-2-1-high"},
+                expected_pin="swe-2-1-high")
+        finally:
+            locker.close()
+        self.assertEqual(audit["status"], "pending")
+        self.assertIn("locked", audit["reason"])
+
+    def test_incompatible_devin_session_schema_is_unsupported(self):
+        path = os.path.join(self.evidence, "sessions.db")
+        db = sqlite3.connect(path)
+        db.execute("CREATE TABLE unrelated(id TEXT)")
+        db.commit()
+        db.close()
+        os.environ["SUBR_DEVIN_DB"] = path
+        audit = launchmod.audit_runtime_pin(
+            "devin", "swe-2-1-high", "the exact prompt", self.checkout,
+            {"method": "devin-session-db", "status": "pending", "pin": "swe-2-1-high"},
+            expected_pin="swe-2-1-high")
+        self.assertEqual(audit["status"], "unsupported")
+        self.assertIn("schema", audit["reason"])
 
     def write_devin_db(self, model="swe-2-1-high", workdir=None):
         path = os.path.join(self.evidence, "sessions.db")

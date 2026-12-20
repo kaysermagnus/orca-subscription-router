@@ -217,6 +217,18 @@ class TestCheckoutDiff(unittest.TestCase):
         self.assertIn("empty.py", diff)
         self.assertIn("empty", diff.lower())
 
+    def test_untracked_symlink_diff_does_not_embed_target_contents(self):
+        path = git_repo()
+        outside = os.path.join(tempfile.mkdtemp(), "outside-secret")
+        with open(outside, "w") as f:
+            f.write("SECRET_CANARY\n")
+        os.symlink(outside, os.path.join(path, "linked-secret"))
+        diff = C.checkout_diff(path)
+        self.assertNotIn("SECRET_CANARY", diff)
+        self.assertIn("linked-secret", diff)
+        self.assertIn("120000", diff)
+        self.assertIn("symlink target:", diff)
+
 
 class TestBriefs(unittest.TestCase):
     TASK = {"request": "implement the parser", "level": "medium", "plan_revision": 2}

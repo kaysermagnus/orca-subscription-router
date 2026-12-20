@@ -19,6 +19,7 @@ from . import contexts, integrations, launch as launchmod, plan as planmod, task
 
 RESULT_NAME = "result.json"
 MALFORMED_ARTIFACT_GRACE_SECONDS = 2.0
+ARTIFACT_MTIME_GRACE_SECONDS = 2.0
 
 
 def new_attempt_id():
@@ -420,7 +421,8 @@ def dispatch(db, task, checkout, inventory, pol, launcher, root=None, now=None,
         fresh = latest_task(db, task_id)
         TS.transition(db, task_id, fresh["version"], "coordinator", "launch-failed",
                       {"error": str(exc)}, state="blocked", owner=None,
-                      return_phase=role, next_action="resolve launcher error and resume")
+                      return_phase=role,
+                      next_action="human review required: unexpected launcher error")
         return False, f"launch failed: {exc}"
 
     patch = {"receipt": normalize_receipt(receipt)}
@@ -723,7 +725,7 @@ def artifact_file_problems(target, expected_target, row, evidence):
         dispatch_ts = float(evidence.get("dispatch_ts") or row["started_ts"])
     except (TypeError, ValueError):
         dispatch_ts = row["started_ts"]
-    if stat.st_mtime + 0.000001 < dispatch_ts:
+    if stat.st_mtime + ARTIFACT_MTIME_GRACE_SECONDS < dispatch_ts:
         problems.append("result artifact predates this dispatch")
     return problems
 

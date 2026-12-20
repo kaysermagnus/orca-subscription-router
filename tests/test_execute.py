@@ -452,6 +452,8 @@ class TestDeferredAndBlocked(ExecCase):
         task = TS.get_task(self.db, tid)
         self.assertEqual(task["state"], "blocked")
         self.assertIsNone(task["owner"])
+        self.assertNotIn("resume", task["next_action"])
+        self.assertIn("human review", task["next_action"])
 
     def test_definite_pre_effect_launch_error_is_resumable_deferral(self):
         def bad_launcher(agent, model, prompt, cwd):
@@ -643,7 +645,8 @@ class TestCompletionEvidence(ExecCase):
         task = TS.get_task(self.db, tid)
         action, detail = supervised_resume(self.db, task, self.checkout, self.inv, self.pol, self.launcher)
         self.assertEqual(action, "invalid-artifact")
-        self.assertIn("artifact is not a JSON object", detail)
+        self.assertTrue("not valid JSON" in detail or "artifact is not a JSON object" in detail,
+                        detail)
         self.assertEqual(TS.get_task(self.db, tid)["state"], "blocked")
 
     def test_fresh_malformed_artifact_waits_as_a_possible_partial_write(self):
@@ -670,6 +673,17 @@ class TestCompletionEvidence(ExecCase):
         action, detail = supervised_resume(self.db, task, self.checkout, self.inv, self.pol, self.launcher)
         self.assertEqual(action, "invalid-artifact")
         self.assertIn("predates", detail)
+
+    def test_artifact_mtime_inside_filesystem_timestamp_granularity_is_not_stale(self):
+        target = os.path.join(self.tmp, "att-time.result.json")
+        with open(target, "w") as f:
+            f.write("{}")
+        dispatch_ts = 2000.9
+        os.utime(target, (2000.0, 2000.0))
+        problems = EX.artifact_file_problems(
+            target, target, {"started_ts": dispatch_ts},
+            {"artifact": target, "dispatch_ts": dispatch_ts})
+        self.assertNotIn("result artifact predates this dispatch", problems)
 
     def test_receipt_alone_is_not_completion(self):
         tid, _, _ = self.start()

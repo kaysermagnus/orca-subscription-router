@@ -428,7 +428,7 @@ def _interpret_launch_result(out, recovery, validate):
 
 
 def _validate_prompt(prompt):
-    if any(ord(c) < 32 and c != "\n" for c in prompt):
+    if any(ord(c) < 32 and c not in "\n\t\r" for c in prompt):
         raise LaunchError("unsafe control characters in prompt")
 
 
@@ -762,14 +762,20 @@ def _launch_antigravity(model, prompt, checkout, attempt_id, read_only, supervis
         lambda payload: _validate_terminal_success(payload, title, checkout, recovery))
     receipt["model_verification"] = verification
     receipt["runtime_pin"] = runtime_pin
+    if sandbox is not None:
+        boundary = ("the sandboxed process cannot write the checkout; checkout write_file "
+                    "actions, all shell commands and all MCP tools are also denied, while "
+                    "only the coordinator artifact may be written")
+    elif read_only:
+        boundary = ("no OS write sandbox is available; supervised read-only execution relies on "
+                    "agy session write rules, visible stream output and post-phase fingerprinting")
+    else:
+        boundary = "mutable auto mode; only coordinator evidence streams are protected"
     receipt["permission_evidence"] = {
         "settings_path": settings_path,
         "settings": settings,
         "sandbox_profile": sandbox,
-        "boundary": ("the sandboxed process cannot write the checkout; checkout write_file "
-                     "actions, all shell commands and all MCP tools are also denied, while "
-                     "only the coordinator artifact may be written" if read_only else
-                     "mutable auto mode; only coordinator evidence streams are protected"),
+        "boundary": boundary,
     }
     receipt["recovery"] = recovery
     return receipt

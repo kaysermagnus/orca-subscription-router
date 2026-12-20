@@ -163,9 +163,10 @@ AGENT_INTEGRATIONS = {
             ],
         },
     },
-    # These subscriptions remain routable in previews, but there is no verified
-    # subr launch integration for them.  Execution inventory excludes them;
-    # if no supported substitute exists the phase blocks instead of launching.
+    # These subscriptions may remain visible to advisory single-route capacity,
+    # but there is no verified subr launch integration for them. Execution
+    # inventory excludes them; if no supported substitute exists the phase
+    # blocks instead of launching.
     "claude": {
         "launch": {
             "supported": False,

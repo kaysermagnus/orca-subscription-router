@@ -155,6 +155,14 @@ def checkout_diff(path):
         if _ephemeral(rel):
             continue
         full = os.path.join(path, rel)
+        if os.path.islink(full):
+            try:
+                target = os.readlink(full)
+            except OSError:
+                continue
+            pieces.append(f"diff --git a/dev/null b/{rel}\nnew file mode 120000\n"
+                          f"symlink target: {target!r}\n")
+            continue
         if not os.path.isfile(full):
             continue
         try:
