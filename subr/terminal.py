@@ -10,6 +10,7 @@ only reads evidence.
 """
 
 import json
+import math
 import os
 import re
 import subprocess
@@ -29,13 +30,20 @@ READONLY_AGY_TOOLS = frozenset({
 # High-confidence exhaustion evidence: structured provider signals or tightly
 # patterned usage-limit/quota text. Bare 429/rate-limit text is transient and
 # deliberately absent here.
+# Structured provider error codes never appear in English prose; prose patterns
+# must be explicit usage-limit/quota evidence. Bare "resource exhausted" English
+# (memory, file descriptors) is NOT capacity evidence and deliberately unlisted.
 _USAGE_LIMIT_PATTERNS = tuple(re.compile(p, re.IGNORECASE) for p in (
     r"usage[ -]limit (?:has been )?(?:reached|exceeded|exhausted)",
+    r"(?:reached|exceeded|exhausted) your(?: current)? usage[ -]limit",
     r"quota (?:has been )?(?:exhausted|exceeded)",
+    r"exceeded your current quota",
     r"quota limit (?:reached|exceeded|exhausted)",
-    r"resource[ -]exhausted",
+    r"resource_exhausted",
+    r"quota_exceeded",
+    r"insufficient_quota",
 ))
-_RESET_PATTERN = re.compile(r"resets in ([0-9]+(?:h[0-9]*)?(?:m[0-9]*)?(?:s)?)", re.IGNORECASE)
+_RESET_PATTERN = re.compile(r"resets in ((?:\d+\s*[dhms]\s*)+)", re.IGNORECASE)
 _WINDOW_PATTERN = re.compile(r"(\d+)[ -](hour|day|week)(?:ly)?\b", re.IGNORECASE)
 _RATE_LIMIT_PATTERN = re.compile(
     r"\b429\b|rate[ -]?limit|too many requests", re.IGNORECASE)
@@ -75,6 +83,8 @@ def _valid_usage(raw):
     for key, value in raw.items():
         if isinstance(value, bool) or not isinstance(value, (int, float)):
             continue
+        if not math.isfinite(value) or value < 0:
+            continue
         usage[str(key)] = value
     return usage or None
 
@@ -91,59 +101,85 @@ def scan_agy_stream(path):
         "init_seen": False, "terminal": None, "terminal_index": None,
         "usage": None, "partial_usage_observed": False,
         "mutating_actions": [], "conversation_id": None,
+        "contradictory_terminal": False,
+        "_mutating_seen": set(),
     }
     if not path or not os.path.exists(path):
         return scan
     scan["present"] = True
     try:
-        with open(path, errors="replace") as f:
-            lines = f.readlines()
+        # JSON mandates UTF-8; an implicit locale encoding (POSIX/C) would
+        # mangle valid content into U+FFFD and silently degrade every event
+        # to malformed. Stream iteration avoids slurping multi-hour logs.
+        f = open(path, encoding="utf-8", errors="replace")
     except OSError:
         scan["present"] = False
         return scan
     index = 0
-    for line in lines:
-        if not line.strip():
-            continue
-        try:
-            event = json.loads(line)
-        except json.JSONDecodeError:
-            scan["malformed_events"] += 1
-            continue
-        if not isinstance(event, dict):
-            scan["malformed_events"] += 1
-            continue
-        index += 1
-        kind = event.get("event")
-        if kind == "init" and isinstance(event.get("init"), dict):
-            scan["init_seen"] = True
-            if not scan["conversation_id"] and isinstance(event.get("conversation_id"), str):
-                scan["conversation_id"] = event["conversation_id"]
-        elif kind == "step_update" and isinstance(event.get("step_update"), dict):
-            step = event["step_update"]
-            if step.get("usage"):
-                scan["partial_usage_observed"] = True
-            if (step.get("step_type") == "tool" and step.get("state") == "DONE"
-                    and isinstance(step.get("tool_name"), str)
-                    and step["tool_name"] not in READONLY_AGY_TOOLS):
-                scan["mutating_actions"].append({
-                    "tool": step["tool_name"],
-                    "step_index": step.get("step_index"),
-                })
-        elif kind == "result" and isinstance(event.get("result"), dict):
-            if scan["terminal"] is None:
-                scan["terminal"] = event["result"]
-                scan["terminal_index"] = index
-                usage = _valid_usage(event["result"].get("usage"))
-                if usage:
-                    scan["usage"] = usage
-                if (not scan["conversation_id"]
-                        and isinstance(event["result"].get("conversation_id"), str)):
-                    scan["conversation_id"] = event["result"]["conversation_id"]
+    with f:
+        for line in f:
+            if not line.strip():
+                continue
+            try:
+                event = json.loads(line)
+            except json.JSONDecodeError:
+                scan["malformed_events"] += 1
+                continue
+            if not isinstance(event, dict):
+                scan["malformed_events"] += 1
+                continue
+            index += 1
+            kind = event.get("event")
+            if kind == "init" and isinstance(event.get("init"), dict):
+                scan["init_seen"] = True
+                if not scan["conversation_id"] and isinstance(event.get("conversation_id"), str):
+                    scan["conversation_id"] = event["conversation_id"]
+            elif kind == "step_update" and isinstance(event.get("step_update"), dict):
+                step = event["step_update"]
+                if step.get("usage"):
+                    scan["partial_usage_observed"] = True
+                # Any observed invocation of a non-readonly tool is mutating-action
+                # evidence, including ACTIVE steps that never reached DONE: a worker
+                # killed mid-write leaves partial effects, and failover safety must
+                # not inherit a fantasy of zero mutation.
+                if (step.get("step_type") == "tool"
+                        and (not isinstance(step.get("tool_name"), str)
+                             or step["tool_name"] not in READONLY_AGY_TOOLS)):
+                    # missing step indexes can never dedupe: each is distinct evidence
+                    key = (step.get("step_index"), step.get("tool_name")) \
+                        if step.get("step_index") is not None else object()
+                    if key not in scan["_mutating_seen"]:
+                        scan["_mutating_seen"].add(key)
+                        scan["mutating_actions"].append({
+                            "tool": step["tool_name"] if isinstance(step.get("tool_name"), str) else "<unnamed>",
+                            "step_index": step.get("step_index"),
+                            "completed": step.get("state") == "DONE",
+                        })
+                    elif step.get("state") == "DONE" and isinstance(key, tuple):
+                        for action in scan["mutating_actions"]:
+                            if (action["step_index"], action["tool"]) == (key[0], key[1] if isinstance(key[1], str) else "<unnamed>"):
+                                action["completed"] = True
+                                break
+            elif kind == "result" and isinstance(event.get("result"), dict):
+                if scan["terminal"] is None:
+                    scan["terminal"] = event["result"]
+                    scan["terminal_index"] = index
+                    usage = _valid_usage(event["result"].get("usage"))
+                    if usage:
+                        scan["usage"] = usage
+                    if (not scan["conversation_id"]
+                            and isinstance(event["result"].get("conversation_id"), str)):
+                        scan["conversation_id"] = event["result"]["conversation_id"]
+                elif event["result"].get("status") != scan["terminal"].get("status"):
+                    # A real CLI emits exactly one terminal result and then ends.
+                    # Contradictory duplicates mean corrupted or tampered evidence:
+                    # distrust the terminal declaration entirely.
+                    scan["contradictory_terminal"] = True
     try:
         scan["mtime"] = os.lstat(path).st_mtime
     except OSError:
         scan["mtime"] = None
+    del scan["_mutating_seen"]
     return scan
 
 
@@ -175,6 +211,10 @@ def orca_process_probe(receipt, evidence, checkout, *, runner=None, timeout_ms=2
     raw = getattr(out, "stdout", b"") or b""
     if isinstance(raw, bytes):
         raw = raw.decode(errors="replace")
+    if not raw.strip():
+        raw = getattr(out, "stderr", b"") or b""
+        if isinstance(raw, bytes):
+            raw = raw.decode(errors="replace")
     try:
         payload = json.loads(raw)
     except (TypeError, json.JSONDecodeError):
@@ -185,7 +225,10 @@ def orca_process_probe(receipt, evidence, checkout, *, runner=None, timeout_ms=2
     result = payload.get("result")
     wait = result.get("wait") if isinstance(result, dict) else None
     if payload.get("ok") is True and isinstance(wait, dict) and wait.get("satisfied") is True:
-        evidence_out = {"state": "exited", "handle": handle}
+        # The observation is stamped only now, after the blocking wait returns:
+        # stamping the pre-wait instant would postdate legitimate pre-exit
+        # activity and manufacture false evidence contradictions.
+        evidence_out = {"state": "exited", "handle": handle, "observed_ts": time.time()}
         if isinstance(wait.get("exitCause"), dict):
             evidence_out["exit_cause"] = wait["exitCause"]
         return evidence_out
@@ -197,8 +240,9 @@ def orca_process_probe(receipt, evidence, checkout, *, runner=None, timeout_ms=2
             "error_code": error.get("code")}
 
 
-def normalize_agy_terminal(scan, process):
+def normalize_agy_terminal(scan, process, now=None):
     """Normalize the Antigravity terminal outcome from stream + process evidence."""
+    now = time.time() if now is None else now
     base = {
         "method": "agy-stream-json",
         "usage": scan.get("usage"),
@@ -209,6 +253,11 @@ def normalize_agy_terminal(scan, process):
         "stream_log": scan.get("path"),
     }
     terminal = scan.get("terminal")
+    if scan.get("contradictory_terminal"):
+        base.update(outcome="ambiguous",
+                    detail="stream contains contradictory terminal result events; "
+                           "the evidence chain is untrusted")
+        return base
     if terminal is not None:
         # The stream's own terminal declaration is authoritative: the CLI
         # emits it only when the session is over, regardless of teardown lag.
@@ -239,8 +288,14 @@ def normalize_agy_terminal(scan, process):
                     detail="no terminal stream event and the worker process is alive")
         return base
     if state == "exited":
+        # Death happened unseen between the last stream write and now. Anchoring
+        # terminal_ts at the observation is the conservative choice: a stale
+        # stream mtime would let window resets or probes supersede deductions
+        # for consumption that may have continued past them.
+        exit_ts = process.get("observed_ts") if isinstance(process, dict) else None
         base.update(outcome="failed", error_class="unwitnessed-exit",
-                    terminal_ts=scan.get("mtime"),
+                    terminal_ts=exit_ts if isinstance(exit_ts, (int, float))
+                                  and not isinstance(exit_ts, bool) else now,
                     detail=("worker process exited without a terminal stream event"
                             + ("" if scan.get("present") else " (stream log is missing)")))
         return base
@@ -356,7 +411,8 @@ def normalize_terminal_outcome(agent, row, evidence, checkout, *,
             if evidence_dir and attempt:
                 stream_path = os.path.join(evidence_dir, f"{attempt}.agy-stream.jsonl")
         scan = scan_agy_stream(stream_path)
-        outcome = normalize_agy_terminal(scan, process() if scan.get("terminal") is None else {})
+        outcome = normalize_agy_terminal(scan, process() if scan.get("terminal") is None else {},
+                                         now=now)
     elif agent == "devin":
         probed = process()
         if probed.get("state") == "exited":
@@ -365,8 +421,12 @@ def normalize_terminal_outcome(agent, row, evidence, checkout, *,
             prior_exit = (prior_observation or {}).get("exit_observed_ts") \
                 if isinstance(prior_observation, dict) else None
             probed = dict(probed)
-            probed["exit_observed_ts"] = prior_exit if isinstance(prior_exit, (int, float)) \
-                and not isinstance(prior_exit, bool) else now
+            if isinstance(prior_exit, (int, float)) and not isinstance(prior_exit, bool):
+                probed["exit_observed_ts"] = prior_exit
+            elif isinstance(probed.get("observed_ts"), (int, float)) and not isinstance(probed.get("observed_ts"), bool):
+                probed["exit_observed_ts"] = probed["observed_ts"]
+            else:
+                probed["exit_observed_ts"] = now
             probe_fn = session_probe or devin_session_probe
             try:
                 session = probe_fn(receipt, evidence)

@@ -154,6 +154,26 @@ class TestAgyStreamScan(TerminalCase):
         self.assertFalse(scan["present"])
         self.assertIsNone(scan["terminal"])
 
+    def test_inflight_mutating_step_without_done_is_still_evidence(self):
+        active_write = {"event": "step_update", "step_update": {
+            "conversation_id": "conv-1", "step_index": 9, "state": "ACTIVE",
+            "step_type": "tool", "tool_name": "write_file", "tool_info": {"name": "write_file"}}}
+        path = self.write_stream([init_event(), active_write])
+        scan = TM.scan_agy_stream(path)
+        tools = [a["tool"] for a in scan["mutating_actions"]]
+        self.assertIn("write_file", tools)
+        action = [a for a in scan["mutating_actions"] if a["tool"] == "write_file"][0]
+        self.assertFalse(action["completed"])
+
+    def test_active_then_done_step_is_counted_once(self):
+        path = self.write_stream([
+            init_event(), tool_step("write_file", index=9, state="ACTIVE"),
+            tool_step("write_file", index=9, state="DONE"), result_success()])
+        scan = TM.scan_agy_stream(path)
+        writes = [a for a in scan["mutating_actions"] if a["tool"] == "write_file"]
+        self.assertEqual(len(writes), 1)
+        self.assertTrue(writes[0]["completed"])
+
     def test_invalid_usage_counters_are_dropped(self):
         bad = result_success(usage={"input_tokens": "lots", "output_tokens": True, "total_tokens": 5})
         path = self.write_stream([init_event(), bad])
@@ -330,6 +350,224 @@ class TestObservedFailureShape(TerminalCase):
         self.assertIn(outcome["outcome"], ("failed", "capacity-exhausted"))
         self.assertNotEqual(outcome["outcome"], "running")
         self.assertNotEqual(outcome["outcome"], "ambiguous")
+
+
+
+class TestReviewDrivenRegressions(TerminalCase):
+    """Regression coverage for frontier-review findings on fe63b57."""
+
+    def test_unwitnessed_exit_terminal_ts_is_observation_not_stale_mtime(self):
+        path = self.write_stream([init_event(), usage_step()])
+        ancient = time.time() - 7200
+        os.utime(path, (ancient, ancient))
+        observed = time.time() - 5
+        def probe(receipt, evidence, checkout):
+            return {"state": "exited", "observed_ts": observed}
+        outcome = TM.normalize_terminal_outcome(
+            "antigravity", self.row(), self.evidence(path), "/checkout",
+            process_probe=probe, now=time.time())
+        self.assertEqual(outcome["outcome"], "failed")
+        self.assertEqual(outcome["terminal_ts"], observed)
+        self.assertNotEqual(outcome["terminal_ts"], ancient)
+
+    def test_unwitnessed_exit_falls_back_to_now_without_probe_timestamp(self):
+        path = self.write_stream([init_event()])
+        ancient = time.time() - 7200
+        os.utime(path, (ancient, ancient))
+        now = time.time()
+        outcome = TM.normalize_terminal_outcome(
+            "antigravity", self.row(), self.evidence(path), "/checkout",
+            process_probe=self.probe("exited"), now=now)
+        self.assertEqual(outcome["terminal_ts"], now)
+
+    def test_devin_legitimate_pre_exit_activity_does_not_wedge_ambiguous(self):
+        # probe observes exit at T+10 (post-wait stamp); session activity at T+5
+        # legitimately precedes death and must not contradict it
+        def probe(receipt, evidence, checkout):
+            return {"state": "exited", "observed_ts": 110.0}
+        def session_probe(receipt, evidence):
+            return {"session_id": "sess-1", "last_activity_at": 105.0}
+        row = {"id": "att-1", "agent": "devin", "model": "swe-2-1-high"}
+        evidence = {"receipt": {"handle": "term_x", "runtime_pin": {
+            "method": "devin-session-db", "status": "verified", "pin": "swe-2-1-high",
+            "session_id": "sess-1", "working_directory": "/checkout"}}}
+        outcome = TM.normalize_terminal_outcome(
+            "devin", row, evidence, "/checkout",
+            process_probe=probe, session_probe=session_probe, now=100.0)
+        self.assertEqual(outcome["outcome"], "failed", outcome.get("detail"))
+        self.assertEqual(outcome["exit_observed_ts"], 110.0)
+
+    def test_memory_resource_exhausted_is_generic_not_capacity(self):
+        for text in ("memory resource exhausted", "file descriptor resource exhausted",
+                     "Resource exhausted: cannot allocate memory"):
+            with self.subTest(text=text):
+                self.assertEqual(TM.classify_provider_error(text)["class"], "generic")
+
+    def test_structured_and_prose_quota_variants_classify(self):
+        for text in ("error: resource_exhausted", "quota_exceeded",
+                     "insufficient_quota: buy more tokens", "exceeded your current quota",
+                     "reached your usage limit for this period"):
+            with self.subTest(text=text):
+                self.assertEqual(TM.classify_provider_error(text)["class"], "usage-limit", text)
+
+    def test_reset_pattern_requires_units(self):
+        self.assertIsNone(TM.classify_provider_error("usage limit reached. Resets in 30")["reset_evidence"])
+        result = TM.classify_provider_error("usage limit reached. Resets in 4h47m24s.")
+        self.assertIn("4h47m24s", result["reset_evidence"])
+
+    def test_nonfinite_and_negative_usage_counters_dropped(self):
+        bad = result_success(usage={"input_tokens": float("nan"), "output_tokens": -5,
+                                    "total_tokens": float("inf"), "cache_read_tokens": 100})
+        path = self.write_stream([init_event(), bad])
+        scan = TM.scan_agy_stream(path)
+        self.assertEqual(scan["usage"], {"cache_read_tokens": 100})
+
+    def test_contradictory_terminal_events_are_never_trusted(self):
+        path = self.write_stream([init_event(), result_success(),
+                                  result_error("boom")])
+        outcome = TM.normalize_terminal_outcome(
+            "antigravity", self.row(), self.evidence(path), "/checkout",
+            process_probe=self.probe("running"), now=time.time())
+        self.assertEqual(outcome["outcome"], "ambiguous")
+        self.assertIn("contradictor", outcome["detail"])
+
+    def test_same_status_duplicate_results_are_not_contradictory(self):
+        path = self.write_stream([init_event(), result_success(), result_success()])
+        outcome = TM.normalize_terminal_outcome(
+            "antigravity", self.row(), self.evidence(path), "/checkout",
+            process_probe=self.probe("running"), now=time.time())
+        self.assertEqual(outcome["outcome"], "succeeded")
+
+    def test_unnamed_tool_step_is_potentially_mutating(self):
+        unnamed = {"event": "step_update", "step_update": {
+            "conversation_id": "conv-1", "step_index": 4, "state": "DONE", "step_type": "tool"}}
+        path = self.write_stream([init_event(), unnamed, result_success()])
+        scan = TM.scan_agy_stream(path)
+        tools = [a["tool"] for a in scan["mutating_actions"]]
+        self.assertIn("<unnamed>", tools)
+
+    def test_error_state_tool_step_is_mutating_evidence(self):
+        path = self.write_stream([init_event(), tool_step("write_file", state="ERROR"),
+                                  result_success()])
+        scan = TM.scan_agy_stream(path)
+        tools = [a["tool"] for a in scan["mutating_actions"]]
+        self.assertIn("write_file", tools)
+
+
+class FakeCompleted:
+    def __init__(self, stdout="", returncode=0):
+        self.stdout = stdout
+        self.returncode = returncode
+
+
+class TestOrcaProcessProbe(TerminalCase):
+    def probe_with(self, payload):
+        def runner(cmd, **kwargs):
+            return FakeCompleted(stdout=json.dumps(payload))
+        return TM.orca_process_probe({"handle": "term_abc"}, {}, "/checkout", runner=runner)
+
+    def test_satisfied_wait_is_exited_with_post_wait_timestamp(self):
+        before = time.time()
+        result = self.probe_with({"ok": True, "result": {"wait": {
+            "satisfied": True, "status": "exited", "exitCause": {"kind": "unknown"}}}})
+        self.assertEqual(result["state"], "exited")
+        self.assertGreaterEqual(result["observed_ts"], before)
+        self.assertLessEqual(result["observed_ts"], time.time())
+
+    def test_timeout_error_is_running(self):
+        result = self.probe_with({"ok": False, "error": {"code": "timeout", "message": "timeout"}})
+        self.assertEqual(result["state"], "running")
+
+    def test_stale_handle_is_unknown(self):
+        result = self.probe_with({"ok": False, "error": {"code": "terminal_handle_stale",
+                                                         "message": "no such terminal"}})
+        self.assertEqual(result["state"], "unknown")
+
+    def test_malformed_payload_is_unknown(self):
+        def runner(cmd, **kwargs):
+            return FakeCompleted(stdout="not json at all")
+        result = TM.orca_process_probe({"handle": "term_abc"}, {}, "/checkout", runner=runner)
+        self.assertEqual(result["state"], "unknown")
+
+    def test_runner_timeout_is_unknown(self):
+        import subprocess as sp
+        def runner(cmd, **kwargs):
+            raise sp.TimeoutExpired(cmd, 5)
+        result = TM.orca_process_probe({"handle": "term_abc"}, {}, "/checkout", runner=runner)
+        self.assertEqual(result["state"], "unknown")
+
+    def test_non_term_handle_never_spawns_subprocess(self):
+        def exploding(cmd, **kwargs):
+            raise AssertionError("must not spawn")
+        result = TM.orca_process_probe({"handle": "receipt-1"}, {}, "/checkout", runner=exploding)
+        self.assertEqual(result["state"], "unknown")
+
+    def test_bytes_stdout_is_decoded(self):
+        def runner(cmd, **kwargs):
+            return FakeCompleted(stdout=json.dumps(
+                {"ok": False, "error": {"code": "timeout"}}).encode())
+        result = TM.orca_process_probe({"handle": "term_abc"}, {}, "/checkout", runner=runner)
+        self.assertEqual(result["state"], "running")
+
+
+class TestDevinSessionProbe(TerminalCase):
+    def test_binds_only_verified_session_identity(self):
+        self.assertIsNone(TM.devin_session_probe({"runtime_pin": {"method": "devin-session-db"}}, {}))
+        self.assertIsNone(TM.devin_session_probe({}, {}))
+        self.assertIsNone(TM.devin_session_probe({"runtime_pin": {"method": "agy-stream-json-init",
+                                                                  "session_id": "x"}}, {}))
+
+
+
+class TestDevinSessionProbeDb(TerminalCase):
+    """devin_session_probe against a temp sqlite journal — never the host db."""
+
+    def setUp(self):
+        super().setUp()
+        import sqlite3
+        self.dbpath = os.path.join(self.tmp, "devin-sessions.db")
+        db = sqlite3.connect(self.dbpath)
+        db.execute("CREATE TABLE sessions (id TEXT PRIMARY KEY, last_activity_at INTEGER)")
+        db.execute("INSERT INTO sessions (id, last_activity_at) VALUES ('sess-a', 1700000000)")
+        db.commit()
+        db.close()
+        self._old = os.environ.get("SUBR_DEVIN_DB")
+        os.environ["SUBR_DEVIN_DB"] = self.dbpath
+
+    def tearDown(self):
+        if self._old is None:
+            os.environ.pop("SUBR_DEVIN_DB", None)
+        else:
+            os.environ["SUBR_DEVIN_DB"] = self._old
+        super().tearDown()
+
+    def bound_receipt(self, session_id="sess-a"):
+        return {"runtime_pin": {"method": "devin-session-db", "status": "verified",
+                                "pin": "swe-2-1-high", "session_id": session_id,
+                                "working_directory": "/checkout"}}
+
+    def test_reads_last_activity_for_bound_session(self):
+        result = TM.devin_session_probe(self.bound_receipt(), {})
+        self.assertEqual(result, {"session_id": "sess-a", "last_activity_at": 1700000000.0})
+
+    def test_unknown_session_contributes_nothing(self):
+        self.assertIsNone(TM.devin_session_probe(self.bound_receipt("sess-missing"), {}))
+
+    def test_pending_pin_never_binds(self):
+        receipt = {"runtime_pin": {"method": "devin-session-db", "status": "pending",
+                                   "pin": "swe-2-1-high"}}
+        self.assertIsNone(TM.devin_session_probe(receipt, {}))
+
+    def test_missing_db_contributes_nothing(self):
+        os.environ["SUBR_DEVIN_DB"] = os.path.join(self.tmp, "absent.db")
+        self.assertIsNone(TM.devin_session_probe(self.bound_receipt(), {}))
+
+    def test_schema_error_contributes_nothing(self):
+        bad = os.path.join(self.tmp, "bad.db")
+        with open(bad, "w") as f:
+            f.write("not a sqlite database at all")
+        os.environ["SUBR_DEVIN_DB"] = bad
+        self.assertIsNone(TM.devin_session_probe(self.bound_receipt(), {}))
 
 
 if __name__ == "__main__":
