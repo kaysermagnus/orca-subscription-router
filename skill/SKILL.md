@@ -1,3 +1,16 @@
+---
+name: orca-subscription-router
+description: >-
+  Orchestrates AI subscription capacity across Devin SWE variants, Antigravity
+  frontier models, and Claude/Codex subscriptions so tasks run on what the user
+  already pays for — never paid API keys; falls back to local models or blocks.
+  Use when routing a coding task to an agent or model, checking subscription
+  quota windows or burn (`subr status`, `subr route`, `subr sync`), planning,
+  running, resuming, approving, or reviewing multi-phase orchestrated execution
+  (`subr plan/run/resume/approve/review/escalate`), or deciding between local,
+  SWE Flash/Medium/High/Max, and frontier tiers for a task.
+---
+
 # Orca Subscription Router (subr)
 
 Orchestrates AI **subscription capacity** so tasks run on what the user already
