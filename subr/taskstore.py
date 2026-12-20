@@ -15,7 +15,7 @@ import time
 import uuid
 from contextlib import closing
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 ACTIVE_STATES = {"planned", "researching", "planning", "implementing", "validating",
                  "reviewing", "correcting", "diagnosing"}
@@ -48,43 +48,149 @@ def connect():
     return db
 
 
+def create_schema_v1(db):
+    """Original execution-only schema. Kept as the base of the migration chain."""
+    db.execute("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT)")
+    db.execute("INSERT INTO meta VALUES ('schema_version', '1')")
+    db.execute("""CREATE TABLE repositories (
+        id TEXT PRIMARY KEY, host TEXT, common_dir TEXT, created_ts REAL)""")
+    db.execute("""CREATE TABLE repo_aliases (
+        host TEXT, common_dir TEXT, repo_id TEXT, created_ts REAL,
+        PRIMARY KEY (host, common_dir))""")
+    db.execute("""CREATE TABLE tasks (
+        id TEXT PRIMARY KEY, repo_id TEXT NOT NULL, request TEXT NOT NULL,
+        level TEXT, state TEXT NOT NULL, phase TEXT,
+        owner TEXT, next_action TEXT,
+        base_revision TEXT, working_revision TEXT,
+        plan_revision INTEGER DEFAULT 0, approved_plan_revision INTEGER DEFAULT 0,
+        return_phase TEXT,
+        corrections_total INTEGER DEFAULT 0, failure_counts TEXT DEFAULT '{}',
+        post_diagnosis_used INTEGER DEFAULT 0,
+        version INTEGER NOT NULL DEFAULT 1,
+        created_ts REAL, updated_ts REAL,
+        FOREIGN KEY (repo_id) REFERENCES repositories(id))""")
+    db.execute("""CREATE TABLE events (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, task_id TEXT NOT NULL, ts REAL,
+        kind TEXT, actor TEXT, data TEXT,
+        FOREIGN KEY (task_id) REFERENCES tasks(id))""")
+    db.execute("""CREATE TABLE attempts (
+        id TEXT PRIMARY KEY, task_id TEXT NOT NULL, phase TEXT, role TEXT,
+        agent TEXT, model TEXT, started_ts REAL, ended_ts REAL,
+        status TEXT, usage TEXT, evidence TEXT,
+        FOREIGN KEY (task_id) REFERENCES tasks(id))""")
+
+
+def migrate_1_to_2(db):
+    """Add capacity admission, reservation, quarantine and failover evidence."""
+    db.execute("""CREATE TABLE capacity_admissions (
+        id TEXT PRIMARY KEY,
+        lineage_id TEXT NOT NULL,
+        version INTEGER NOT NULL CHECK (version >= 1),
+        task_id TEXT NOT NULL,
+        attempt_id TEXT NOT NULL,
+        role TEXT NOT NULL,
+        agent TEXT NOT NULL,
+        model TEXT NOT NULL,
+        family TEXT NOT NULL,
+        integration TEXT NOT NULL,
+        quota_group TEXT NOT NULL,
+        windows TEXT NOT NULL,
+        probe_ts REAL NOT NULL,
+        cost_estimate TEXT NOT NULL,
+        alternatives TEXT NOT NULL,
+        blockers TEXT NOT NULL,
+        instruction_fingerprint TEXT NOT NULL,
+        status TEXT NOT NULL CHECK (status IN ('provisional','final','superseded','rejected')),
+        created_ts REAL NOT NULL,
+        superseded_by TEXT,
+        UNIQUE (lineage_id, version),
+        FOREIGN KEY (task_id) REFERENCES tasks(id),
+        FOREIGN KEY (attempt_id) REFERENCES attempts(id))""")
+    db.execute("""CREATE INDEX capacity_admissions_attempt_idx
+        ON capacity_admissions (task_id, attempt_id, lineage_id, version)""")
+    db.execute("""CREATE TABLE capacity_reservations (
+        id TEXT PRIMARY KEY,
+        admission_id TEXT NOT NULL,
+        task_id TEXT NOT NULL,
+        attempt_id TEXT NOT NULL,
+        integration TEXT NOT NULL,
+        quota_group TEXT NOT NULL,
+        window TEXT NOT NULL,
+        reserved_fraction REAL,
+        exclusive INTEGER NOT NULL DEFAULT 0,
+        status TEXT NOT NULL CHECK (status IN ('active','reconciled','released','human-resolved')),
+        created_ts REAL NOT NULL,
+        updated_ts REAL NOT NULL,
+        evidence TEXT NOT NULL DEFAULT '{}',
+        resolution TEXT,
+        UNIQUE (integration, quota_group, window, attempt_id),
+        FOREIGN KEY (admission_id) REFERENCES capacity_admissions(id),
+        FOREIGN KEY (task_id) REFERENCES tasks(id),
+        FOREIGN KEY (attempt_id) REFERENCES attempts(id))""")
+    db.execute("""CREATE INDEX capacity_reservations_group_idx
+        ON capacity_reservations (integration, quota_group, window, status)""")
+    db.execute("""CREATE TABLE quota_observations (
+        id TEXT PRIMARY KEY,
+        integration TEXT NOT NULL,
+        quota_group TEXT NOT NULL,
+        window TEXT NOT NULL,
+        kind TEXT NOT NULL CHECK (kind IN ('exhaustion','recovery','lift','human-resolution')),
+        observed_ts REAL NOT NULL,
+        reset_ts REAL,
+        evidence TEXT NOT NULL,
+        created_ts REAL NOT NULL)""")
+    db.execute("""CREATE INDEX quota_observations_group_idx
+        ON quota_observations (integration, quota_group, window, observed_ts)""")
+    db.execute("""CREATE TABLE failover_lineage (
+        id TEXT PRIMARY KEY,
+        task_id TEXT NOT NULL,
+        phase TEXT NOT NULL,
+        role TEXT NOT NULL,
+        exhausted_attempt_id TEXT NOT NULL,
+        replacement_attempt_id TEXT,
+        failover_index INTEGER NOT NULL CHECK (failover_index >= 1),
+        status TEXT NOT NULL CHECK (status IN ('pending','dispatched','deferred','exhausted','abandoned')),
+        evidence TEXT NOT NULL,
+        created_ts REAL NOT NULL,
+        updated_ts REAL NOT NULL,
+        UNIQUE (task_id, phase, failover_index),
+        UNIQUE (replacement_attempt_id),
+        FOREIGN KEY (task_id) REFERENCES tasks(id),
+        FOREIGN KEY (exhausted_attempt_id) REFERENCES attempts(id),
+        FOREIGN KEY (replacement_attempt_id) REFERENCES attempts(id))""")
+    db.execute("""CREATE INDEX failover_lineage_task_idx
+        ON failover_lineage (task_id, phase, failover_index)""")
+
+
+MIGRATIONS = {
+    2: migrate_1_to_2,
+}
+
+
+def schema_version(db):
+    row = db.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()
+    if row is None:
+        raise RuntimeError("orchestrator schema meta row is missing")
+    return int(row[0])
+
+
 def migrate(db):
     row = db.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='meta'").fetchone()
     if row is None:
         with db:
-            db.execute("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT)")
-            db.execute("INSERT INTO meta VALUES ('schema_version', '1')")
-            db.execute("""CREATE TABLE repositories (
-                id TEXT PRIMARY KEY, host TEXT, common_dir TEXT, created_ts REAL)""")
-            db.execute("""CREATE TABLE repo_aliases (
-                host TEXT, common_dir TEXT, repo_id TEXT, created_ts REAL,
-                PRIMARY KEY (host, common_dir))""")
-            db.execute("""CREATE TABLE tasks (
-                id TEXT PRIMARY KEY, repo_id TEXT NOT NULL, request TEXT NOT NULL,
-                level TEXT, state TEXT NOT NULL, phase TEXT,
-                owner TEXT, next_action TEXT,
-                base_revision TEXT, working_revision TEXT,
-                plan_revision INTEGER DEFAULT 0, approved_plan_revision INTEGER DEFAULT 0,
-                return_phase TEXT,
-                corrections_total INTEGER DEFAULT 0, failure_counts TEXT DEFAULT '{}',
-                post_diagnosis_used INTEGER DEFAULT 0,
-                version INTEGER NOT NULL DEFAULT 1,
-                created_ts REAL, updated_ts REAL,
-                FOREIGN KEY (repo_id) REFERENCES repositories(id))""")
-            db.execute("""CREATE TABLE events (
-                id INTEGER PRIMARY KEY AUTOINCREMENT, task_id TEXT NOT NULL, ts REAL,
-                kind TEXT, actor TEXT, data TEXT,
-                FOREIGN KEY (task_id) REFERENCES tasks(id))""")
-            db.execute("""CREATE TABLE attempts (
-                id TEXT PRIMARY KEY, task_id TEXT NOT NULL, phase TEXT, role TEXT,
-                agent TEXT, model TEXT, started_ts REAL, ended_ts REAL,
-                status TEXT, usage TEXT, evidence TEXT,
-                FOREIGN KEY (task_id) REFERENCES tasks(id))""")
-        return
-    version = int(db.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()[0])
+            create_schema_v1(db)
+    version = schema_version(db)
+    while version < SCHEMA_VERSION:
+        migration = MIGRATIONS.get(version + 1)
+        if migration is None:
+            raise RuntimeError(f"unsupported schema version {version}; migration chain missing")
+        with db:
+            migration(db)
+            db.execute("UPDATE meta SET value=? WHERE key='schema_version'",
+                       (str(version + 1),))
+        version = schema_version(db)
     if version != SCHEMA_VERSION:
         raise RuntimeError(f"unsupported schema version {version}; migration chain missing")
-
 
 # --- repository identity ------------------------------------------------------
 

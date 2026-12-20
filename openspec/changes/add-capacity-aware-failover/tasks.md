@@ -1,8 +1,8 @@
 ## 1. Capacity evidence and admission schema
 
-- [ ] 1.1 Add versioned capacity-admission, capacity-reservation, quota-observation/quarantine and failover-lineage persistence to the coordinator state migration chain. Test upgrade from the current execution schema and preservation of in-flight tasks.
-- [ ] 1.2 Define and validate capacity-admission records: identity, task/attempt/role, agent/model/family/integration, quota group/windows, probe timestamp, cost-estimate inputs, alternatives, blockers and instruction fingerprint. Test malformed and unbound records failing closed.
-- [ ] 1.3 Add bounded configuration for quota freshness (default 30s, range 0-120), probe timeout (default 10s, range 1-30), failover count (default 1, range 0-3 per task/phase), artifact-settling grace (default 30s, range 1-300), cost-estimate weights, unknown-conversion fraction estimates capped at 25% per window/attempt, and review-conservation policy defaulting to full review without exact coverage. Test missing keys using safe defaults and invalid/out-of-range values failing validation.
+- [x] 1.1 Add versioned capacity-admission, capacity-reservation, quota-observation/quarantine and failover-lineage persistence to the coordinator state migration chain. Test upgrade from the current execution schema and preservation of in-flight tasks.
+- [x] 1.2 Define and validate capacity-admission records: identity, task/attempt/role, agent/model/family/integration, quota group/windows, probe timestamp, cost-estimate inputs, alternatives, blockers and instruction fingerprint. Test malformed and unbound records failing closed.
+- [x] 1.3 Add bounded configuration for quota freshness (default 30s, range 0-120), probe timeout (default 10s, range 1-30), failover count (default 1, range 0-3 per task/phase), artifact-settling grace (default 30s, range 1-300), cost-estimate weights, unknown-conversion fraction estimates capped at 25% per window/attempt, and review-conservation policy defaulting to full review without exact coverage. Test missing keys using safe defaults and invalid/out-of-range values failing validation.
 
 ## 2. Shared-quota admission
 
