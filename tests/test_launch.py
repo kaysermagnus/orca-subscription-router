@@ -85,6 +85,7 @@ class TestEnforcementMatrix(unittest.TestCase):
             self.assertEqual(integrations.readonly_mode("devin"), integrations.ENFORCED)
             self.assertEqual(integrations.readonly_mode("antigravity"), integrations.ENFORCED)
             agy = integrations.readonly_enforcement_evidence("antigravity")
+            devin = integrations.readonly_enforcement_evidence("devin")
         flags = "\n".join(agy["enforcement_flags"])
         self.assertIn("write_file(<checkout>)", flags)
         self.assertIn("command(*)", flags)
@@ -95,7 +96,6 @@ class TestEnforcementMatrix(unittest.TestCase):
         self.assertIn("agentMode default", flags)
         self.assertIn("sandbox-exec", flags)
         self.assertEqual(agy["fingerprint"], "required")
-        devin = integrations.readonly_enforcement_evidence("devin")
         self.assertIn("sandbox-exec", "\n".join(devin["enforcement_flags"]))
         self.assertEqual(devin["supervised_flags"], [])
         for agent in ("claude", "codex", "copilot", "unknown"):

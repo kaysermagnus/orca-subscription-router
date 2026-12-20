@@ -43,7 +43,7 @@ def _ephemeral(relpath):
 
 def _display_relpath(relpath):
     """UTF-8-safe display form for a git path that may use surrogateescape."""
-    return os.fsencode(relpath).decode("utf-8", errors="replace")
+    return relpath.encode("utf-8", errors="surrogateescape").decode("utf-8", errors="replace")
 
 
 def _has_prompt_unsafe_control_bytes(content):

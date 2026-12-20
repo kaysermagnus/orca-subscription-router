@@ -239,6 +239,12 @@ class TestCheckoutDiff(unittest.TestCase):
         self.assertNotIn("binary-secret", diff)
         self.assertFalse(any(ord(c) < 32 and c not in "\n\t\r" for c in diff))
 
+    def test_display_relpath_is_utf8_inverse_and_lossy(self):
+        self.assertEqual(C._display_relpath("cafe\u0301.py"), "cafe\u0301.py")
+        display = C._display_relpath("bad-\udcff-name.bin")
+        self.assertEqual(display, "bad-�-name.bin")
+        display.encode("utf-8")
+
     def test_untracked_non_utf8_filename_is_displayed_lossily_not_crashing_encode(self):
         path = git_repo()
         target_bytes = os.fsencode(path) + b"/bad-\xff-name.bin"
