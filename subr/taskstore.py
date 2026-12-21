@@ -399,7 +399,7 @@ def migrate_6_to_7(db):
         artifact_type TEXT NOT NULL CHECK (artifact_type IN ('transient','outcome','decision','evidence')),
         ref TEXT NOT NULL,
         scope TEXT NOT NULL CHECK (scope IN ('task','repository','workspace','global')),
-        expires_at REAL,
+        expires_at REAL CHECK (artifact_type = 'transient' OR expires_at IS NULL),
         archived_ts REAL NOT NULL,
         actor TEXT,
         created_ts REAL NOT NULL,
@@ -416,6 +416,18 @@ def migrate_6_to_7(db):
         detail TEXT,
         FOREIGN KEY (task_id) REFERENCES tasks(id))""")
     db.execute("ALTER TABLE lessons ADD COLUMN content_hash TEXT")
+    # rows written before the column existed must not key rejection-memory joins
+    # as NULL — NULL never equals NULL in SQL, so memory would silently fail open
+    for row in db.execute("SELECT id, content FROM lessons WHERE content_hash IS NULL").fetchall():
+        import hashlib as _hl
+        db.execute("UPDATE lessons SET content_hash=? WHERE id=?",
+                   (_hl.sha256(row["content"].encode("utf-8")).hexdigest(), row["id"]))
+    db.execute("ALTER TABLE lessons ADD COLUMN withdrawn_actor TEXT")
+    db.execute("ALTER TABLE lessons ADD COLUMN withdrawn_rationale TEXT")
+    # which target a promotion decision applied to — the workspace id or the
+    # global literal. without it rejection memory cannot tell one workspace's
+    # decision from another's, and isolation leaks across unrelated workspaces
+    db.execute("ALTER TABLE promotions ADD COLUMN target_key TEXT")
     # false-positive exclusions are per-case recorded decisions: exact content
     # hash plus the exact pattern class that false-fired, with actor and
     # rationale. a matching row suppresses that finding for that content only —

@@ -588,8 +588,9 @@ def cmd_memory(args):
         if args.memory_cmd == "record":
             lid = memmod.record_lesson(
                 db, args.scope, args.scope_key, args.kind, args.content,
-                actor=actor, rationale=rationale)
-            print(f"lesson {lid} recorded as candidate in {args.scope} scope")
+                evidence_ref=args.evidence_ref, actor=actor, rationale=rationale)
+            row = db.execute("SELECT status FROM lessons WHERE id=?", (lid,)).fetchone()
+            print(f"lesson {lid} recorded as {row['status']} in {args.scope} scope")
             return 0
         if args.memory_cmd == "consolidate":
             outcome = memmod.consolidate_task(db, args.task_id, actor=actor)
@@ -620,14 +621,22 @@ def cmd_memory(args):
                 print(outcome["detail"])
             return 0
         if args.memory_cmd == "retention":
-            days = None if args.days.lower() in ("null", "never", "none") else float(args.days)
+            try:
+                days = None if args.days.lower() in ("null", "never", "none") else float(args.days)
+            except ValueError:
+                print(f"error: days must be numeric or 'never', got {args.days!r}", file=sys.stderr)
+                return 2
             outcome = memmod.retention_for(db, args.scope, args.artifact_type, days, actor=actor)
             print(f"retention for {outcome['scope']}/{outcome['artifact_type']}: "
                   f"{outcome['retention_days']} — {outcome['detail']}")
             return 0
         if args.memory_cmd == "exclude-secret":
-            with open(args.content_file) as f:
-                content = f.read()
+            try:
+                with open(args.content_file) as f:
+                    content = f.read()
+            except OSError as exc:
+                print(f"error: cannot read content file: {exc}", file=sys.stderr)
+                return 2
             outcome = memmod.record_secret_exclusion(
                 db, content, args.pattern_class, actor=actor, rationale=rationale)
             print(f"exclusion recorded for content {outcome['content_hash'][:12]}… "
@@ -861,11 +870,15 @@ def main(argv=None):
     mp.add_argument("path", help="path to the other clone's checkout")
     mp.add_argument("--note", help="rationale recorded with the association")
     mp.add_argument("--actor")
-    mp = memsub.add_parser("record", help="record a lesson (candidate status, secret-scanned)")
+    mp = memsub.add_parser("record", help="record a lesson (secret-scanned; evidence-backed lessons are verified at recording)")
     mp.add_argument("scope", choices=["task", "repository", "workspace", "global"])
     mp.add_argument("scope_key")
     mp.add_argument("kind")
     mp.add_argument("content")
+    mp.add_argument("--evidence", dest="evidence_ref",
+                    help="evidence reference backing the lesson — evidence-backed "
+                         "lessons are verified (active) at recording; without it "
+                         "the lesson stays a candidate")
     mp.add_argument("--note", help="rationale recorded with the action")
     mp.add_argument("--actor")
     mp = memsub.add_parser("consolidate", help="consolidate a terminal task (idempotent)")
@@ -878,8 +891,9 @@ def main(argv=None):
     mp.add_argument("--actor")
     mp = memsub.add_parser("decide", help="approve or reject a proposed promotion")
     mp.add_argument("promotion_id")
-    mp.add_argument("--approve", action="store_true", default=False)
-    mp.add_argument("--reject", dest="approve", action="store_false")
+    grp = mp.add_mutually_exclusive_group(required=True)
+    grp.add_argument("--approve", action="store_true", default=None)
+    grp.add_argument("--reject", dest="approve", action="store_false")
     mp.add_argument("--note")
     mp.add_argument("--actor")
     mp = memsub.add_parser("withdraw", help="withdraw a lesson in every scope it reached")

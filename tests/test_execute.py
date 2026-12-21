@@ -941,7 +941,6 @@ class TestHappyPath(ExecCase):
         """ws2 integration: the completion transition fires consolidation —
         artifacts archived with expiry stamps, consolidation marker recorded,
         all best-effort so execution never blocks on memory."""
-        from subr import memory as MEM
         tid, action, detail = self.start()
         for expected_role in ("research", "plan", "implement"):
             task = TS.get_task(self.db, tid)

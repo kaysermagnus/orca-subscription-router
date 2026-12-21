@@ -41,10 +41,14 @@ class ConsolidationCase(unittest.TestCase):
         tid = TS.create_task(self.db, self.repo, "test task")
         TS.record_attempt(self.db, tid, f"att-{tid}", "implement", "implementer",
                           "devin", "swe", evidence={"stream": "intermediate output"})
-        task = TS.get_task(self.db, tid)
-        kind = "task-complete" if complete else "task-abandoned"
-        state = "complete" if complete else "abandoned"
-        TS.transition(self.db, tid, task["version"], "test", kind, {"summary": "x"}, state=state)
+        if complete:
+            task = TS.get_task(self.db, tid)
+            TS.transition(self.db, tid, task["version"], "test", "task-complete",
+                          {"summary": "x"}, state="complete")
+        else:
+            # the real abandonment path — synthetic kinds here are how the
+            # 'task-abandoned' query defect hid from round-1 tests
+            TS.abandon(self.db, tid, actor="test", reason="gave up")
         return tid
 
 
@@ -86,9 +90,49 @@ class TestCompletionTimeConsolidation(ConsolidationCase):
 
     def test_abandoned_task_consolidates(self):
         tid = self.make_task(complete=False)
+        # prove the fixture really drives the production abandonment event kind —
+        # the round-1 defect hid precisely because fixtures wrote a synthetic kind
+        kinds = [r[0] for r in self.db.execute(
+            "SELECT kind FROM events WHERE task_id=?", (tid,)).fetchall()]
+        self.assertIn("abandoned", kinds)
         out = MEM.consolidate_task(self.db, tid, actor="test")
         self.assertTrue(out["changed"],
                         "abandoned tasks consolidate — partial history is still knowledge")
+        outcome = self.db.execute(
+            "SELECT 1 FROM artifacts WHERE task_id=? AND artifact_type='outcome'",
+            (tid,)).fetchone()
+        self.assertIsNotNone(outcome,
+                             "an abandoned task's outcome artifact must archive — the "
+                             "'task-abandoned' query defect passed this test vacuously")
+
+    def test_plan_approval_archives_decision_artifact(self):
+        tid = TS.create_task(self.db, self.repo, "approved work")
+        TS.record_attempt(self.db, tid, f"att-{tid}", "implement", "implementer",
+                          "devin", "swe", evidence={"stream": "x"})
+        # drive the real approval path — decision artifacts come from real events
+        task = TS.get_task(self.db, tid)
+        TS.transition(self.db, tid, task["version"], "test", "implement-ready",
+                      {}, state="waiting_user")
+        TS.approve_plan(self.db, tid, actor="user")
+        task = TS.get_task(self.db, tid)
+        TS.transition(self.db, tid, task["version"], "test", "task-complete",
+                      {"summary": "x"}, state="complete")
+        MEM.consolidate_task(self.db, tid, actor="test")
+        dec = self.db.execute(
+            """SELECT ref, expires_at FROM artifacts
+                WHERE task_id=? AND artifact_type='decision'""", (tid,)).fetchone()
+        self.assertIsNotNone(dec, "recorded approval decisions archive as decision artifacts")
+        self.assertIn("plan-approved", dec["ref"])
+        self.assertIsNone(dec["expires_at"], "decisions never expire")
+        # and the schema itself refuses expiry on non-transient artifacts
+        import sqlite3 as _sq
+        with self.assertRaisesRegex(_sq.IntegrityError, "CHECK constraint failed"):
+            self.db.execute(
+                """INSERT INTO artifacts
+                    (id, task_id, repo_id, artifact_type, ref, scope, expires_at, archived_ts, created_ts)
+                    VALUES ('art-bad', ?, ?, 'decision', 'x', 'repository', 1.0, 1.0, 1.0)""",
+                (tid, self.repo))
+        self.db.rollback()
 
     def test_live_task_refused(self):
         tid = TS.create_task(self.db, self.repo, "live")
@@ -205,6 +249,47 @@ class TestRetentionSweep(ConsolidationCase):
 
 
 
+class TestRetentionValidation(ConsolidationCase):
+    """F8: retention policy inputs are validated — non-expiring types refuse
+    finite retention, unknown types refuse outright, non-finite numbers refuse."""
+
+    def test_finite_retention_on_outcome_refused(self):
+        with self.assertRaisesRegex(MEM.MemoryError, "never expire"):
+            MEM.retention_for(self.db, "repository", "outcome", 30, actor="test")
+
+    def test_finite_retention_on_decision_and_evidence_refused(self):
+        for t in ("decision", "evidence"):
+            with self.assertRaisesRegex(MEM.MemoryError, "never expire"):
+                MEM.retention_for(self.db, "repository", t, 30, actor="test")
+
+    def test_unknown_artifact_type_refused(self):
+        with self.assertRaisesRegex(MEM.MemoryError, "unknown artifact type"):
+            MEM.retention_for(self.db, "repository", "screenshots", 30, actor="test")
+
+    def test_non_finite_retention_refused(self):
+        for bad in (float("nan"), float("inf"), float("-inf")):
+            with self.assertRaisesRegex(MEM.MemoryError, "finite"):
+                MEM.retention_for(self.db, "repository", "transient", bad, actor="test")
+
+    def test_bool_is_not_a_retention(self):
+        with self.assertRaisesRegex(MEM.MemoryError, "numeric"):
+            MEM.retention_for(self.db, "repository", "transient", True, actor="test")
+
+    def test_valid_policy_accepted_positive_control(self):
+        """The positive control: validation must not strangle legitimate policy —
+        finite transient retention and never-expire both land in the table."""
+        MEM.retention_for(self.db, "repository", "transient", 30, actor="test")
+        row = self.db.execute(
+            "SELECT retention_days FROM retention_config WHERE scope='repository' AND artifact_type='transient'"
+        ).fetchone()
+        self.assertEqual(row["retention_days"], 30)
+        MEM.retention_for(self.db, "repository", "transient", None, actor="test")
+        row = self.db.execute(
+            "SELECT retention_days FROM retention_config WHERE scope='repository' AND artifact_type='transient'"
+        ).fetchone()
+        self.assertIsNone(row["retention_days"])
+
+
 class TestPromotionWorkflow(ConsolidationCase):
     def _verified_repo_lesson(self):
         """A lesson consolidated to repository scope — the starting point for
@@ -279,11 +364,156 @@ class TestPromotionWorkflow(ConsolidationCase):
         row = self.db.execute("SELECT * FROM lessons WHERE id=?", (les,)).fetchone()
         self.assertEqual(row["status"], "withdrawn")
         self.assertIsNotNone(row["withdrawn_ts"])
-        pro = self.db.execute(
-            "SELECT status FROM promotions WHERE lesson_id=? AND to_scope='workspace'",
-            (les,)).fetchone()
-        self.assertEqual(pro["status"], "withdrawn",
-                         "the propagation record closes every reached scope")
+        # decision rows are immutable history: the approval stands as what the
+        # decider knew then; the withdrawal is a NEW row carrying its own audit
+        rows = self.db.execute(
+            """SELECT status, actor, rationale FROM promotions
+                WHERE lesson_id=? AND to_scope='workspace' ORDER BY created_ts""",
+            (les,)).fetchall()
+        statuses = [r["status"] for r in rows]
+        self.assertIn("approved", statuses,
+                      "the original approval is immutable history, never rewritten in place")
+        self.assertIn("withdrawn", statuses,
+                      "the propagation record appends a withdrawal row per reached scope")
+        wdr = [r for r in rows if r["status"] == "withdrawn"][0]
+        self.assertEqual(wdr["actor"], "user")
+        self.assertEqual(wdr["rationale"], "proved wrong")
+        # the withdrawal decision is persisted on the lesson row — actor and
+        # rationale are validated inputs and must not be discarded
+        self.assertEqual(row["withdrawn_actor"], "user")
+        self.assertEqual(row["withdrawn_rationale"], "proved wrong")
+
+    def test_candidate_lessons_cannot_be_proposed(self):
+        """F4: promotion spreads verified knowledge — an evidenceless candidate
+        must not bypass verification. the discriminating setup is repository
+        scope: from task scope the scope-progression check fires first and the
+        status mechanism would go untested."""
+        les = MEM.record_lesson(self.db, "repository", self.repo, "fix",
+                                "unevidenced claim", actor="test")  # no evidence — a candidate
+        row = self.db.execute("SELECT status FROM lessons WHERE id=?", (les,)).fetchone()
+        self.assertEqual(row["status"], "candidate",
+                         "evidenceless lessons are born candidates — the fixture premise")
+        MEM.associate_workspace(self.db, self.repo, "ws", actor="test")
+        with self.assertRaisesRegex(MEM.MemoryError, "not active"):
+            MEM.propose_promotion(self.db, les, "workspace", actor="test")
+        # positive control: the same content WITH evidence is born active and proposes
+        les2 = MEM.record_lesson(self.db, "repository", self.repo, "fix",
+                                 "evidenced claim", evidence_ref="operator-review:1", actor="test")
+        row = self.db.execute("SELECT status FROM lessons WHERE id=?", (les2,)).fetchone()
+        self.assertEqual(row["status"], "active")
+        out = MEM.propose_promotion(self.db, les2, "workspace", actor="test")
+        self.assertTrue(out["changed"])
+
+    def test_withdrawn_lesson_promotion_refused(self):
+        les = self._verified_repo_lesson()
+        MEM.associate_workspace(self.db, self.repo, "ws", actor="test")
+        MEM.withdraw_lesson(self.db, les, actor="user", rationale="wrong")
+        with self.assertRaisesRegex(MEM.MemoryError, "withdrawn"):
+            MEM.propose_promotion(self.db, les, "workspace", actor="test")
+
+    def test_decision_dies_with_the_lesson(self):
+        """F4: approving the proposal of a since-withdrawn lesson must not
+        resurrect it — the decision refuses, it does not replay stale state."""
+        les = self._verified_repo_lesson()
+        MEM.associate_workspace(self.db, self.repo, "ws", actor="test")
+        prop = MEM.propose_promotion(self.db, les, "workspace", actor="test")
+        MEM.withdraw_lesson(self.db, les, actor="user", rationale="proved wrong")
+        with self.assertRaisesRegex(MEM.MemoryError, "withdrawn"):
+            MEM.decide_promotion(self.db, prop["promotion_id"], True,
+                                 actor="user", rationale="stale approval")
+        row = self.db.execute("SELECT scope, status FROM lessons WHERE id=?", (les,)).fetchone()
+        self.assertEqual(row["status"], "withdrawn", "no resurrection through stale decisions")
+        self.assertEqual(row["scope"], "repository")
+
+    def test_secret_bearing_content_blocked_at_approve(self):
+        """F4: content is re-scanned at approval — a lesson recorded before a
+        pattern class existed is not safe by seniority."""
+        les = self._verified_repo_lesson()
+        # simulate a pre-scanning-era row: secret-bearing content that predates
+        # the pattern — written directly, as a legacy row would exist
+        self.db.execute(
+            "UPDATE lessons SET content=? WHERE id=?",
+            ("use password=hunter2hunter2hunter2 in the config", les))
+        self.db.commit()
+        MEM.associate_workspace(self.db, self.repo, "ws", actor="test")
+        prop = MEM.propose_promotion(self.db, les, "workspace", actor="test")
+        with self.assertRaises(MEM.SecretDetectionError):
+            MEM.decide_promotion(self.db, prop["promotion_id"], True,
+                                 actor="user", rationale="looks fine")
+        row = self.db.execute("SELECT scope FROM lessons WHERE id=?", (les,)).fetchone()
+        self.assertEqual(row["scope"], "repository",
+                         "blocked approval must not half-promote")
+
+    def test_scope_drift_between_propose_and_decide_refused(self):
+        """F4: if the lesson's scope moved since the proposal, the decision must
+        not replay stale state — re-proposal against current state is the only
+        honest path. currently unreachable through the public surface (nothing
+        else moves scope post-proposal), so the test drives the drift directly."""
+        les = self._verified_repo_lesson()
+        MEM.associate_workspace(self.db, self.repo, "ws", actor="test")
+        prop = MEM.propose_promotion(self.db, les, "workspace", actor="test")
+        # drift: the lesson is no longer at the scope the proposal assumed
+        self.db.execute("UPDATE lessons SET scope='workspace', scope_key='ws' WHERE id=?", (les,))
+        self.db.commit()
+        with self.assertRaisesRegex(MEM.MemoryError, "moved"):
+            MEM.decide_promotion(self.db, prop["promotion_id"], True,
+                                 actor="user", rationale="stale decision")
+        pro = self.db.execute("SELECT status FROM promotions WHERE id=?",
+                              (prop["promotion_id"],)).fetchone()
+        self.assertEqual(pro["status"], "proposed", "a refused decision changes nothing")
+
+    def test_rejection_isolated_across_workspaces(self):
+        """F7: one workspace's rejection binds only that workspace. the test
+        needs two genuinely unrelated workspaces — single-workspace rejection
+        memory working says nothing about cross-workspace leakage."""
+        # ws-alpha: the same content is rejected
+        les_a = self._verified_repo_lesson()
+        MEM.associate_workspace(self.db, self.repo, "ws-alpha", actor="test")
+        prop = MEM.propose_promotion(self.db, les_a, "workspace", actor="test")
+        MEM.decide_promotion(self.db, prop["promotion_id"], False,
+                             actor="user", rationale="not for this workspace")
+        again = MEM.propose_promotion(self.db, les_a, "workspace", actor="test")
+        self.assertFalse(again["changed"], "the rejecting workspace remembers")
+        self.assertIn("rejection memory", again["detail"])
+        # ws-beta: an unrelated repo in an unrelated workspace records the SAME
+        # content — alpha's decision must not bind beta's independent judgment
+        checkout_b = tempfile.mkdtemp()
+        repo_b = TS.resolve_repo(self.db, checkout_b)
+        MEM.associate_workspace(self.db, repo_b, "ws-beta", actor="test")
+        tid_b = TS.create_task(self.db, repo_b, "beta task")
+        TS.record_attempt(self.db, tid_b, f"att-{tid_b}", "implement", "implementer",
+                          "devin", "swe", evidence={"stream": "x"})
+        task_b = TS.get_task(self.db, tid_b)
+        TS.transition(self.db, tid_b, task_b["version"], "test", "task-complete",
+                      {"summary": "x"}, state="complete")
+        les_b = MEM.record_lesson(self.db, "task", tid_b, "fix",
+                                  "reusable cross-project content", repo_id=repo_b,
+                                  task_id=tid_b, evidence_ref="attempt:att-" + tid_b, actor="test")
+        MEM.consolidate_task(self.db, tid_b, actor="test")
+        out_b = MEM.propose_promotion(self.db, les_b, "workspace", actor="test")
+        self.assertTrue(out_b["changed"],
+                        "unrelated workspaces stay isolated — alpha's rejection "
+                        "must never bind beta's judgment of the same content")
+
+    def test_rejection_memory_survives_id_minting(self):
+        """Spec scenario + F7: rejection memory keys on content — re-retention
+        under a fresh lesson id does not evade it."""
+        les = self._verified_repo_lesson()
+        MEM.associate_workspace(self.db, self.repo, "ws", actor="test")
+        prop = MEM.propose_promotion(self.db, les, "workspace", actor="test")
+        MEM.decide_promotion(self.db, prop["promotion_id"], False,
+                             actor="user", rationale="no")
+        # same content re-recorded under a NEW lesson id
+        tid2 = self.make_task()
+        les2 = MEM.record_lesson(self.db, "task", tid2, "fix",
+                                 "reusable cross-project content", repo_id=self.repo,
+                                 task_id=tid2, evidence_ref="attempt:att-" + tid2, actor="test")
+        self.assertNotEqual(les, les2, "re-retention minted a new id")
+        MEM.consolidate_task(self.db, tid2, actor="test")
+        out = MEM.propose_promotion(self.db, les2, "workspace", actor="test")
+        self.assertFalse(out["changed"],
+                         "content-keyed rejection memory must survive id minting")
+        self.assertIn("rejection memory", out["detail"])
 
     def test_withdrawal_requires_rationale(self):
         les = self._verified_repo_lesson()
@@ -397,6 +627,92 @@ class TestSecretProtection(ConsolidationCase):
 
 
 
+class TestRecordCoherence(ConsolidationCase):
+    """F5: scope identity binding must be coherent — a row whose key and
+    linkage disagree is corruption recall cannot repair."""
+
+    def test_repo_scope_derives_repo_id(self):
+        tid = self.make_task()
+        les = MEM.record_lesson(self.db, "repository", self.repo, "fix",
+                                "repo-level content", evidence_ref="x", actor="test")
+        row = self.db.execute("SELECT repo_id FROM lessons WHERE id=?", (les,)).fetchone()
+        self.assertEqual(row["repo_id"], self.repo,
+                         "repository lessons key ON the repository — linkage derived, "
+                         "never left NULL for recall to misinterpret")
+
+    def test_mismatched_repo_id_refused(self):
+        other = TS.resolve_repo(self.db, tempfile.mkdtemp())
+        with self.assertRaisesRegex(MEM.MemoryError, "contradicts"):
+            MEM.record_lesson(self.db, "repository", self.repo, "fix",
+                              "content", repo_id=other, evidence_ref="x", actor="test")
+
+    def test_task_scope_derives_repo_and_task_binding(self):
+        tid = self.make_task()
+        les = MEM.record_lesson(self.db, "task", tid, "fix",
+                                "task content", evidence_ref="x", actor="test")
+        row = self.db.execute("SELECT repo_id, task_id FROM lessons WHERE id=?", (les,)).fetchone()
+        self.assertEqual(row["task_id"], tid)
+        self.assertEqual(row["repo_id"], self.repo,
+                         "task lessons inherit their task's repository — provenance "
+                         "promotion and workspace resolution depend on it")
+
+    def test_mismatched_task_id_refused(self):
+        tid = self.make_task()
+        other_tid = TS.create_task(self.db, self.repo, "other")
+        with self.assertRaisesRegex(MEM.MemoryError, "contradicts"):
+            MEM.record_lesson(self.db, "task", tid, "fix",
+                              "content", task_id=other_tid, evidence_ref="x", actor="test")
+
+    def test_cross_repo_task_binding_refused(self):
+        """A task-scope lesson whose repo_id belongs to a DIFFERENT repository
+        than the task's own is corruption even when neither key mismatches."""
+        other_repo = TS.resolve_repo(self.db, tempfile.mkdtemp())
+        tid = self.make_task()
+        with self.assertRaisesRegex(MEM.MemoryError, "contradicts"):
+            MEM.record_lesson(self.db, "task", tid, "fix",
+                              "content", repo_id=other_repo, evidence_ref="x", actor="test")
+
+
+class TestScannerEvasionResistance(ConsolidationCase):
+    """F6: the round-1 evasion vectors stay closed — env-var prefixes, bearer
+    headers, JSON shapes, case-varied key armor."""
+
+    def _fires(self, content):
+        return bool(MEM.scan_for_secrets(content))
+
+    def test_underscore_prefixed_env_vars(self):
+        for content in ("FOO_TOKEN=Abcd1234Abcd1234xy",
+                        "DB_PASSWORD=hunter2hunter2hunter",
+                        "MY_API_KEY=Abcd1234Abcd1234zz"):
+            self.assertTrue(self._fires(content),
+                            f"env-var secret must fire: {content.split('=')[0]}")
+
+    def test_authorization_bearer_header(self):
+        self.assertTrue(self._fires("Authorization: Bearer eyJhbGciOiJIUzI1NiJ9abcdef"),
+                        "HTTP bearer headers are space-separated — no assignment operator")
+
+    def test_json_key_value_shape(self):
+        self.assertTrue(self._fires('"api_key": "Abcd1234Abcd1234xy"'),
+                        "JSON keys carry closing quotes before the colon")
+
+    def test_go_style_assignment(self):
+        self.assertTrue(self._fires("token:=Abcd1234Abcd1234xy"))
+
+    def test_case_varied_key_armor(self):
+        # constructed programmatically — the repo's own pre-commit scanner
+        # blocks literal key armor even in test fixtures, by design
+        armor = "-----BEGIN " + "DSA" + " PRIVATE KEY-----"
+        self.assertTrue(self._fires("-----begin private key-----"))
+        self.assertTrue(self._fires(armor))
+
+    def test_prose_stays_quiet(self):
+        for prose in ("the token field expects a long value here",
+                      "remember to rotate your passwords regularly",
+                      'token="short"'):
+            self.assertFalse(self._fires(prose),
+                             f"prose must not false-positive: {prose!r}")
+
+
 class TestCliSurface(ConsolidationCase):
     def _cli(self, args, cwd=None):
         env = dict(os.environ)
@@ -440,6 +756,30 @@ class TestCliSurface(ConsolidationCase):
         r = self._cli(["sweep", "--dry-run"])
         self.assertEqual(r.returncode, 0)
 
+    def test_decide_requires_explicit_choice(self):
+        """F3: a decision defaulting to reject silently poisons rejection memory
+        when the user forgets the flag — the CLI must refuse flagless decides."""
+        r = self._cli(["record", "repository", self.repo, "convention", "decidable content",
+                       "--evidence", "operator-review:1"])
+        lid = r.stdout.split()[1]
+        MEM.associate_workspace(self.db, self.repo, "ws", actor="test")
+        prop = MEM.propose_promotion(self.db, lid, "workspace", actor="test")
+        pid = prop["promotion_id"]
+        # no flag at all: refuse, and nothing is decided
+        r = self._cli(["decide", pid, "--note", "x"])
+        self.assertNotEqual(r.returncode, 0,
+                            "flagless decide must refuse — never silently reject")
+        row = self.db.execute("SELECT status FROM promotions WHERE id=?", (pid,)).fetchone()
+        self.assertEqual(row["status"], "proposed", "a refused decide changes nothing")
+        # conflicting flags: refuse
+        r = self._cli(["decide", pid, "--approve", "--reject", "--note", "x"])
+        self.assertNotEqual(r.returncode, 0, "mutually exclusive flags must conflict")
+        # explicit approve works
+        r = self._cli(["decide", pid, "--approve", "--note", "approved deliberately"])
+        self.assertEqual(r.returncode, 0, r.stderr)
+        row = self.db.execute("SELECT status FROM promotions WHERE id=?", (pid,)).fetchone()
+        self.assertEqual(row["status"], "approved")
+
     def test_cli_retention_policy(self):
         r = self._cli(["retention", "task", "transient", "14"])
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -447,6 +787,15 @@ class TestCliSurface(ConsolidationCase):
             "SELECT retention_days FROM retention_config WHERE scope='task' AND artifact_type='transient'"
         ).fetchone()
         self.assertEqual(row["retention_days"], 14.0)
+        # non-numeric days fail clean — error message, no traceback
+        r = self._cli(["retention", "task", "transient", "two-weeks"])
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("must be numeric", r.stderr)
+        self.assertNotIn("Traceback", r.stderr)
+        # finite retention on a non-expiring type refuses through the CLI too
+        r = self._cli(["retention", "task", "outcome", "30"])
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("never expire", r.stderr)
 
 
 if __name__ == "__main__":

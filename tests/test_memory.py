@@ -371,43 +371,64 @@ class TestSchemaV6Repair(MemoryCase):
     before the hardening batch (verified in the wild) lack the audit columns
     and the version short-circuit never repairs them. v6 must."""
 
-    def _stamp_broken_intermediate_v5(self):
-        """Reproduce the intermediate state authentically: a database stamped
-        v5 carries no trace of anything later — not the v6 audit columns, not
-        the v7 consolidation tables or lesson content hashes. re-stamping the
-        version alone would leave later columns in place, and the migration
-        chain would then crash on duplicate columns instead of repairing."""
-        TS.migrate(self.db)
-        for table in ("artifacts", "consolidations", "secret_exclusions"):
-            self.db.execute(f"DROP TABLE IF EXISTS {table}")
-        self.db.execute("ALTER TABLE lessons DROP COLUMN content_hash")
-        self.db.execute("ALTER TABLE repo_aliases RENAME TO repo_aliases_rebuilt")
-        self.db.execute("""CREATE TABLE repo_aliases (
-            host TEXT, common_dir TEXT, repo_id TEXT, created_ts REAL,
-            PRIMARY KEY (host, common_dir))""")
-        self.db.execute("UPDATE meta SET value='5' WHERE key='schema_version'")
-        self.db.commit()
+    def _scratch_db(self):
+        """A raw connection connect() never touched — the fixture controls the
+        migration chain exactly; the suite connection auto-migrated at open."""
+        import sqlite3 as _sq
+        path = os.path.join(self.tmp, "scratch.sqlite3")
+        db = _sq.connect(path)
+        db.row_factory = _sq.Row
+        return db
+
+    def _stamp_broken_intermediate_v5(self, db):
+        """Reproduce the intermediate state authentically by limiting the
+        migration chain to v5: the database then carries exactly what a real
+        v5 database carries — including the four-column repo_aliases the v6
+        repair exists for — no matter what later versions add. walk-back
+        fixtures go stale with every column-level addition; chain-limiting
+        cannot, because it never creates the future in the first place."""
+        real = dict(TS.MIGRATIONS)
+        TS.MIGRATIONS.clear()
+        TS.MIGRATIONS.update({k: v for k, v in real.items() if k <= 5})
+        try:
+            try:
+                TS.migrate(db)
+            except RuntimeError as exc:
+                # reaching v5 with no v6 in the limited chain raises after the
+                # v5 step commits — the authentic end state of the era
+                if "migration chain missing" not in str(exc):
+                    raise
+        finally:
+            TS.MIGRATIONS.clear()
+            TS.MIGRATIONS.update(real)
+        version = db.execute(
+            "SELECT value FROM meta WHERE key='schema_version'").fetchone()["value"]
+        assert version == "5", f"fixture must produce authentic v5, got v{version}"
 
     def test_broken_intermediate_v5_is_repaired(self):
-        self._stamp_broken_intermediate_v5()
-        TS.migrate(self.db)
-        cols = [r[1] for r in self.db.execute("PRAGMA table_info(repo_aliases)").fetchall()]
+        db = self._scratch_db()
+        self._stamp_broken_intermediate_v5(db)
+        TS.migrate(db)
+        cols = [r[1] for r in db.execute("PRAGMA table_info(repo_aliases)").fetchall()]
         self.assertIn("actor", cols)
         self.assertIn("rationale", cols)
-        self.assertEqual(TS.schema_version(self.db), TS.SCHEMA_VERSION)
+        self.assertEqual(TS.schema_version(db), TS.SCHEMA_VERSION)
+        db.close()
 
     def test_repair_preserves_existing_alias_rows(self):
-        self._stamp_broken_intermediate_v5()
-        self.db.execute(
+        db = self._scratch_db()
+        self._stamp_broken_intermediate_v5(db)
+        db.execute(
             "INSERT INTO repositories VALUES ('repo-x', 'h', '/common', 1.0)")
-        self.db.execute(
+        db.execute(
             "INSERT INTO repo_aliases VALUES ('h', '/clone-common', 'repo-x', 2.0)")
-        self.db.commit()
-        TS.migrate(self.db)
-        row = self.db.execute("SELECT * FROM repo_aliases WHERE repo_id='repo-x'").fetchone()
+        db.commit()
+        TS.migrate(db)
+        row = db.execute("SELECT * FROM repo_aliases WHERE repo_id='repo-x'").fetchone()
         self.assertIsNotNone(row, "pre-existing alias rows survive the repair")
         self.assertIsNone(row["actor"],
                           "rows recorded before the audit surface keep NULL provenance")
+        db.close()
 
     def test_fresh_path_is_consistent(self):
         TS.migrate(self.db)
