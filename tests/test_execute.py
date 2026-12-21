@@ -2571,7 +2571,10 @@ class TestCapacityFailover(ExecCase):
         for role in ("research", "plan"):
             if task["phase"] == role:
                 self.artifact(task, role)
-                self.resume(tid, inv, terminal_probe=probe_state("running"))
+                # a completed artifact means the worker finished: driving phases
+                # with a running probe would hit the usage-settling defer, which
+                # is correct production behavior for genuinely-alive workers
+                self.resume(tid, inv, terminal_probe=probe_state("exited"))
                 task = TS.get_task(self.db, tid)
         self.assertEqual(task["phase"], "implement")
         return task
@@ -3354,6 +3357,150 @@ class TestUsageAccounting(ExecCase):
         reservations = self.db.execute(
             "SELECT COUNT(*) FROM capacity_reservations WHERE attempt_id=?", (row["id"],)).fetchone()[0]
         self.assertEqual(reservations, 0)
+
+    def test_partial_rollforward_updates_raw_counters_without_crashing(self):
+        """R2-F1: repeated partial applications must not crash on sqlite3.Row
+        access — counters roll forward for operator visibility, never normalize."""
+        tid, inv, row, evidence = self.start()
+        CAP.record_usage_observations(
+            self.db, row["id"], "antigravity", "Gemini Models", "conv-1",
+            partial_usage={"input_tokens": 300, "output_tokens": 40},
+            capacity_policy=self.pol["capacity"])
+        second = CAP.record_usage_observations(
+            self.db, row["id"], "antigravity", "Gemini Models", "conv-1",
+            partial_usage={"input_tokens": 500, "output_tokens": 60},
+            capacity_policy=self.pol["capacity"])
+        rows = self.usage_rows(row["id"])
+        partial = [r for r in rows if r["kind"] == "partial"]
+        self.assertEqual(len(partial), 1)
+        self.assertEqual(json.loads(partial[0]["counters"])["input_tokens"], 500,
+                         "counters must roll forward to the latest observation")
+        self.assertEqual(partial[0]["conversion"], "unconverted")
+        self.assertEqual(second["conversion"], "unconverted",
+                         "R2-F9: result reports durable state, never None")
+        self.assertIsNone(second["usage_fractions"])
+
+    def test_contradictory_terminal_stream_never_normalizes_usage(self):
+        """R2-F7: contradictory terminal events corrupt the evidence chain —
+        neither declaration's counters may replace the estimate."""
+        tid, inv, row, evidence = self.start()
+        events = [agy_init_event(self.checkout),
+                  {"event": "result", "result": {
+                      "conversation_id": "conv-test", "status": "SUCCESS", "response": "x",
+                      "num_turns": 1, "duration_seconds": 1.0,
+                      "usage": {"input_tokens": 10, "output_tokens": 5}}},
+                  {"event": "result", "result": {
+                      "conversation_id": "conv-test", "status": "ERROR",
+                      "usage": {"input_tokens": 10, "output_tokens": 5}}}]
+        self.write_stream(evidence, events)
+        before = self.db.execute("""SELECT window, reserved_fraction FROM capacity_reservations
+            WHERE attempt_id=? AND status='active'""", (row["id"],)).fetchall()
+        estimates = {r["window"]: r["reserved_fraction"] for r in before}
+        kwargs = dict(capacity_kwargs(), terminal_probe=probe_state("exited"))
+        EX.resume(self.db, TS.get_task(self.db, tid), self.checkout, inv, self.pol,
+                  self.launcher, allow_supervised_read_only=True, **kwargs)
+        after = self.db.execute("""SELECT * FROM capacity_reservations
+            WHERE attempt_id=?""", (row["id"],)).fetchall()
+        for r in after:
+            rev = json.loads(r["evidence"])
+            self.assertIsNone(rev.get("terminal_usage_fraction"),
+                              "contradictory usage must never normalize into the ledger")
+            self.assertAlmostEqual(r["reserved_fraction"], estimates[r["window"]])
+
+    def test_double_close_is_once_only(self):
+        """R2-F4: a second terminal close for the same attempt raises rather
+        than overwriting the first close's evidence."""
+        tid, inv, row, evidence = self.start()
+        TS.finish_attempt(self.db, row["id"], "terminal-failure")
+        with self.assertRaises(EX.CAP.CapacityReservationError):
+            EX.finish_terminal_attempt(self.db, row["id"], "success")
+
+    def test_burn_projection_sweep_exports_for_committed_rows(self):
+        """R2-F6: burns are a replayable projection — the sweep exports exactly
+        once for any closed attempt with durable terminal usage."""
+        tid, inv, row, evidence = self.start()
+        CAP.record_usage_observations(
+            self.db, row["id"], "antigravity", "Gemini Models", "conv-test",
+            terminal_usage={"input_tokens": 900, "output_tokens": 100, "total_tokens": 1000},
+            capacity_policy=self.pol["capacity"])
+        TS.finish_attempt(self.db, row["id"], "success")
+        from subr import store
+        self.assertEqual([b for b in store.load_burns()
+                          if b.get("key") == "subr-attempt:" + row["id"]], [])
+        first = EX.export_missing_usage_burns(self.db)
+        self.assertEqual(first, 1)
+        second = EX.export_missing_usage_burns(self.db)
+        self.assertEqual(second, 0, "projection is idempotent across sweeps")
+        burns = [b for b in store.load_burns() if b.get("key") == "subr-attempt:" + row["id"]]
+        self.assertEqual(len(burns), 1)
+        self.assertEqual(burns[0]["tokens"], 1000)
+
+    def test_devin_acu_budget_never_receives_token_burns(self):
+        """R2-F2: devin's ACU-denominated budget must never receive token
+        exports — unit corruption would exhaust it instantly."""
+        self.assertFalse(EX.export_usage_burn("att-devin-1", "devin", "swe-2-1-high",
+                                              {"input_tokens": 4200, "total_tokens": 4500}))
+        from subr import store
+        self.assertEqual([b for b in store.load_burns() if b.get("key") == "subr-attempt:att-devin-1"], [])
+
+    def test_burn_fallback_sum_excludes_cache_reads(self):
+        """R2-F5: provider total semantics exclude cache reads — the fallback
+        sum mirrors input+output+thinking, never the cache-inflated total."""
+        usage = {"input_tokens": 100, "output_tokens": 50, "thinking_tokens": 10,
+                 "cache_read_tokens": 900000}
+        self.assertTrue(EX.export_usage_burn("att-cache-1", "antigravity", "m", usage))
+        from subr import store
+        burn = [b for b in store.load_burns() if b.get("key") == "subr-attempt:att-cache-1"][0]
+        self.assertEqual(burn["tokens"], 160)
+
+    def test_artifact_close_defers_while_process_alive_within_grace(self):
+        """R2-F3: a valid artifact plus a provably-running process defers the
+        close — terminal usage evidence is still arriving."""
+        tid, inv, row, evidence = self.start()
+        # stream has init only — terminal event not yet flushed
+        self.write_stream(evidence, [agy_init_event(self.checkout)])
+        artifact_path = evidence["artifact"]
+        os.makedirs(os.path.dirname(artifact_path), exist_ok=True)
+        full = self.db.execute("SELECT phase, role FROM attempts WHERE id=?", (row["id"],)).fetchone()
+        with open(artifact_path, "w") as f:
+            json.dump({"schema_version": 1, "task_id": tid, "attempt_id": row["id"],
+                       "phase": full["phase"], "role": full["role"], "status": "success",
+                       "summary": "ok"}, f)
+        # fresh artifact (age ~0) + running process → defer
+        kwargs = dict(capacity_kwargs(), terminal_probe=probe_state("running"))
+        action, detail = EX.resume(self.db, TS.get_task(self.db, tid), self.checkout, inv,
+                                   self.pol, self.launcher, allow_supervised_read_only=True, **kwargs)
+        self.assertEqual(action, "waiting", detail)
+        self.assertIn("terminal usage evidence", detail)
+        self.assertEqual(self.usage_rows(row["id"]), [],
+                         "a deferred close must not record partial-only accounting prematurely")
+        # process exited but terminal event never flushed → bounded degraded close
+        old = time.time() - 400
+        os.utime(artifact_path, (old, old))
+        kwargs2 = dict(capacity_kwargs(), terminal_probe=probe_state("exited"))
+        action2, detail2 = EX.resume(self.db, TS.get_task(self.db, tid), self.checkout, inv,
+                                     self.pol, self.launcher, allow_supervised_read_only=True, **kwargs2)
+        self.assertNotEqual(action2, "waiting", detail2)
+
+    def test_cross_key_supersession_when_conversation_arrives_late(self):
+        """R2-F8: a partial keyed by the per-attempt fallback (scan before any
+        conversation evidence) is still superseded when the terminal arrives
+        keyed by the real conversation id — one attempt is one session."""
+        tid, inv, row, evidence = self.start()
+        CAP.record_usage_observations(
+            self.db, row["id"], "antigravity", "Gemini Models", None,
+            partial_usage={"input_tokens": 300, "output_tokens": 40},
+            capacity_policy=self.pol["capacity"])
+        rows = self.usage_rows(row["id"])
+        self.assertEqual(rows[0]["session_identity"], "attempt:" + row["id"])
+        CAP.record_usage_observations(
+            self.db, row["id"], "antigravity", "Gemini Models", "conv-real",
+            terminal_usage={"input_tokens": 1000, "output_tokens": 200},
+            capacity_policy=self.pol["capacity"])
+        rows = self.usage_rows(row["id"])
+        partial = [r for r in rows if r["kind"] == "partial"][0]
+        self.assertIsNotNone(partial["superseded_by"],
+                             "fallback-keyed partials supersede once the terminal exists")
 
     def test_crash_sweep_reconciles_with_recorded_actuals_not_estimates(self):
         """F1: a crash between usage recording and reconciliation must still

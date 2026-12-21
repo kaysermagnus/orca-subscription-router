@@ -1148,9 +1148,9 @@ def record_usage_observations(db, attempt_id, integration, quota_group, session_
                 # the terminal insert and the supersession update left undone —
                 # idempotent, so a fully-applied first pass is unaffected
                 db.execute("""UPDATE usage_observations SET superseded_by=?
-                    WHERE attempt_id=? AND session_identity=? AND kind='partial'
+                    WHERE attempt_id=? AND kind='partial'
                       AND superseded_by IS NULL""",
-                    (terminal_row["id"], attempt_id, session_identity))
+                    (terminal_row["id"], attempt_id))
                 result["conversion"] = terminal_row["conversion"]
                 normalized = terminal_row["normalized"]
                 if terminal_row["conversion"] == "normalized" and normalized:
@@ -1161,35 +1161,40 @@ def record_usage_observations(db, attempt_id, integration, quota_group, session_
                 return result
 
         if isinstance(partial_usage, dict) and partial_usage:
-            partial_row, _ = upsert("partial", partial_usage)
+            partial_row, partial_inserted = upsert("partial", partial_usage)
             result["partial_id"] = partial_row["id"]
             # partials are raw evidence only: roll the counters forward for
-            # operator visibility, but never normalize per-step deltas
-            if partial_row.get("counters") and json.loads(partial_row["counters"]) != partial_usage:
-                db.execute("""UPDATE usage_observations SET counters=?, observed_ts=?
-                    WHERE id=? AND superseded_by IS NULL""",
-                    (_canonical_json(partial_usage), now, partial_row["id"]))
+            # operator visibility, but never normalize per-step deltas. the
+            # existing-row branch is a sqlite3.Row — no .get(); the insert
+            # branch needs no roll-forward because the counters just landed
+            if not partial_inserted:
+                durable_partial = partial_row["counters"]
+                if durable_partial and json.loads(durable_partial) != partial_usage:
+                    db.execute("""UPDATE usage_observations SET counters=?, observed_ts=?
+                        WHERE id=? AND superseded_by IS NULL""",
+                        (_canonical_json(partial_usage), now, partial_row["id"]))
             db.execute("""UPDATE usage_observations SET conversion='unconverted'
                 WHERE id=? AND conversion='pending'""", (partial_row["id"],))
+            # R2-F9: report the durable conversion state — never None, so close
+            # evidence never contradicts the row
+            result["conversion"] = "unconverted"
 
         # supersession is evidence hygiene: once a terminal cumulative row
         # exists for the attempt/session, partial rows are redundant —
         # including partials that arrive after the terminal
-        if terminal_row is not None:
-            partial_existing = db.execute("""SELECT * FROM usage_observations
-                WHERE attempt_id=? AND session_identity=? AND kind='partial'
-                  AND superseded_by IS NULL""", (attempt_id, session_identity)).fetchone()
-            if partial_existing is not None:
-                db.execute("UPDATE usage_observations SET superseded_by=? WHERE id=?",
-                           (terminal_row["id"], partial_existing["id"]))
-                result["superseded"] = True
-        else:
-            durable_terminal = db.execute("""SELECT * FROM usage_observations
-                WHERE attempt_id=? AND session_identity=? AND kind='terminal-cumulative'""",
-                (attempt_id, session_identity)).fetchone()
-            if durable_terminal is not None and result["partial_id"] is not None:
-                db.execute("""UPDATE usage_observations SET superseded_by=? WHERE id=?
-                    AND superseded_by IS NULL""", (durable_terminal["id"], result["partial_id"]))
+        terminal_for_supersession = terminal_row
+        if terminal_for_supersession is None:
+            terminal_for_supersession = db.execute("""SELECT * FROM usage_observations
+                WHERE attempt_id=? AND kind='terminal-cumulative'
+                ORDER BY observed_ts DESC LIMIT 1""", (attempt_id,)).fetchone()
+        if terminal_for_supersession is not None:
+            # one attempt is one provider session: partial rows keyed under the
+            # per-attempt fallback (scan evidence arriving late) belong to the
+            # same session as the terminal row — supersede them all
+            db.execute("""UPDATE usage_observations SET superseded_by=?
+                WHERE attempt_id=? AND kind='partial' AND superseded_by IS NULL""",
+                (terminal_for_supersession["id"], attempt_id))
+            if db.execute("SELECT changes()").fetchone()[0]:
                 result["superseded"] = True
 
         if terminal_row is None:
