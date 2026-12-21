@@ -410,7 +410,8 @@ def record_lesson(db, scope, scope_key, kind, content, repo_id=None, task_id=Non
              # evidence is the verification, uniformly: a lesson carrying its
              # evidence reference is born active whether the operator or the
              # consolidating coordinator recorded it; without evidence it is a
-             # candidate until verification backs it
+             # candidate draft — verification means re-recording with evidence,
+             # never mutating this row
              "active" if _nonempty_str(evidence_ref) else "candidate",
              now, content_digest(content), actor, rationale))
     return lid
@@ -668,11 +669,16 @@ def decide_promotion(db, promotion_id, approve, actor=None, rationale=None, now=
                 """UPDATE lessons SET scope=?, scope_key=?, status='active',
                     version=version+1 WHERE id=?""",
                 (pro["to_scope"], scope_key, les["id"]))
+            # the resolved target is part of the decision record — rows proposed
+            # before target_key existed otherwise propagate NULL targets forever
+            db.execute("UPDATE promotions SET status='approved', decided_ts=?, actor=?, rationale=?,"
+                       " target_key=COALESCE(target_key, ?) WHERE id=?",
+                       (now, actor, rationale, scope_key, promotion_id))
             status = "approved"
         else:
+            db.execute("UPDATE promotions SET status='rejected', decided_ts=?, actor=?, rationale=? WHERE id=?",
+                       (now, actor, rationale, promotion_id))
             status = "rejected"
-        db.execute("UPDATE promotions SET status=?, decided_ts=?, actor=?, rationale=? WHERE id=?",
-                   (status, now, actor, rationale, promotion_id))
         return {"changed": True, "status": status,
                 "detail": f"promotion {status} with recorded rationale"}
 

@@ -479,7 +479,9 @@ class TestSchemaV6Repair(MemoryCase):
         db.commit()
         # a workspace rejection in the same fixture exercises the membership derivation
         db.execute("INSERT INTO workspaces VALUES ('ws-tk', 'ws', 1.0)")
-        db.execute("INSERT INTO workspace_members VALUES ('ws-tk', 'repo-tk', 1.0, 'test', 'setup')")
+        db.execute(
+            """INSERT INTO workspace_members (workspace_id, repo_id, actor, rationale, created_ts)
+                VALUES ('ws-tk', 'repo-tk', 'test', 'setup', 1.0)""")
         db.execute(
             """INSERT INTO promotions
                 (id, lesson_id, from_scope, to_scope, status, created_ts)

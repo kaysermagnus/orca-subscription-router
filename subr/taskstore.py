@@ -389,6 +389,13 @@ def migrate_6_to_7(db):
     retried after a crash or invoked twice is a no-op success, because the
     marker row and all the work commit in the same transaction or not at all.
 
+    Intermediate-state note: column additions introspect because v7 was amended
+    during pre-merge review; table creations deliberately do not — an artifacts
+    table stamped by an intermediate build could lack the final CHECK constraint,
+    and IF NOT EXISTS would keep the wrong shape silently. a crash there is loud
+    and correct: no such database is known to exist, and any that surfaces needs
+    operator-attended repair, not silent shape drift.
+
     lessons.content_hash: rejection memory must survive re-retention, which
     mints a new lesson id by design — identity for "do not propose this again"
     is the content, not the row."""
@@ -415,21 +422,32 @@ def migrate_6_to_7(db):
         actor TEXT,
         detail TEXT,
         FOREIGN KEY (task_id) REFERENCES tasks(id))""")
-    db.execute("ALTER TABLE lessons ADD COLUMN content_hash TEXT")
+    # v7 was amended repeatedly during pre-merge review — introspect every
+    # column addition rather than assume, so a database stamped v7 by ANY
+    # intermediate build still receives what the final shape requires
+    lesson_cols = {r["name"] for r in db.execute("PRAGMA table_info(lessons)").fetchall()}
+    if "content_hash" not in lesson_cols:
+        db.execute("ALTER TABLE lessons ADD COLUMN content_hash TEXT")
     # rows written before the column existed must not key rejection-memory joins
     # as NULL — NULL never equals NULL in SQL, so memory would silently fail open
     import hashlib as _hl  # local import: migrations stay dependency-free at module load
     for row in db.execute("SELECT id, content FROM lessons WHERE content_hash IS NULL").fetchall():
         db.execute("UPDATE lessons SET content_hash=? WHERE id=?",
                    (_hl.sha256(row["content"].encode("utf-8")).hexdigest(), row["id"]))
-    db.execute("ALTER TABLE lessons ADD COLUMN withdrawn_actor TEXT")
-    db.execute("ALTER TABLE lessons ADD COLUMN withdrawn_rationale TEXT")
+    if "withdrawn_actor" not in lesson_cols:
+        db.execute("ALTER TABLE lessons ADD COLUMN withdrawn_actor TEXT")
+    if "withdrawn_rationale" not in lesson_cols:
+        db.execute("ALTER TABLE lessons ADD COLUMN withdrawn_rationale TEXT")
     # which target a promotion decision applied to — the workspace id or the
     # global literal. without it rejection memory cannot tell one workspace's
     # decision from another's, and isolation leaks across unrelated workspaces
-    db.execute("ALTER TABLE promotions ADD COLUMN target_key TEXT")
-    db.execute("ALTER TABLE lessons ADD COLUMN actor TEXT")
-    db.execute("ALTER TABLE lessons ADD COLUMN rationale TEXT")
+    promo_cols = {r["name"] for r in db.execute("PRAGMA table_info(promotions)").fetchall()}
+    if "target_key" not in promo_cols:
+        db.execute("ALTER TABLE promotions ADD COLUMN target_key TEXT")
+    if "actor" not in lesson_cols:
+        db.execute("ALTER TABLE lessons ADD COLUMN actor TEXT")
+    if "rationale" not in lesson_cols:
+        db.execute("ALTER TABLE lessons ADD COLUMN rationale TEXT")
     # backfill target_key for rows written before the column existed: the
     # workspace a rejection targeted is derivable through the lesson's repo
     # membership in almost every real case, and an approximate target is
@@ -438,9 +456,11 @@ def migrate_6_to_7(db):
     db.execute("""UPDATE promotions SET target_key = (
         SELECT CASE promotions.to_scope
             WHEN 'global' THEN 'global'
-            WHEN 'repository' THEN lessons.repo_id
+            WHEN 'repository' THEN COALESCE(lessons.repo_id,
+                CASE WHEN lessons.scope='repository' THEN lessons.scope_key END)
             WHEN 'workspace' THEN (SELECT wm.workspace_id FROM workspace_members wm
-                WHERE wm.repo_id = lessons.repo_id LIMIT 1)
+                WHERE wm.repo_id = COALESCE(lessons.repo_id,
+                    CASE WHEN lessons.scope='repository' THEN lessons.scope_key END) LIMIT 1)
             ELSE NULL END
         FROM lessons WHERE lessons.id = promotions.lesson_id)
         WHERE target_key IS NULL""")
