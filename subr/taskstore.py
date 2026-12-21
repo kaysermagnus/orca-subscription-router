@@ -15,7 +15,7 @@ import time
 import uuid
 from contextlib import closing
 
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 8
 
 ACTIVE_STATES = {"planned", "researching", "planning", "implementing", "validating",
                  "reviewing", "correcting", "diagnosing"}
@@ -478,6 +478,62 @@ def migrate_6_to_7(db):
 
 
 
+def migrate_7_to_8(db):
+    """Recall indexing: the FTS5 derived index over lesson content.
+
+    The index is NEVER canonical — lessons rows are — so shape drift is
+    repaired by rebuild rather than preserved by IF NOT EXISTS: a virtual
+    table stamped by any intermediate build is dropped and recreated, and
+    every canonical row re-indexed. This is the v7 introspection lesson
+    applied to a table whose derived nature makes the correct repair trivial.
+
+    FTS5 itself is optional in sqlite builds. Where it is missing the chain
+    still advances — recall degrades to scoped local records per the spec's
+    fallback instead of bricking every database on that host."""
+    row = db.execute(
+        "SELECT sql FROM sqlite_master WHERE type='table' AND name='lessons_fts'").fetchone()
+    if row is not None:
+        try:
+            cols = {r["name"] for r in db.execute("PRAGMA table_info(lessons_fts)").fetchall()}
+        except sqlite3.OperationalError:
+            # an fts5 virtual table on a build WITHOUT fts5 cannot even be
+            # introspected — the migration must degrade, not crash the chain:
+            # treat as wrong shape, best-effort drop (which may itself fail
+            # without the module), and let the create attempt below determine
+            # the end state. queries against a surviving unusable table fail
+            # into the scoped-records fallback either way
+            cols = set()
+        # the shape is everything recall depends on: the indexed columns, the
+        # porter stemmer (a non-stemming index answers different matches than
+        # recall promises) and the fts5 module itself — a plain table wearing
+        # this name passes the column check but can never answer MATCH
+        stemmed = bool(row["sql"] and "porter" in row["sql"].lower())
+        is_fts = bool(row["sql"] and "using fts5" in row["sql"].lower())
+        if not {"lesson_id", "content", "kind", "phase"} <= cols or not stemmed or not is_fts:
+            # wrong shape: the index is derived — drop and rebuild, never
+            # silently keep a shape recall cannot query
+            try:
+                db.execute("DROP TABLE lessons_fts")
+                row = None
+            except sqlite3.OperationalError:
+                # undroppable without the module — leave it; recall degrades
+                # through its own error handling and the create below no-ops
+                return
+    if row is None:
+        try:
+            db.execute("""CREATE VIRTUAL TABLE lessons_fts USING fts5(
+                lesson_id UNINDEXED, content, kind, phase,
+                tokenize='porter unicode61')""")
+        except sqlite3.OperationalError:
+            return  # no FTS5 in this build — the scoped-records fallback covers recall
+    # backfill is idempotent-shaped: rows already indexed (by an intermediate
+    # build with the correct shape) are not duplicated. content is immutable
+    # per lesson id, so existence of the id is the whole question
+    db.execute("""INSERT INTO lessons_fts (lesson_id, content, kind, phase)
+        SELECT l.id, l.content, l.kind, COALESCE(l.phase, '') FROM lessons l
+        WHERE NOT EXISTS (SELECT 1 FROM lessons_fts f WHERE f.lesson_id = l.id)""")
+
+
 MIGRATIONS = {
     2: migrate_1_to_2,
     3: migrate_2_to_3,
@@ -485,6 +541,7 @@ MIGRATIONS = {
     5: migrate_4_to_5,
     6: migrate_5_to_6,
     7: migrate_6_to_7,
+    8: migrate_7_to_8,
 }
 
 

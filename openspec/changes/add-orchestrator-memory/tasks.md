@@ -12,8 +12,8 @@
 
 ## 3. Recall integration
 
-- [ ] 3.1 Implement FTS5 indexing and ranked repository-scope recall within the 2,000-token history budget. Test relevance ordering, empty recall and missing FTS5 fallback.
-- [ ] 3.2 Integrate recall into the Context Builder: record selected IDs, omissions and estimates; keep recalled text advisory. Test budget overflow dropping history first.
+- [x] 3.1 Implement FTS5 indexing and ranked repository-scope recall within the 2,000-token history budget. Test relevance ordering, empty recall and missing FTS5 fallback.
+- [x] 3.2 Integrate recall into the Context Builder: record selected IDs, omissions and estimates; keep recalled text advisory. Test budget overflow dropping history first.
 
 ## 4. Optional Hindsight
 

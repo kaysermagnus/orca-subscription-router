@@ -642,6 +642,31 @@ def cmd_memory(args):
             print(f"exclusion recorded for content {outcome['content_hash'][:12]}… "
                   f"class {outcome['pattern_class']}")
             return 0
+        if args.memory_cmd == "recall":
+            # register=False: a read-only probe never writes identity rows —
+            # an unregistered checkout simply recalls global scope only
+            repo_id = taskstore.resolve_repo(db, os.getcwd(), register=False)
+            recall = memmod.recall_lessons(
+                db, repo_id, args.query, phase=args.phase, budget_tokens=args.budget)
+            if args.json:
+                print(json.dumps({k: v for k, v in recall.items() if k != "selected"}
+                                 | {"selected": [{kk: vv for kk, vv in s.items() if kk != "text"}
+                                                 for s in recall["selected"]]},
+                                indent=1, sort_keys=True))
+                return 0
+            print(f"source: {recall['source']} — {recall['token_estimate']} token(s) "
+                  f"of {recall['budget']} budget, terms: {', '.join(recall['terms']) or '(none)'}")
+            if not recall["selected"]:
+                print(recall.get("detail", "no verified applicable lesson matched"))
+            for entry in recall["selected"]:
+                print(f"\n{entry['text']}")
+            if recall["omitted"]:
+                print(f"\nomitted (budget): {', '.join(o['id'] for o in recall['omitted'])}")
+            return 0
+        if args.memory_cmd == "rebuild-index":
+            outcome = memmod.rebuild_recall_index(db)
+            print(outcome["detail"])
+            return 0
         print(f"error: unknown memory command {args.memory_cmd!r}", file=sys.stderr)
         return 2
     except memmod.MemoryError as exc:
@@ -906,6 +931,13 @@ def main(argv=None):
     mp.add_argument("scope")
     mp.add_argument("artifact_type")
     mp.add_argument("days", help="days, or 'never'")
+    mp = memsub.add_parser("recall", help="probe bounded recall for a query (read-only, advisory)")
+    mp.add_argument("query")
+    mp.add_argument("--phase", help="phase context for relevance ranking")
+    mp.add_argument("--budget", type=int, default=memmod.RECALL_BUDGET_TOKENS)
+    mp.add_argument("--json", action="store_true")
+    mp = memsub.add_parser("rebuild-index",
+                           help="rebuild the derived FTS5 recall index from canonical rows")
     mp = memsub.add_parser("exclude-secret",
                            help="record a per-case false-positive secret-scan exclusion")
     mp.add_argument("pattern_class")

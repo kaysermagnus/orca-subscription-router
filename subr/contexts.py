@@ -228,6 +228,13 @@ def brief_sections(task, role, evidence=None):
     checks = evidence.get("check_results")
     if checks and role == "review":
         sections.append(("check-results", True, "Validation results:\n" + checks))
+    history = evidence.get("history")
+    if history:
+        # non-mandatory and last: every other section claims budget before
+        # history, so overflow drops history first — bounded recall is the
+        # lowest-priority brief content by spec, excluded entirely when the
+        # budget cannot fit it rather than truncating mandatory context
+        sections.append(("history", False, history))
     # reviewer independence: never include implementer self-assessment
     return sections
 

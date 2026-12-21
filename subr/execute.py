@@ -792,6 +792,41 @@ def dispatch(db, task, checkout, inventory, pol, launcher, root=None, now=None,
         evidence = dict(evidence)
         evidence["diff"] = reviewcons.scope_review_diff(
             conservation["decision"], conservation["diff_text"])
+    # bounded historical recall: best-effort because memory is advisory and
+    # never authorizes anything — a recall failure degrades the brief (no
+    # history section) and records the degradation, never blocks dispatch
+    recall_meta = None
+    try:
+        recall = memmod.recall_lessons(
+            db, task["repo_id"], task["request"], phase=role, task_id=task_id,
+            budget_tokens=pol["history_budget_tokens"])
+        history_text = memmod.recall_brief_text(recall)
+        if history_text:
+            evidence = dict(evidence)
+            evidence["history"] = history_text
+        recall_meta = {
+            "source": recall["source"],
+            "terms": recall["terms"],
+            "token_estimate": recall["token_estimate"],
+            "budget": recall["budget"],
+            "recall_selected_ids": [s["id"] for s in recall["selected"]],
+            "recall_omitted_ids": [o["id"] for o in recall["omitted"]],
+        }
+        if recall.get("excluded"):
+            # bounded evidence: exclusions persist inside attempt evidence per
+            # dispatch forever, and a large memory could make every foreign
+            # lesson an entry. the count preserves completeness; the cap
+            # preserves the evidence store
+            recall_meta["excluded"] = recall["excluded"][:20]
+            recall_meta["excluded_count"] = len(recall["excluded"])
+        if recall.get("detail"):
+            recall_meta["detail"] = recall["detail"]
+    except Exception as exc:
+        # deliberately broad, same contract as consolidation: the degradation
+        # IS the report — a broken memory layer must never break execution
+        recall_meta = {"source": "error", "detail": f"recall degraded: {exc}",
+                       "recall_selected_ids": [], "recall_omitted_ids": [],
+                       "token_estimate": 0}
     cost_evidence = evidence
     brief_task = {"request": task["request"], "level": task.get("level"),
                   "plan_revision": task.get("plan_revision", 0)}
@@ -828,6 +863,30 @@ def dispatch(db, task, checkout, inventory, pol, launcher, root=None, now=None,
                       state="blocked", owner=None, return_phase=role,
                       next_action="human review required: mandatory brief context does not fit")
         return False, detail
+    # the recorded recall truth is what the brief actually carries. inclusion
+    # is computed from evidence presence and the assembly's omissions — never
+    # text scraping: a diff or task request can carry the literal section
+    # header string, and error-path recall produces no evidence at all.
+    # computed against the final brief: the overflow path may re-assemble with
+    # the diff replaced by a reference
+    if recall_meta is not None:
+        had_history = bool(evidence.get("history"))
+        included = had_history and "history" not in brief["omissions"]
+        recall_meta["brief_section_included"] = included
+        if included:
+            recall_meta["selected_ids"] = recall_meta["recall_selected_ids"]
+        else:
+            recall_meta["selected_ids"] = []
+            if had_history:
+                # the brief budget dropped a non-empty history section: every
+                # lesson recall selected is a recorded omission of exactly the
+                # same kind as a recall-level budget omission — never a claim
+                # of recall the worker did not receive, and the delivered
+                # estimate is zero because nothing was delivered
+                recall_meta["brief_omitted"] = True
+                recall_meta["recall_omitted_ids"] = (recall_meta["recall_omitted_ids"]
+                                                     + recall_meta["recall_selected_ids"])
+                recall_meta["token_estimate"] = 0
     prompt = write_instructions(inst_path, brief["text"], target, role, read_only,
                                 task_id=task_id, attempt_id=attempt_id, phase=role)
 
@@ -854,6 +913,8 @@ def dispatch(db, task, checkout, inventory, pol, launcher, root=None, now=None,
         "completion_channel": {"kind": "result-artifact", "path": target},
         "protected_inputs": protected_inputs,
     }
+    if recall_meta is not None:
+        base_evidence["recall"] = recall_meta
     if conservation_error:
         base_evidence["review_conservation_error"] = conservation_error
     if conservation is not None:
