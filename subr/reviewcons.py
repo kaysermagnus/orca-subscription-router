@@ -225,17 +225,9 @@ def split_diff_sections(diff_text):
                 if post:
                     return post
                 continue
-            if payload.endswith(" and /dev/null"):
-                # deleted binary: same quote-aware stripping on the pre-image;
-                # require the a/ marker (inside or outside quotes) so foreign
-                # shapes cannot fabricate keys
-                pre = payload[:-len(" and /dev/null")]
-                if pre.startswith('"') or pre.startswith("a/"):
-                    stripped = _strip_prefix(pre)
-                    if stripped and stripped != pre:
-                        return stripped
-                continue
-            # modified: payload = 'a/' + P + sep + P — solve len(P) exactly
+            # modified shape first: payload = 'a/' + P + sep + P solves len(P)
+            # exactly, and must precede the deleted branch so a path ending in
+            # ' and /dev/null' cannot preempt correct symmetric parsing
             remainder = len(payload) - 2 - len(sep)
             if remainder > 0 and remainder % 2 == 0:
                 plen = remainder // 2
@@ -246,6 +238,16 @@ def split_diff_sections(diff_text):
                         and len(post_raw) == plen and pre_raw == post_raw and pre_raw):
                     decoded = _unquote_git_path(post_raw) if post_raw.startswith('"') else post_raw
                     return decoded
+            if payload.endswith(" and /dev/null"):
+                # deleted binary — accept only the exact shapes git emits:
+                # unquoted 'a/P' or C-quoted '"a/P"'. Foreign synthetic lines
+                # without the a/ marker cannot fabricate keys here
+                pre = payload[:-len(" and /dev/null")]
+                if pre.startswith("a/") and len(pre) > 2:
+                    return pre[2:]
+                if pre.startswith('"a/') and pre.endswith('"') and len(pre) > 4:
+                    return _strip_prefix(pre)
+                continue
         return provisional
 
     sections = {}

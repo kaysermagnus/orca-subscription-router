@@ -378,7 +378,8 @@ class TestParserRound4(unittest.TestCase):
 
 class TestNormalizeRejections(unittest.TestCase):
     def test_parent_escaping_is_unbound(self):
-        for p in ("..", "../..", "../tests/test_x.py", "../../etc/passwd"):
+        for p in ("..", "../..", "../tests/test_x.py", "../../etc/passwd",
+                  "/../x", "/subr/../../tests/test_x.py"):
             self.assertEqual(reviewcons.normalize_manifest_path(p), "", p)
 
     def test_whitespace_only_is_unbound(self):
@@ -394,6 +395,30 @@ class TestNormalizeRejections(unittest.TestCase):
             "swe:max", [base], revision, True,
             {"allow_focused_delta": True, "allow_lower_cost_independent": True})
         self.assertEqual(decision["scope"], "full")
+
+
+class TestNoneSummaryRoundTrip(unittest.TestCase):
+    def test_none_summary_stores_empty_and_regenerates_placeholder(self):
+        artifact = {"coverage": {"files": ["alpha.py"], "excluded": []},
+                    "findings": [{"blocking": True, "summary": None, "path": "alpha.py"}]}
+        revision = {"diff_sha256": "x", "files": {"alpha.py": {"sha256": "a", "mode": 420}}}
+        evidence = {"review_revision": revision, "matrix_target": "swe:max"}
+        decision = {"scope": "full", "matrix_target": "swe:max", "chain_carried_files": []}
+        rec = reviewcons.coverage_record_for_close(artifact, evidence, decision, 1000,
+                                                   task_id="t", attempt_id="a")
+        self.assertEqual(rec["blocking_findings"][0]["summary"], "",
+                         "non-string summaries must not stringify to 'None'")
+        base = dict(rec)
+        base["created_ts"] = 1
+        rev2 = {"diff_sha256": "y", "files": {"alpha.py": {"sha256": "a", "mode": 420},
+                                              "tests/t.py": {"sha256": "t", "mode": 420}}}
+        d = reviewcons.classify_review_scope(
+            "swe:max", [base], rev2, True,
+            {"allow_focused_delta": True, "allow_lower_cost_independent": True})
+        self.assertTrue(d["open_findings"])
+        self.assertEqual(d["open_findings"][0]["summary"],
+                         "(blocking finding without a summary)")
+        self.assertNotIn("alpha.py", d["chain_carried_files"])
 
 
 class TestEmptySummaryFindings(unittest.TestCase):
