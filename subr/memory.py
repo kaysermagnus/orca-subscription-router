@@ -676,8 +676,19 @@ def decide_promotion(db, promotion_id, approve, actor=None, rationale=None, now=
                        (now, actor, rationale, scope_key, promotion_id))
             status = "approved"
         else:
-            db.execute("UPDATE promotions SET status='rejected', decided_ts=?, actor=?, rationale=? WHERE id=?",
-                       (now, actor, rationale, promotion_id))
+            resolved = pro["target_key"]
+            if resolved is None:
+                try:
+                    resolved = _scope_key_for(db, pro["to_scope"], les)
+                except MemoryError:
+                    resolved = None  # unresolvable target never blocks the decision itself
+            if resolved is not None:
+                db.execute("UPDATE promotions SET status='rejected', decided_ts=?, actor=?, rationale=?,"
+                           " target_key=COALESCE(target_key, ?) WHERE id=?",
+                           (now, actor, rationale, resolved, promotion_id))
+            else:
+                db.execute("UPDATE promotions SET status='rejected', decided_ts=?, actor=?, rationale=? WHERE id=?",
+                           (now, actor, rationale, promotion_id))
             status = "rejected"
         return {"changed": True, "status": status,
                 "detail": f"promotion {status} with recorded rationale"}

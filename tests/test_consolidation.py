@@ -507,6 +507,25 @@ class TestPromotionWorkflow(ConsolidationCase):
             MEM.decide_promotion(self.db, prop["promotion_id"], True,
                                  actor="user", rationale="stale")
 
+    def test_rejection_persists_resolved_target_key(self):
+        """OCR-closing: rejection memory keys on (to_scope, target_key, content) —
+        a rejection recorded without its target forgets the user's decision.
+        the decision row must carry the target even for rows proposed before
+        the column existed."""
+        les = self._verified_repo_lesson()
+        MEM.associate_workspace(self.db, self.repo, "ws", actor="test")
+        prop = MEM.propose_promotion(self.db, les, "workspace", actor="test")
+        # simulate the legacy row state: target_key stripped post-proposal
+        self.db.execute("UPDATE promotions SET target_key=NULL WHERE id=?", (prop["promotion_id"],))
+        self.db.commit()
+        MEM.decide_promotion(self.db, prop["promotion_id"], False,
+                             actor="user", rationale="not for this workspace")
+        row = self.db.execute("SELECT target_key FROM promotions WHERE id=?",
+                              (prop["promotion_id"],)).fetchone()
+        ws_id = MEM.resolve_workspace(self.db, self.repo)["id"]
+        self.assertEqual(row["target_key"], ws_id,
+                         "the rejected decision carries its target — memory never keys on NULL")
+
     def test_record_lesson_persists_actor_and_rationale(self):
         tid = self.make_task()
         les = MEM.record_lesson(self.db, "repository", self.repo, "fix",
