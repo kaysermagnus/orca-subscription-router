@@ -562,6 +562,12 @@ def cmd_memory(args):
             print(outcome["detail"])
             return 0
         if args.memory_cmd == "associate-clone":
+            if not taskstore.git_common_dir(os.getcwd()):
+                print("error: associate-clone must run inside the canonical git checkout; "
+                      "the target identity is registered before any validation, so running "
+                      "from a non-git directory would permanently bind the clone to a "
+                      "meaningless path-keyed identity", file=sys.stderr)
+                return 2
             repo_id = taskstore.resolve_repo(db, os.getcwd(), register=True)
             outcome = memmod.associate_clone(
                 db, args.path, repo_id, actor=actor, rationale=rationale)

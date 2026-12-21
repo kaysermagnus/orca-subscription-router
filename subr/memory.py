@@ -51,17 +51,22 @@ def resolve_workspace(db, repo_id):
     return row
 
 
-def get_or_create_workspace(db, name, actor=None, now=None):
-    """Workspaces are user-level repository groupings keyed by name."""
+def get_or_create_workspace(db, name, now=None):
+    """Workspaces are user-level repository groupings keyed by name.
+
+    Self-transacting so direct callers get the same atomicity as the
+    association path; composes as a savepoint when nested. A concurrent
+    same-name creation surfaces as the unique constraint, never a duplicate."""
     now = time.time() if now is None else now
     if not _nonempty_str(name):
         raise MemoryError("workspace name must be a non-empty string")
-    row = db.execute("SELECT * FROM workspaces WHERE name=?", (name.strip(),)).fetchone()
-    if row is not None:
-        return row["id"], False
-    wid = "wsp-" + uuid.uuid4().hex[:12]
-    db.execute("INSERT INTO workspaces VALUES (?,?,?)", (wid, name.strip(), now))
-    return wid, True
+    with write_transaction(db):
+        row = db.execute("SELECT * FROM workspaces WHERE name=?", (name.strip(),)).fetchone()
+        if row is not None:
+            return row["id"], False
+        wid = "wsp-" + uuid.uuid4().hex[:12]
+        db.execute("INSERT INTO workspaces VALUES (?,?,?)", (wid, name.strip(), now))
+        return wid, True
 
 
 def associate_workspace(db, repo_id, name, actor=None, rationale=None, now=None):
@@ -80,7 +85,7 @@ def associate_workspace(db, repo_id, name, actor=None, rationale=None, now=None)
         repo = db.execute("SELECT id FROM repositories WHERE id=?", (repo_id,)).fetchone()
         if repo is None:
             raise MemoryError(f"unknown repository {repo_id!r}; resolve it through a checkout first")
-        wid, _created = get_or_create_workspace(db, name, actor=actor, now=now)
+        wid, _created = get_or_create_workspace(db, name, now=now)
         existing = db.execute(
             "SELECT * FROM workspace_members WHERE repo_id=?", (repo_id,)).fetchone()
         if existing is not None:
@@ -115,6 +120,10 @@ def associate_clone(db, path, repo_id, actor=None, rationale=None, now=None):
     repo = db.execute("SELECT * FROM repositories WHERE id=?", (repo_id,)).fetchone()
     if repo is None:
         raise MemoryError(f"unknown repository {repo_id!r}")
+    if not repo["common_dir"] or repo["common_dir"].startswith("path:"):
+        raise MemoryError(
+            f"repository {repo_id!r} is not git-backed — binding a git clone to a non-git "
+            "identity is meaningless, and the insert-only alias could never be undone")
     common = git_common_dir(path) if isinstance(path, str) and os.path.isdir(path) else None
     if not common:
         raise MemoryError(f"{path!r} is not a git checkout; clone association needs the shared "
@@ -122,7 +131,7 @@ def associate_clone(db, path, repo_id, actor=None, rationale=None, now=None):
     host = platform.node()
 
     def work():
-        if common == repo["common_dir"]:
+        if host == repo["host"] and common == repo["common_dir"]:
             return {"changed": False, "common_dir": common,
                     "detail": "already the repository's own common directory; worktrees share "
                               "identity without an alias"}
@@ -145,8 +154,9 @@ def associate_clone(db, path, repo_id, actor=None, rationale=None, now=None):
             raise MemoryError(
                 f"{common!r} is already aliased to repository {alias['repo_id']!r}; "
                 "refusing to rebind durable identity")
-        db.execute("INSERT INTO repo_aliases VALUES (?,?,?,?)",
-                   (host, common, repo_id, now))
+        db.execute("INSERT INTO repo_aliases (host, common_dir, repo_id, created_ts, actor, rationale)"
+                   " VALUES (?,?,?,?,?,?)",
+                   (host, common, repo_id, now, actor, rationale))
         return {"changed": True, "common_dir": common,
                 "detail": f"clone bound to repository identity {repo_id!r}"}
 
@@ -158,7 +168,7 @@ def associate_clone(db, path, repo_id, actor=None, rationale=None, now=None):
 
 def scope_rank(scope):
     """Narrower scopes rank lower and control within their boundary."""
-    if scope not in SCOPE_RANK:
+    if not isinstance(scope, str) or scope not in SCOPE_RANK:
         raise MemoryError(f"unknown memory scope {scope!r}")
     return SCOPE_RANK[scope]
 
@@ -170,6 +180,8 @@ def validate_scope_key(db, scope, scope_key):
         if scope_key != "global":
             raise MemoryError("global scope has exactly one identity: 'global'")
         return
+    if not _nonempty_str(scope_key):
+        raise MemoryError(f"{scope} scope key must be a non-empty string")
     if scope == "task":
         row = db.execute("SELECT id FROM tasks WHERE id=?", (scope_key,)).fetchone()
         if row is None:
@@ -192,9 +204,11 @@ def identity_report(db, path):
     """How a checkout resolves through the memory identity chain: repository
     identity (direct or through a recorded alias), workspace membership, and
     lesson counts per scope. Purely advisory — reads never mutate."""
+    if not _nonempty_str(path):
+        raise MemoryError("identity resolution needs a checkout path")
     repo_id = resolve_repo(db, path, register=False)
-    report = {"path": os.path.realpath(path) if isinstance(path, str) else path,
-              "common_dir": git_common_dir(path) if isinstance(path, str) else None,
+    report = {"path": os.path.realpath(path),
+              "common_dir": git_common_dir(path),
               "repo_id": repo_id, "resolution": None, "workspace": None, "lessons": {}}
     if repo_id is None:
         report["resolution"] = "unregistered"
@@ -204,7 +218,8 @@ def identity_report(db, path):
         # outside git there are no aliases — clone association requires the
         # shared git common directory — so registration is always direct
         report["resolution"] = "direct"
-    elif repo is not None and repo["common_dir"] == report["common_dir"]:
+    elif (repo is not None and repo["host"] == platform.node()
+          and repo["common_dir"] == report["common_dir"]):
         report["resolution"] = "direct"
     else:
         report["resolution"] = "alias"

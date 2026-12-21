@@ -315,12 +315,13 @@ def migrate_4_to_5(db):
         content TEXT NOT NULL,
         evidence_ref TEXT,
         status TEXT NOT NULL CHECK (status IN ('candidate','active','withdrawn','superseded')),
-        supersedes TEXT,
+        supersedes TEXT CHECK (supersedes IS NULL OR supersedes != id),
         created_ts REAL NOT NULL,
         withdrawn_ts REAL,
         version INTEGER NOT NULL DEFAULT 1,
         FOREIGN KEY (repo_id) REFERENCES repositories(id),
-        FOREIGN KEY (task_id) REFERENCES tasks(id))""")
+        FOREIGN KEY (task_id) REFERENCES tasks(id),
+        FOREIGN KEY (supersedes) REFERENCES lessons(id))""")
     db.execute("""CREATE INDEX idx_lessons_scope
         ON lessons(scope, scope_key, status)""")
     db.execute("""CREATE INDEX idx_lessons_task
@@ -331,8 +332,8 @@ def migrate_4_to_5(db):
     db.execute("""CREATE TABLE promotions (
         id TEXT PRIMARY KEY,
         lesson_id TEXT NOT NULL,
-        from_scope TEXT NOT NULL,
-        to_scope TEXT NOT NULL,
+        from_scope TEXT NOT NULL CHECK (from_scope IN ('task','repository','workspace','global')),
+        to_scope TEXT NOT NULL CHECK (to_scope IN ('task','repository','workspace','global')),
         status TEXT NOT NULL CHECK (status IN ('proposed','approved','rejected','withdrawn')),
         actor TEXT,
         rationale TEXT,
@@ -344,13 +345,21 @@ def migrate_4_to_5(db):
     db.execute("""CREATE TABLE retention_config (
         scope TEXT NOT NULL,
         artifact_type TEXT NOT NULL,
-        retention_days REAL,
+        retention_days REAL CHECK (retention_days IS NULL OR retention_days >= 0),
         updated_ts REAL NOT NULL,
         PRIMARY KEY (scope, artifact_type))""")
     # seeded defaults: transient artifacts expire 30 days after archival per
     # the spec; the wildcard row is the fallback when no exact (scope, type)
     # row exists. retention_days NULL means never expires.
     db.execute("""INSERT INTO retention_config VALUES ('*', 'transient', 30, 0)""")
+    # clone associations are recorded actions: the spec requires every memory
+    # management action to carry timestamp and rationale. repo_aliases predates
+    # v5 without audit columns, so they are added here — pre-existing rows keep
+    # NULL provenance (recorded before the audit surface existed), new rows
+    # carry it. positional inserts into this table are now broken-by-design:
+    # always name the columns.
+    db.execute("ALTER TABLE repo_aliases ADD COLUMN actor TEXT")
+    db.execute("ALTER TABLE repo_aliases ADD COLUMN rationale TEXT")
 
 
 MIGRATIONS = {
@@ -469,24 +478,6 @@ def resolve_repo(db, path, register=True):
         db.execute("INSERT INTO repositories VALUES (?,?,?,?)",
                    (rid, host, "path:" + key, time.time()))
     return rid
-
-
-def associate_clone(db, existing_repo_id, path):
-    """Bind a separate clone's git common dir to an existing repository identity."""
-    common = git_common_dir(path)
-    if not common:
-        raise ValueError("not a git checkout")
-    host = platform.node()
-    row = db.execute("SELECT id FROM repositories WHERE host=? AND common_dir=?",
-                     (host, common)).fetchone()
-    if row and row["id"] != existing_repo_id:
-        raise ValueError("clone is already associated with a different repository")
-    if row:
-        return row["id"]
-    with db:
-        db.execute("INSERT OR REPLACE INTO repo_aliases VALUES (?,?,?,?)",
-                   (host, common, existing_repo_id, time.time()))
-    return existing_repo_id
 
 
 # --- tasks --------------------------------------------------------------------

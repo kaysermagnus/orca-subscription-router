@@ -59,8 +59,9 @@ class TestMemorySchema(MemoryCase):
                          "transient artifacts default to 30 days per the spec")
 
     def test_lessons_scope_constraint_enforced(self):
+        import sqlite3
         repo = TS.resolve_repo(self.db, self.tmp)
-        with self.assertRaises(Exception):
+        with self.assertRaises(sqlite3.IntegrityError):
             with TS.write_transaction(self.db):
                 self.db.execute(
                     """INSERT INTO lessons
@@ -151,6 +152,11 @@ class TestCloneAssociation(MemoryCase):
         outcome = MEM.associate_clone(self.db, clone, repo, actor="test",
                                       rationale="second clone", now=100.0)
         self.assertTrue(outcome["changed"])
+        row = self.db.execute("SELECT * FROM repo_aliases WHERE repo_id=?", (repo,)).fetchone()
+        self.assertEqual(row["actor"], "test")
+        self.assertEqual(row["rationale"], "second clone")
+        self.assertEqual(row["created_ts"], 100.0,
+                         "clone associations record actor, rationale and timestamp per the spec")
         # resolution through the clone now yields the original identity
         self.assertEqual(TS.resolve_repo(self.db, clone, register=False), repo)
         # and the resolution is recorded as alias-based
@@ -195,11 +201,23 @@ class TestCloneAssociation(MemoryCase):
         self.assertEqual(TS.resolve_repo(self.db, clone, register=False), repo_a)
 
     def test_non_git_path_refused(self):
-        repo = TS.resolve_repo(self.db, self.tmp)
+        checkout = git_repo(os.path.join(self.tmp, "proj"))
+        repo = TS.resolve_repo(self.db, checkout)
         plain = os.path.join(self.tmp, "not-a-repo")
         os.makedirs(plain, exist_ok=True)
         with self.assertRaisesRegex(MEM.MemoryError, "not a git checkout"):
             MEM.associate_clone(self.db, plain, repo, actor="test")
+
+    def test_non_git_target_identity_refused(self):
+        """A path-keyed repository (registered outside git) must never become
+        the target of a clone binding — the insert-only alias could never be
+        undone and the binding is meaningless."""
+        repo = TS.resolve_repo(self.db, self.tmp)  # non-git → path: identity
+        clone = git_repo(os.path.join(self.tmp, "clone"))
+        with self.assertRaisesRegex(MEM.MemoryError, "not git-backed"):
+            MEM.associate_clone(self.db, clone, repo, actor="test")
+        count = self.db.execute("SELECT COUNT(*) c FROM repo_aliases").fetchone()["c"]
+        self.assertEqual(count, 0, "the refused binding writes nothing")
 
     def test_idempotent_reassociation(self):
         main_checkout = git_repo(os.path.join(self.tmp, "proj"))
@@ -229,6 +247,36 @@ class TestWorkspaceIsolation(MemoryCase):
         self.assertEqual(report_a["workspace"]["name"], "workspace-a")
         self.assertEqual(report_b["workspace"]["name"], "workspace-b")
         self.assertNotEqual(report_a["workspace"]["id"], report_b["workspace"]["id"])
+        # lesson visibility follows the same isolation: seed lessons in both
+        # repositories, both workspaces and global scope — each report must
+        # count only its own repository, its own workspace and global, never
+        # the foreign side
+        ws_a = MEM.resolve_workspace(self.db, repo_a)["id"]
+        ws_b = MEM.resolve_workspace(self.db, repo_b)["id"]
+        now = time.time()
+        seeds = [
+            ("les-a-repo", "repository", repo_a), ("les-b-repo", "repository", repo_b),
+            ("les-a-ws", "workspace", ws_a), ("les-b-ws", "workspace", ws_b),
+            ("les-global", "global", "global"),
+        ]
+        for lid, scope, key in seeds:
+            self.db.execute(
+                """INSERT INTO lessons
+                    (id, scope, scope_key, kind, content, status, created_ts)
+                    VALUES (?,?,?, 'kind', 'content', 'active', ?)""",
+                (lid, scope, key, now))
+        self.db.commit()
+        counts_a = MEM.identity_report(self.db, first)["lessons"]
+        counts_b = MEM.identity_report(self.db, second)["lessons"]
+        # repository+workspace+global: three visible active lessons each —
+        # the foreign repo and workspace rows are structurally invisible
+        self.assertEqual(counts_a.get("repository:active"), 1)
+        self.assertEqual(counts_a.get("workspace:active"), 1)
+        self.assertEqual(counts_a.get("global:active"), 1)
+        self.assertEqual(sum(counts_a.values()), 3,
+                         f"foreign lessons must not leak: {counts_a}")
+        self.assertEqual(sum(counts_b.values()), 3,
+                         f"foreign lessons must not leak: {counts_b}")
 
     def test_unassociated_repository_has_no_workspace(self):
         repo = TS.resolve_repo(self.db, self.tmp)
