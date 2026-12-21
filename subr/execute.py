@@ -596,8 +596,8 @@ def write_instructions(path, brief, artifact_target, role, read_only,
         lines.append("READ-ONLY PHASE: do not create, modify or delete any file "
                      "except the result artifact. Any other modification is an integrity violation.")
     coverage_clause = (
-        ' "coverage": {"files": [...], "excluded": [{"path": ..., "reason": ...}], '
-        '"limitations": ...},' if role == "review" else "")
+        ', "coverage": {"files": [...], "excluded": [{"path": ..., "reason": ...}], '
+        '"limitations": ...}' if role == "review" else "")
     lines += [
         "",
         "When finished you MUST write a JSON result artifact to this exact path:",
@@ -667,11 +667,17 @@ def dispatch(db, task, checkout, inventory, pol, launcher, root=None, now=None,
     # shapes the preview. Binding or classification failure fails closed:
     # conservation stays None and the review dispatches full.
     conservation = None
+    conservation_error = None
     if role == "review":
         try:
             conservation = review_conservation_decision(db, task, checkout, pol)
-        except Exception:
+        except Exception as exc:
+            # failing closed toward full review is correct, but silence is not:
+            # the degradation must be visible in the attempt evidence so
+            # operators can distinguish "no prior coverage" from a broken
+            # conservation path quietly costing frontier quota on every review
             conservation = None
+            conservation_error = f"{type(exc).__name__}: {exc}"
     review_override = None
     if conservation and conservation["decision"].get("target_override"):
         review_override = conservation["decision"]["target_override"]
@@ -748,6 +754,16 @@ def dispatch(db, task, checkout, inventory, pol, launcher, root=None, now=None,
         supervised = enforcement_mode != integrations.ENFORCED
 
     cp = contexts.checkpoint(checkout)
+    if (role == "review" and conservation is not None
+            and conservation.get("checkpoint")
+            and cp["fingerprint"] != conservation["checkpoint"]["fingerprint"]):
+        # single-snapshot binding: the revision binding, scoped diff and
+        # dispatch fingerprint must describe one tree state. A mutation
+        # mid-dispatch means none of them can be trusted to match the others
+        TS.transition(db, task_id, task["version"], "coordinator", "dispatch-tree-mutation",
+                      {"role": role}, state="deferred", owner=None, return_phase=role,
+                      next_action="checkout mutated during dispatch; resume for a consistent snapshot")
+        return False, "checkout mutated during review dispatch; deferred for a consistent snapshot"
     attempt_id = new_attempt_id()
     task_evidence_dir = os.path.join(root, "repositories", task["repo_id"], "tasks", task_id)
     target = os.path.join(task_evidence_dir, f"{attempt_id}.{RESULT_NAME}")
@@ -762,7 +778,9 @@ def dispatch(db, task, checkout, inventory, pol, launcher, root=None, now=None,
         return False, ("read-only completion evidence must live outside the checkout; "
                        "refusing to let evidence writes invalidate the fingerprint")
     os.makedirs(task_evidence_dir, exist_ok=True)
-    evidence = collect_evidence(db, root, task, role, checkout=checkout)
+    evidence = collect_evidence(
+        db, root, task, role, checkout=checkout,
+        diff_text=conservation["diff_text"] if conservation is not None else None)
     if conservation is not None and evidence.get("diff"):
         # reduced-scope reviews receive exactly the delta sections under review
         # plus the scope statement; the full-revision binding stays in the
@@ -832,6 +850,8 @@ def dispatch(db, task, checkout, inventory, pol, launcher, root=None, now=None,
         "completion_channel": {"kind": "result-artifact", "path": target},
         "protected_inputs": protected_inputs,
     }
+    if conservation_error:
+        base_evidence["review_conservation_error"] = conservation_error
     if conservation is not None:
         base_evidence["review_revision"] = conservation["revision"]
         base_evidence["review_scope"] = {
@@ -1199,7 +1219,7 @@ def dispatch(db, task, checkout, inventory, pol, launcher, root=None, now=None,
         detail += " (SUPERVISED read-only launch: no enforceable sandbox; watch the focused worker)"
     return True, detail
 
-def collect_evidence(db, root, task, role, checkout=None):
+def collect_evidence(db, root, task, role, checkout=None, diff_text=None):
     """Assemble phase evidence from prior validated artifacts in this task.
     The planner's output reaches the implementer; failures reach corrections."""
     evidence = {}
@@ -1228,9 +1248,11 @@ def collect_evidence(db, root, task, role, checkout=None):
         evidence["failures"] = "\n".join(failures)
     if check_results and role == "review":
         evidence["check_results"] = "\n".join(check_results[-10:])
-    # the diff under review: coordinator-computed, never worker-supplied
+    # the diff under review: coordinator-computed, never worker-supplied.
+    # callers pass the single-snapshot computation when one exists so binding,
+    # brief and fingerprint all describe the same tree state
     if role == "review" and checkout:
-        evidence["diff"] = contexts.checkout_diff(checkout)
+        evidence["diff"] = diff_text if diff_text is not None else contexts.checkout_diff(checkout)
     return evidence
 
 
@@ -1269,9 +1291,12 @@ def failed_checks(artifact):
     return [c for c in artifact.get("checks", []) if c.get("result") in ("fail", "error")]
 
 
-def validation_evidence_ok(db, task_id):
+def validation_evidence_ok(db, task_id, checkout=None):
     """Whether execution evidence validating the current correction cycle exists:
-    the latest checks-phase artifact succeeded with at least one passing check.
+    the latest checks-phase artifact succeeded with at least one passing check
+    AND binds the checkout fingerprint it ran against. Any amendment after
+    validation changes the fingerprint, so stale cycles cannot satisfy the
+    gate — the spec's "execution evidence validates those tests" is exact.
 
     Worker-reported checks count — they are the evidence this system accepts
     everywhere — but an entirely empty validation does not. Absent or unreadable
@@ -1279,7 +1304,7 @@ def validation_evidence_ok(db, task_id):
     """
     row = db.execute(
         "SELECT evidence FROM attempts WHERE task_id=? AND role='checks' "
-        "ORDER BY started_ts DESC LIMIT 1", (task_id,)).fetchone()
+        "ORDER BY started_ts DESC, rowid DESC LIMIT 1", (task_id,)).fetchone()
     if row is None:
         return False
     try:
@@ -1295,7 +1320,19 @@ def validation_evidence_ok(db, task_id):
     checks = data.get("checks")
     if not isinstance(checks, list):
         return False
-    return any(isinstance(c, dict) and c.get("result") == "pass" for c in checks)
+    if not any(isinstance(c, dict) and c.get("result") == "pass" for c in checks):
+        return False
+    if checkout is not None:
+        bound = meta.get("checkout_fingerprint")
+        if not bound:
+            return False
+        try:
+            cp = contexts.checkpoint(checkout)
+        except RuntimeError:
+            return False
+        if cp["fingerprint"] != bound:
+            return False
+    return True
 
 
 def review_conservation_decision(db, task, checkout, pol):
@@ -1313,10 +1350,11 @@ def review_conservation_decision(db, task, checkout, pol):
     if target == "checks":
         return None
     diff_text = contexts.checkout_diff(checkout)
+    checkpoint = contexts.checkpoint(checkout)
     revision = reviewcons.compute_revision(diff_text, checkout)
     records = TS.review_coverage_for_task(db, task["id"])
-    config = pol.get("review_conservation") or {}
-    validation_ok = validation_evidence_ok(db, task["id"])
+    config = (pol.get("capacity") or {}).get("review_conservation") or {}
+    validation_ok = validation_evidence_ok(db, task["id"], checkout=checkout)
     decision = reviewcons.classify_review_scope(
         target, records, revision, validation_ok, config,
         current_diff_text=diff_text,
@@ -1325,6 +1363,7 @@ def review_conservation_decision(db, task, checkout, pol):
         "matrix_target": target,
         "diff_text": diff_text,
         "revision": revision,
+        "checkpoint": checkpoint,
         "validation_ok": validation_ok,
         "decision": decision,
     }
@@ -1347,7 +1386,7 @@ def reconcile(db, task, artifact, pol, now=None):
 
     failures = failed_checks(artifact)
     blocking_findings = [f for f in artifact.get("findings", [])
-                         if isinstance(f, dict) and f.get("blocking")]
+                         if reviewcons.is_blocking_finding(f)]
 
     if artifact["status"] == "failed" or failures or blocking_findings:
         if total >= corr["total_attempts_cap"]:
@@ -2649,7 +2688,7 @@ def _resume_impl(db, task, checkout, inventory, pol, launcher, root=None, now=No
                 # for insufficient coverage, though: a findings round already routes
                 # to correcting, and invalid coverage there simply never seeds the
                 # chain, so the next round escalates to full on its own.
-                has_findings = any(isinstance(f, dict) and f.get("blocking")
+                has_findings = any(reviewcons.is_blocking_finding(f)
                                    for f in artifact.get("findings") or [])
                 engaged = artifact.get("status") == "success" or has_findings
                 if engaged:
@@ -2659,12 +2698,41 @@ def _resume_impl(db, task, checkout, inventory, pol, launcher, root=None, now=No
                         attempt_meta = {}
                     scope_ev = attempt_meta.get("review_scope")
                     scope_ev = scope_ev if isinstance(scope_ev, dict) else {}
-                    cov_ok, cov_problems = reviewcons.validate_review_coverage(
-                        artifact, scope_ev.get("review_files") or [])
+                    scope_files = scope_ev.get("review_files")
+                    derivation_failed = False
+                    if scope_files is None:
+                        # missing scope evidence (conservation failure or a
+                        # pre-ws6 dispatch) must not vacuously satisfy the
+                        # floor. The read-only integrity check has already
+                        # proven the tree unchanged since dispatch, so the
+                        # close-time diff IS the dispatch-time diff — derive
+                        # the scope from it rather than trusting nothing.
+                        try:
+                            close_diff = contexts.checkout_diff(checkout)
+                            close_revision = reviewcons.compute_revision(close_diff, checkout)
+                            scope_files = sorted(close_revision["files"])
+                        except Exception:
+                            derivation_failed = True
+                            scope_files = []
+                    if derivation_failed:
+                        # no trustworthy scope exists at all: fail closed —
+                        # rubber-stamp evidence is never acceptable when what
+                        # should have been reviewed is unknown
+                        cov_ok, cov_problems = False, [
+                            "review scope evidence missing and close-time derivation failed"]
+                    else:
+                        cov_ok, cov_problems = reviewcons.validate_review_coverage(
+                            artifact, scope_files or [])
                     if cov_ok:
+                        admission_row = db.execute(
+                            "SELECT family FROM capacity_admissions WHERE attempt_id=? "
+                            "AND status='final' ORDER BY version DESC LIMIT 1",
+                            (row["id"],)).fetchone()
                         coverage_record = reviewcons.coverage_record_for_close(
                             artifact, attempt_meta, scope_ev, now,
-                            task_id=task_id, attempt_id=row["id"], agent=row["agent"])
+                            task_id=task_id, attempt_id=row["id"], agent=row["agent"],
+                            model=row["model"],
+                            family=admission_row["family"] if admission_row else None)
                     elif artifact.get("status") == "success":
                         coverage_failure = cov_problems
                     else:
@@ -2684,15 +2752,24 @@ def _resume_impl(db, task, checkout, inventory, pol, launcher, root=None, now=No
                 TS.record_review_coverage(db, coverage_record)
             fresh = TS.get_task(db, task_id)
             if coverage_failure:
-                count_row = db.execute(
-                    "SELECT COUNT(*) AS n FROM attempts WHERE task_id=? AND role='review' "
-                    "AND status='insufficient-coverage'", (task_id,)).fetchone()
-                insufficient_count = count_row["n"] if count_row is not None else 1
+                # consecutive-glyph counting: valid engaged reviews reset the
+                # count, so transient worker glitches separated by real progress
+                # never compound into a wedge; only a reviewer persistently
+                # failing the coverage contract escalates
+                streak_rows = db.execute(
+                    "SELECT status FROM attempts WHERE task_id=? AND role='review' "
+                    "ORDER BY started_ts DESC, rowid DESC", (task_id,)).fetchall()
+                insufficient_count = 0
+                for status_row in streak_rows:
+                    if status_row["status"] == "insufficient-coverage":
+                        insufficient_count += 1
+                    else:
+                        break
                 if insufficient_count >= 2:
                     TS.transition(db, task_id, fresh["version"], "coordinator",
                                   "coverage-insufficient-cap",
                                   {"problems": coverage_failure, "count": insufficient_count},
-                                  state="waiting_user", owner=None,
+                                  state="waiting_user", owner=None, return_phase="review",
                                   next_action="human review required: reviewer persistently "
                                               "failed to report exact coverage")
                     action, detail = "coverage-insufficient-cap", json.dumps(
@@ -2749,7 +2826,7 @@ def verify_readonly_integrity(checkout, artifact, dispatch_evidence):
     return True, "unchanged"
 
 
-def persist_validation_attempt(db, task, artifact, root, now=None):
+def persist_validation_attempt(db, task, artifact, root, now=None, checkout=None):
     """Record coordinator-run validation as a terminal attempt row.
 
     Review conservation's reduction floor requires execution evidence validating
@@ -2762,6 +2839,16 @@ def persist_validation_attempt(db, task, artifact, root, now=None):
     artifact = dict(artifact)
     artifact["attempt_id"] = attempt_id
     evidence = {}
+    if checkout:
+        # the execution-evidence binding: review conservation's reduction gate
+        # must know these results describe THIS tree state, not a stale cycle's.
+        # Any amendment after validation changes the fingerprint and the gate
+        # fails closed back to full review.
+        try:
+            cp = contexts.checkpoint(checkout)
+            evidence["checkout_fingerprint"] = cp["fingerprint"]
+        except Exception:
+            pass
     if root:
         task_evidence_dir = os.path.join(root, "repositories", task["repo_id"],
                                          "tasks", task["id"])
@@ -2773,11 +2860,16 @@ def persist_validation_attempt(db, task, artifact, root, now=None):
             evidence["artifact"] = target
         except OSError:
             pass
-    db.execute("""INSERT INTO attempts
-        (id, task_id, phase, role, agent, model, started_ts, ended_ts, status, usage, evidence)
-        VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
-        (attempt_id, task["id"], "checks", "checks", "coordinator", None,
-         now, now, artifact.get("status") or "failed", None, json.dumps(evidence)))
+    # the insert MUST run inside write_transaction: a bare execute leaves an
+    # uncommitted implicit transaction that degrades every subsequent
+    # write_transaction in this process to a non-committing savepoint, losing
+    # the task state machine on process exit
+    with TS.write_transaction(db):
+        db.execute("""INSERT INTO attempts
+            (id, task_id, phase, role, agent, model, started_ts, ended_ts, status, usage, evidence)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
+            (attempt_id, task["id"], "checks", "checks", "coordinator", None,
+             now, now, artifact.get("status") or "failed", None, json.dumps(evidence)))
     return attempt_id
 
 
@@ -2794,7 +2886,7 @@ def run_validation(db, task, checkout, inventory, pol, launcher, root=None, now=
                     "phase": "validating", "role": "checks", "status": "success",
                     "summary": "no validation commands configured; worker-reported results only",
                     "checks": [], "failures": [], "findings": [], "decisions": []}
-        persist_validation_attempt(db, task, artifact, root)
+        persist_validation_attempt(db, task, artifact, root, checkout=checkout)
         fresh = TS.get_task(db, task["id"])
         action, detail = reconcile(db, fresh, artifact, pol)
         after = TS.get_task(db, task["id"])
@@ -2819,7 +2911,7 @@ def run_validation(db, task, checkout, inventory, pol, launcher, root=None, now=
                 "phase": "validating", "role": "checks", "status": status,
                 "summary": f"{sum(1 for c in checks if c['result'] == 'pass')}/{len(checks)} checks pass",
                 "checks": checks, "failures": [], "findings": [], "decisions": []}
-    persist_validation_attempt(db, task, artifact, root)
+    persist_validation_attempt(db, task, artifact, root, checkout=checkout)
     fresh = TS.get_task(db, task["id"])
     action, detail = reconcile(db, fresh, artifact, pol)
     after = TS.get_task(db, task["id"])

@@ -33,6 +33,15 @@ class ReviewConservationCase(ExecCase):
             task = TS.get_task(self.db, tid)
             if task["phase"] == "review":
                 break
+            if task["state"] == "waiting_user":
+                # high/critical tasks gate on operator plan approval — the
+                # harness plays the operator
+                TS.approve_plan(self.db, tid)
+                task = TS.get_task(self.db, tid)
+                supervised_resume(self.db, task, self.checkout, self.inv, self.pol, self.launcher)
+                task = TS.get_task(self.db, tid)
+                if task["phase"] == "review" or task["state"] == "reviewing":
+                    break
             self.artifact(task, role)
             supervised_resume(self.db, task, self.checkout, self.inv, self.pol, self.launcher)
             task = TS.get_task(self.db, tid)
@@ -112,9 +121,13 @@ class TestTestsOnlyAmendment(ReviewConservationCase):
         write_file(self.checkout, "alpha.py", "alpha = 1\n")
         tid, _, _ = self.start()
         task = self.reach_reviewing(tid)
-        # round 1: full review, blocking finding, valid coverage of the scope
+        # round 1: full review, blocking finding on a TESTS file, valid coverage.
+        # production findings would hold the review at the matrix tier — only
+        # non-production findings permit the lower-cost reduction
         task = self.correction_cycle(
-            tid, {"tests/test_alpha.py": "def test_alpha(): assert True\n"})
+            tid, {"tests/test_alpha.py": "def test_alpha(): assert True\n"},
+            findings=[{"blocking": True, "summary": "test coverage insufficient",
+                       "path": "tests/test_alpha.py"}])
         self.assertEqual(task["state"], "reviewing", task["next_action"])
         ev, model = self.review_attempt_evidence(tid)
         scope = ev["review_scope"]
@@ -127,7 +140,7 @@ class TestTestsOnlyAmendment(ReviewConservationCase):
         # the findings obligation carries forward into the scoped brief: the
         # reviewer is instructed to verify the round-1 finding's resolution
         prompt = self.launched[-1]["prompt"]
-        self.assertIn("must fix alpha", prompt)
+        self.assertIn("test coverage insufficient", prompt)
         self.assertIn("MUST verify", prompt)
 
     def test_missing_validation_escalates_to_full(self):
@@ -249,6 +262,151 @@ class TestCoverageValidation(ReviewConservationCase):
         rows = self.db.execute(
             "SELECT status FROM attempts WHERE task_id=? AND role='review'", (tid,)).fetchall()
         self.assertIn("insufficient-coverage", [r["status"] for r in rows])
+
+
+class TestRound1RegressionFixes(ReviewConservationCase):
+    def test_validation_attempt_durable_across_reconnect(self):
+        """F1: validation rows must be committed, not lost in an implicit
+        transaction. Invoking the persist directly and closing the connection
+        IMMEDIATELY — no intervening operation may flush the poisoned
+        transaction and mask the loss — the row must survive reconnect."""
+        import subr.taskstore as TSmod
+        import subr.execute as execmod
+        write_file(self.checkout, "alpha.py", "alpha = 1\n")
+        tid, _, _ = self.start()
+        task = TS.get_task(self.db, tid)
+        artifact = {"schema_version": 1, "task_id": tid, "phase": "validating",
+                    "role": "checks", "status": "success",
+                    "summary": "1/1 checks pass", "decisions": [],
+                    "checks": [{"name": "x", "result": "pass"}],
+                    "failures": [], "findings": []}
+        self.assertFalse(self.db.in_transaction, "fixture precondition: no open transaction")
+        execmod.persist_validation_attempt(self.db, task, artifact, self.tmp,
+                                           checkout=self.checkout)
+        self.assertFalse(self.db.in_transaction,
+                         "persist_validation_attempt left an uncommitted implicit "
+                         "transaction — every subsequent write_transaction degrades "
+                         "to a non-committing savepoint")
+        rows = self.db.execute(
+            "SELECT id FROM attempts WHERE task_id=? AND role='checks'", (tid,)).fetchall()
+        self.assertEqual(len(rows), 1)
+        # durability proof: reopen the same database file in a fresh connection
+        self.db.close()
+        db2 = TSmod.connect()
+        try:
+            rows = db2.execute(
+                "SELECT id FROM attempts WHERE task_id=? AND role='checks'", (tid,)).fetchall()
+            self.assertEqual(len(rows), 1,
+                             "validation row lost — implicit transaction never committed")
+        finally:
+            db2.close()
+        self.db = TSmod.connect()
+
+    def test_operator_config_disables_reduction(self):
+        """F2: review_conservation policy under capacity must actually gate
+        reduction — allow_lower_cost_independent=false forces full review."""
+        self.pol["capacity"]["review_conservation"]["allow_lower_cost_independent"] = False
+        write_file(self.checkout, "alpha.py", "alpha = 1\n")
+        tid, _, _ = self.start()
+        task = self.reach_reviewing(tid)
+        task = self.correction_cycle(
+            tid, {"tests/test_alpha.py": "def test_alpha(): assert True\n"},
+            findings=[{"blocking": True, "summary": "test coverage insufficient",
+                       "path": "tests/test_alpha.py"}])
+        self.assertEqual(task["state"], "reviewing", task["next_action"])
+        ev, model = self.review_attempt_evidence(tid)
+        scope = ev["review_scope"]
+        self.assertNotEqual(scope["scope"], "lower-cost-independent",
+                            "operator-disabled reduction must not happen")
+        self.assertIsNone(scope["target_override"])
+
+    def test_production_finding_holds_matrix_tier(self):
+        """F5: unresolved production findings keep the review at the matrix
+        tier even when the correction only amends tests — resolution
+        verification is production review work."""
+        write_file(self.checkout, "alpha.py", "alpha = 1\n")
+        tid, _, _ = self.start()
+        task = self.reach_reviewing(tid)
+        task = self.correction_cycle(
+            tid, {"tests/test_alpha.py": "def test_alpha(): assert True\n"},
+            findings=[{"blocking": True, "summary": "alpha error handling broken",
+                       "path": "alpha.py"}])
+        self.assertEqual(task["state"], "reviewing", task["next_action"])
+        ev, model = self.review_attempt_evidence(tid)
+        scope = ev["review_scope"]
+        self.assertIsNone(scope["target_override"],
+                          "production finding must hold the matrix tier")
+        self.assertIn("alpha.py", scope["review_files"],
+                      "the finding's file must re-enter scope for verification")
+        self.assertNotIn("alpha.py", scope["chain_carried_files"],
+                         "a file with unresolved findings is never do-not-re-review")
+
+    def test_consecutive_cap_resets_after_valid_review(self):
+        """F11: transient coverage glitches separated by valid progress never
+        compound into a wedge — the count is consecutive, not lifetime."""
+        write_file(self.checkout, "alpha.py", "alpha = 1\n")
+        tid, _, _ = self.start()
+        task = self.reach_reviewing(tid)
+
+        def rubber_stamp(task):
+            row = self.db.execute(
+                "SELECT id, evidence FROM attempts WHERE task_id=? AND status='dispatched' "
+                "ORDER BY started_ts DESC LIMIT 1", (tid,)).fetchone()
+            evidence = json.loads(row["evidence"])
+            data = {"schema_version": 1, "task_id": tid, "attempt_id": row["id"],
+                    "phase": task["phase"], "role": "review", "status": "success",
+                    "summary": "rubber stamp", "decisions": [], "checks": [],
+                    "failures": [], "findings": [],
+                    "coverage": {"files": [], "excluded": [], "limitations": ""}}
+            with open(evidence["artifact"], "w") as f:
+                json.dump(data, f)
+            return supervised_resume(self.db, task, self.checkout, self.inv, self.pol, self.launcher)
+
+        # round 1: one insufficient glitch, then a valid findings review that
+        # routes to correcting — the glitch count must reset
+        task = TS.get_task(self.db, tid)
+        rubber_stamp(task)
+        task = TS.get_task(self.db, tid)
+        self.assertEqual(task["state"], "reviewing")
+        # valid engaged review with findings -> correcting (resets the streak)
+        self.close_review(task, findings=[{"blocking": True, "summary": "test coverage insufficient",
+                                           "path": "tests/test_alpha.py"}])
+        task = TS.get_task(self.db, tid)
+        self.assertEqual(task["state"], "correcting", task["next_action"])
+        write_file(self.checkout, "tests/test_alpha.py", "def test_alpha(): assert True\n")
+        self.artifact(task, "correct")
+        supervised_resume(self.db, task, self.checkout, self.inv, self.pol, self.launcher)
+        task = TS.get_task(self.db, tid)
+        self.assertEqual(task["state"], "reviewing", task["next_action"])
+        # one more glitch: must redispatch, not escalate — the streak restarted
+        rubber_stamp(task)
+        task = TS.get_task(self.db, tid)
+        self.assertEqual(task["state"], "reviewing",
+                         "transient glitch after valid progress must not wedge the task")
+
+    def test_critical_tier_never_reduces(self):
+        """Spec: below-frontier lower-cost review never satisfies high/critical
+        tier requirements — even with exact coverage and a tests-only delta."""
+        write_file(self.checkout, "alpha.py", "alpha = 1\n")
+        tid, _, _ = self.start("production payment authorization migration")
+        task = self.reach_reviewing(tid)
+        self.assertEqual(task["state"], "reviewing")
+        ev, model = self.review_attempt_evidence(tid)
+        self.assertIsNone(ev["review_scope"]["target_override"])
+        first_frontier_model = model
+        task = self.correction_cycle(
+            tid, {"tests/test_alpha.py": "def test_alpha(): assert True\n"},
+            findings=[{"blocking": True, "summary": "test coverage insufficient",
+                       "path": "tests/test_alpha.py"}])
+        self.assertEqual(task["state"], "reviewing", task["next_action"])
+        ev, model = self.review_attempt_evidence(tid)
+        scope = ev["review_scope"]
+        # the scope may shrink but the tier never does
+        self.assertIsNone(scope["target_override"],
+                          "critical review must never reduce below frontier")
+        self.assertIsNotNone(model)
+        self.assertFalse((model or "").startswith("swe"),
+                         f"critical review launched non-frontier model {model}")
 
 
 if __name__ == "__main__":

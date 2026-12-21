@@ -16,6 +16,7 @@ are not clean coverage.
 
 import hashlib
 import os
+import stat
 import re
 
 # tier ordering for floor enforcement: local < swe < frontier
@@ -154,16 +155,19 @@ def split_diff_sections(diff_text):
         current_key = None
 
     header_re = re.compile(
-        r'^diff --git ("(?:[^"\\\\]|\\.)*?"|\S+) ("(?:[^"\\\\]|\\.)*?"|\S+)')
+        r'^diff --git ("(?:[^"\\]|\\.)*?"|"[^"]*"|\S+) ("(?:[^"\\]|\\.)*?"|"[^"]*"|\S+)')
     for line in diff_text.splitlines(keepends=True):
         if line.startswith("diff --git "):
             flush()
+            # the key is provisional until flush: the section's own +++/---
+            # file headers carry the post-image path as the rest of the line
+            # and cannot truncate on ASCII spaces the way this token parse
+            # does (git emits spaced paths unquoted in diff --git headers)
             match = header_re.match(line.rstrip("\n"))
             b_token = match.group(2) if match else None
             if b_token is None:
                 current_key = "(unparseable:" + line.strip()[:60] + ")"
             elif b_token.startswith('"'):
-                # C-quoted token including the b/ prefix inside the quotes
                 unquoted = _unquote_git_path(b_token)
                 current_key = unquoted[2:] if unquoted.startswith("b/") else unquoted
             else:
@@ -174,11 +178,43 @@ def split_diff_sections(diff_text):
             current_lines.append(line)
         # content before the first section header carries no binding and is dropped
     flush()
-    return sections
+
+    def finalize_key(text, fallback):
+        plus = minus = None
+        for textline in text.splitlines()[:14]:
+            if textline.startswith("+++ "):
+                plus = textline[4:].rstrip("\t").strip()
+            elif textline.startswith("--- "):
+                minus = textline[4:].rstrip("\t").strip()
+        chosen = None
+        for candidate in (plus, minus):
+            if candidate and candidate != "/dev/null":
+                chosen = candidate
+                break
+        if chosen is None:
+            return fallback
+        unquoted = _unquote_git_path(chosen) if chosen.startswith('"') else chosen
+        if unquoted.startswith("b/") or unquoted.startswith("a/"):
+            return unquoted[2:]
+        return unquoted or fallback
+
+    finalized = {}
+    for key, text in sections.items():
+        better = finalize_key(text, key)
+        if better in finalized:
+            finalized[better] += "\n" + text
+        else:
+            finalized[better] = text
+    return finalized
 
 
 def _hash_file(checkout, relpath):
-    """sha256 of the file's current content, or a state marker dict."""
+    """Content+mode binding of the file's current state, or a state marker dict.
+
+    The permission mode is part of the binding: a mode-only change on a
+    production script (chmod +x) is a production change, and content-only
+    hashing would render it invisible to the delta. Symlink targets hash as
+    bytes so surrogateescape names cannot raise."""
     full = os.path.join(checkout, relpath)
     try:
         if os.path.islink(full):
@@ -186,11 +222,14 @@ def _hash_file(checkout, relpath):
                 target = os.readlink(full)
             except OSError:
                 return {"state": "unreadable"}
-            return {"sha256": hashlib.sha256(("symlink:" + target).encode()).hexdigest()}
+            return {"sha256": hashlib.sha256(b"symlink:" + os.fsencode(target)).hexdigest()}
         if not os.path.isfile(full):
             return {"state": "absent"}
+        mode = stat.S_IMODE(os.lstat(full).st_mode)
         with open(full, "rb") as f:
-            return {"sha256": hashlib.sha256(f.read()).hexdigest()}
+            content = f.read()
+        digest = hashlib.sha256(content).hexdigest()
+        return {"sha256": digest, "mode": mode}
     except OSError:
         return {"state": "unreadable"}
 
@@ -208,19 +247,17 @@ def compute_revision(diff_text, checkout):
     files = {}
     for path in sections:
         if path.startswith("(unparseable:"):
+            # never silently drop a section: an unbindable path is evidence
+            # something changed that cannot be exactly reviewed, and the state
+            # marker fails closed — exactly_covered never matches it, the delta
+            # always carries it, and classification treats it as production
+            files[path] = {"state": "unparseable-section"}
             continue
         files[path] = _hash_file(checkout, path)
     return {
         "diff_sha256": hashlib.sha256(diff_text.encode()).hexdigest(),
         "files": files,
     }
-
-
-def revision_files(manifest):
-    """The path set of a revision files manifest, defensive against malformed input."""
-    if not isinstance(manifest, dict):
-        return set()
-    return set(manifest.keys())
 
 
 # --- path classification -------------------------------------------------------
@@ -272,11 +309,18 @@ def compute_delta(base_files, current_files):
 
 
 def file_content_key(entry):
-    """The comparable content key of one manifest entry; state markers included."""
+    """The comparable content key of one manifest entry; state markers included.
+
+    Entries carrying a mode bind it conjunctively; entries written before modes
+    were bound simply never match mode-carrying keys, which fails closed toward
+    full review exactly once per upgrade."""
     if not isinstance(entry, dict):
         return None
     if "sha256" in entry:
-        return "sha256:" + entry["sha256"]
+        key = "sha256:" + entry["sha256"]
+        if isinstance(entry.get("mode"), int):
+            key += "+mode:" + format(entry["mode"], "o")
+        return key
     if isinstance(entry.get("state"), str):
         return "state:" + entry["state"]
     return None
@@ -302,6 +346,24 @@ def exactly_covered(path, current_entry, records):
     return False
 
 
+def record_tier_satisfies(rec, required_target):
+    """Whether a coverage record's reviewer tier satisfies the required target.
+
+    Chain evidence is only as strong as the reviewer that produced it: files
+    reviewed by a lower tier never satisfy a higher-tier review requirement.
+    The record binds the matrix target it was dispatched under; missing or
+    malformed bindings fail closed — the record is not usable for reduction.
+    """
+    coverage = rec.get("coverage") if isinstance(rec.get("coverage"), dict) else {}
+    bound = coverage.get("matrix_target")
+    if not isinstance(bound, str) or not bound:
+        return False
+    try:
+        return TIER_RANK.get(tier_of_target(bound), 0) >= TIER_RANK[tier_of_target(required_target)]
+    except KeyError:
+        return False
+
+
 def usable_record(rec):
     """Machine-readable exact binding, or nothing. A record missing its
     revision binding, file manifest, scope or reviewed-files list is not
@@ -320,6 +382,17 @@ def usable_record(rec):
     if not isinstance(rec.get("files_reviewed"), list):
         return False
     return True
+
+
+def is_blocking_finding(finding):
+    """Blocking semantics consistent with contexts._blocking_finding: the boolean
+    or a blocker/critical severity. Anything weaker drops critical findings out
+    of carry-forward and coverage validation — a silent weakening of blocking
+    rules across correction cycles."""
+    if not isinstance(finding, dict):
+        return False
+    return (finding.get("blocking") is True or
+            str(finding.get("severity", "")).lower() in {"blocker", "critical"})
 
 
 # --- scope classification ------------------------------------------------------
@@ -357,7 +430,8 @@ def classify_review_scope(level_review_target, records, current_revision,
         "target_override": None,
     }
 
-    usable = [r for r in (records or []) if usable_record(r)]
+    usable = [r for r in (records or [])
+              if usable_record(r) and record_tier_satisfies(r, level_review_target)]
     if not usable:
         return decision
     usable.sort(key=lambda r: r.get("created_ts") or 0)
@@ -369,7 +443,7 @@ def classify_review_scope(level_review_target, records, current_revision,
     open_findings = []
     for rec in usable:
         for finding in rec.get("blocking_findings") or []:
-            if isinstance(finding, dict) and finding.get("summary"):
+            if is_blocking_finding(finding) and isinstance(finding, dict) and finding.get("summary"):
                 open_findings.append({
                     "summary": str(finding["summary"])[:300],
                     "path": finding.get("path"),
@@ -395,7 +469,16 @@ def classify_review_scope(level_review_target, records, current_revision,
 
     production_delta = [e for e in delta if classify_path(e["path"]) == "production"]
     other_delta = [e for e in delta if classify_path(e["path"]) != "production"]
-    carried = sorted(p for p in production_current if p not in delta_paths)
+    finding_paths = sorted({f["path"] for f in open_findings if f.get("path")})
+    has_unbound_findings = any(not f.get("path") for f in open_findings)
+    production_finding_paths = sorted(p for p in finding_paths
+                                      if classify_path(p) == "production")
+    # a file whose review raised an unresolved blocking finding is coverage
+    # plus an obligation, never "do not re-review": verifying the resolution
+    # requires examining that file again, so it leaves the carried set and
+    # re-enters scope below
+    carried = sorted(p for p in production_current
+                     if p not in delta_paths and p not in finding_paths)
     decision["chain_carried_files"] = carried
 
     if production_delta:
@@ -418,7 +501,7 @@ def classify_review_scope(level_review_target, records, current_revision,
             scope="focused-delta",
             rationale=(f"small production delta ({len(production_delta)} files) after exact "
                        "prior coverage; review the delta and its interactions"),
-            review_files=sorted(e["path"] for e in delta),
+            review_files=sorted({e["path"] for e in delta} | set(finding_paths)),
         )
         return decision
 
@@ -430,23 +513,30 @@ def classify_review_scope(level_review_target, records, current_revision,
     if not allow_lower:
         decision["rationale"] = "lower-cost independent review disabled by policy"
         return decision
-    finding_paths = sorted({f["path"] for f in open_findings if f.get("path")})
     review_files = sorted({e["path"] for e in other_delta} | set(finding_paths))
     override = lower_cost_target(
         level_review_target, effort=config.get("lower_cost_effort"))
-    if override:
-        # the conjunctive floor is a checked gate, not a structural hope: a
-        # candidate below the required tier is dropped back to the matrix
-        # target even if future tier arithmetic changes above
-        floor_ok, floor_reason = floor_permits_candidate(
+    if production_finding_paths or has_unbound_findings:
+        # resolution verification on production findings is production review
+        # work and stays at the matrix tier; unbound findings cannot prove
+        # they are not production, so they fail toward cost the same way
+        override = None
+    if override is not None:
+        # the conjunctive floor is structural, not advisory: whatever
+        # lower_cost_target returns, a candidate below the required tier or
+        # violating required family independence never reaches dispatch
+        floor_ok, _ = floor_permits_candidate(
             level_review_target, tier_of_target(override),
             independent_required=independent_required)
         if not floor_ok:
             override = None
+    rationale = ("no production delta after exact coverage; targeted independent "
+                 "evidence over the amendment suffices with validation evidence")
+    if override is None and tier_of_target(level_review_target) != "swe":
+        rationale += "; tier floor forbids cost reduction — scope narrows, tier holds"
     decision.update(
         scope="lower-cost-independent",
-        rationale=("no production delta after exact coverage; targeted independent "
-                   "evidence over the amendment suffices with validation evidence"),
+        rationale=rationale,
         review_files=review_files,
         target_override=override,
     )
@@ -591,50 +681,81 @@ def scope_review_diff(decision, diff_text):
 def validate_review_coverage(artifact, scope_files):
     """Validate a review artifact's coverage manifest against the review scope.
 
-    Returns (ok, problems). The spec floor (6.3): a zero-finding review with an
-    empty file selection is not clean coverage, and in-scope production files
-    the reviewer excluded void the coverage. Reviews carrying blocking findings
-    are evidence of engagement — the correction loop continues regardless — so
-    the empty-selection floor applies only when the artifact reports no
-    blocking findings. Exclusion violations always void coverage: an excluded
-    in-scope production file means part of the diff was never reviewed.
+    Returns (ok, problems). The spec floor (6.3), hardened:
+
+    - the manifest must be machine-readable in shape (coverage_problems)
+    - a zero-finding review with an empty file selection over a non-empty
+      scope is not clean coverage
+    - for a CLEAN review (no blocking findings) every in-scope production
+      file must appear in the reviewed-files list: production files neither
+      reviewed nor excluded are rubber-stamped, not covered
+    - in-scope production files the reviewer excluded void coverage
+    - path comparison is normalized on both sides; equivalent spellings
+      cannot smuggle an exclusion past the intersection
+
+    Reviews carrying blocking findings evidence engagement — the correction
+    loop continues regardless — so the completeness and empty-selection floors
+    apply only to clean reviews. Exclusion violations always void coverage.
     """
     problems = []
     coverage = artifact.get("coverage") if isinstance(artifact, dict) else None
-    if not isinstance(coverage, dict):
-        problems.append("missing coverage manifest")
-        coverage = {}
-    files = coverage.get("files")
-    files = [str(p) for p in files if isinstance(p, str) and p.strip()] \
-        if isinstance(files, list) else []
-    excluded = coverage.get("excluded")
-    excluded_paths = []
-    if isinstance(excluded, list):
-        for entry in excluded:
+    shape = coverage_problems(coverage)
+    if shape:
+        problems.extend(shape)
+    coverage = coverage if isinstance(coverage, dict) else {}
+
+    raw_files = coverage.get("files")
+    files = sorted({normalize_manifest_path(p) for p in raw_files
+                    if isinstance(p, str) and p.strip()}) \
+        if isinstance(raw_files, list) else []
+    files = sorted(f for f in files if f)
+    excluded_paths = set()
+    raw_excluded = coverage.get("excluded")
+    if isinstance(raw_excluded, list):
+        for entry in raw_excluded:
             if isinstance(entry, dict) and isinstance(entry.get("path"), str):
-                excluded_paths.append(entry["path"])
+                normalized = normalize_manifest_path(entry["path"])
             elif isinstance(entry, str):
-                excluded_paths.append(entry)
+                normalized = normalize_manifest_path(entry)
+            else:
+                continue
+            if normalized:
+                excluded_paths.add(normalized)
+
     blocking = [f for f in (artifact.get("findings") or [])
-                if isinstance(f, dict) and f.get("blocking")]
-    if not blocking and not files and scope_files:
-        # the floor bites only when there was something to review: an empty
-        # scope (no diff at dispatch) makes coverage vacuously exact, while a
-        # non-empty scope rubber-stamped without reading anything is the
-        # evidence the spec rejects
-        problems.append("zero-finding review with an empty file selection")
-    in_scope_production = sorted(p for p in (scope_files or [])
+                if is_blocking_finding(f)]
+    scope_normalized = sorted({normalize_manifest_path(p) for p in (scope_files or [])
+                               if isinstance(p, str) and p.strip()})
+    # every in-scope file requires coverage — production or not. a tests-only
+    # delta round whose scope is entirely test files must still evidence that
+    # the reviewer read them; otherwise the reduction machinery rubber-stamps
+    # exactly the reviews it exists to make cheaper. exclusion with rationale
+    # stays the explicit escape valve for genuinely mechanical files.
+    in_scope_production = sorted(p for p in scope_normalized
                                  if classify_path(p) == "production")
-    voided = sorted(set(in_scope_production) & set(excluded_paths))
+    in_scope_required = sorted(scope_normalized)
+    if not blocking:
+        if not files and in_scope_required:
+            # the floor bites only when there was something to review: an empty
+            # scope (no diff at dispatch) makes coverage vacuously exact, while
+            # a non-empty scope rubber-stamped without reading anything is the
+            # evidence the spec rejects
+            problems.append("zero-finding review with an empty file selection")
+        else:
+            missing = sorted(set(in_scope_required) - set(files))
+            if missing:
+                problems.append("in-scope files absent from reviewed files: "
+                                + ", ".join(missing[:10]))
+    voided = sorted(set(in_scope_required) & excluded_paths)
     if voided:
-        problems.append("in-scope production files excluded from review: "
+        problems.append("in-scope files excluded from review: "
                         + ", ".join(voided[:10]))
     return (not problems, problems)
 
 
 def coverage_record_for_close(artifact, attempt_evidence, decision_scope, now,
                               task_id=None, attempt_id=None, role="review",
-                              agent=None, record_id=None):
+                              agent=None, model=None, family=None, record_id=None):
     """Build the machine-readable review_coverage row for a closed review attempt,
     in exactly the shape taskstore.record_review_coverage persists.
 
@@ -644,8 +765,7 @@ def coverage_record_for_close(artifact, attempt_evidence, decision_scope, now,
     revision = (attempt_evidence or {}).get("review_revision")
     if not isinstance(revision, dict) or not revision.get("diff_sha256"):
         return None
-    blocking = [f for f in (artifact.get("findings") or [])
-                if isinstance(f, dict) and f.get("blocking")]
+    blocking = [f for f in (artifact.get("findings") or []) if is_blocking_finding(f)]
     findings = [f for f in (artifact.get("findings") or []) if isinstance(f, dict)]
     coverage = artifact.get("coverage") if isinstance(artifact.get("coverage"), dict) else {}
     files_reviewed = coverage.get("files") if isinstance(coverage.get("files"), list) else []
@@ -658,8 +778,8 @@ def coverage_record_for_close(artifact, attempt_evidence, decision_scope, now,
         "attempt_id": attempt_id,
         "role": role,
         "agent": agent or (attempt_evidence or {}).get("agent"),
-        "model": (attempt_evidence or {}).get("model"),
-        "family": (attempt_evidence or {}).get("family"),
+        "model": model or (attempt_evidence or {}).get("model"),
+        "family": family or (attempt_evidence or {}).get("family"),
         "revision": revision,
         "scope": scope,
         "files_reviewed": files_reviewed,
@@ -667,10 +787,13 @@ def coverage_record_for_close(artifact, attempt_evidence, decision_scope, now,
             "files": files_reviewed,
             "excluded": coverage.get("excluded") if isinstance(coverage.get("excluded"), list) else [],
             "limitations": coverage.get("limitations"),
+            "matrix_target": (decision_scope or {}).get("matrix_target"),
         },
         "chain": sorted(carried),
         "blocking_findings": [
-            {"summary": str(f.get("summary"))[:300], "path": f.get("path")}
+            {"summary": str(f.get("summary"))[:300], "path": f.get("path"),
+             "blocking": True,
+             **({"severity": f["severity"]} if isinstance(f.get("severity"), str) else {})}
             for f in blocking
         ],
         "findings_count": len(findings),

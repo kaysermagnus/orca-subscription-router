@@ -199,7 +199,7 @@ def validate_capacity_policy(capacity):
             if not isinstance(review.get(key), bool):
                 problems.append(f"review_conservation.{key} must be a boolean")
         effort = review.get("lower_cost_effort")
-        if effort not in SWE_EFFORT_LEVELS:
+        if not isinstance(effort, str) or effort not in SWE_EFFORT_LEVELS:
             problems.append("review_conservation.lower_cost_effort must be one of "
                             + ", ".join(sorted(SWE_EFFORT_LEVELS)))
         if review.get("require_exact_coverage_for_reduction") is False:

@@ -23,7 +23,10 @@ def revision(files):
     return {"diff_sha256": sha("diff" + repr(sorted(files))), "files": dict(files)}
 
 
-def record(rec_id, rev, scope, reviewed, created_ts=1.0, blocking=None, findings=None):
+def record(rec_id, rev, scope, reviewed, created_ts=1.0, blocking=None, findings=None,
+           matrix_target="frontier"):
+    """Chain records bind the matrix target tier they were dispatched under;
+    frontier is the safe fixture default since it satisfies every required tier."""
     return {
         "id": rec_id,
         "revision": rev,
@@ -32,6 +35,7 @@ def record(rec_id, rev, scope, reviewed, created_ts=1.0, blocking=None, findings
         "created_ts": created_ts,
         "blocking_findings": blocking or [],
         "findings_count": len(findings or []),
+        "coverage": {"matrix_target": matrix_target},
     }
 
 
@@ -70,6 +74,17 @@ class TestSplitDiffSections(unittest.TestCase):
         self.assertEqual(sorted(sections), ["subr/x.py", "tests/test_y.py"])
         self.assertIn("+b", sections["subr/x.py"])
 
+    def test_unquoted_ascii_space_paths_parse(self):
+        # git emits spaced paths UNQUOTED in diff --git headers; the key must
+        # come from the section's own +++/--- file headers
+        diff = ("diff --git a/my module.py b/my module.py\n"
+                "index 1..2 100644\n"
+                "--- a/my module.py\t\n"
+                "+++ b/my module.py\t\n"
+                "@@ -1 +1 @@\n-a\n+b\n")
+        sections = reviewcons.split_diff_sections(diff)
+        self.assertEqual(list(sections), ["my module.py"])
+
     def test_quoted_paths_with_spaces(self):
         diff = 'diff --git "a/my file.py" "b/my file.py"\nindex 1..2 100644\n'
         sections = reviewcons.split_diff_sections(diff)
@@ -92,7 +107,9 @@ class TestComputeRevision(unittest.TestCase):
                     "diff --git a/gone.py b/gone.py\ndeleted file mode 100644\n"
                     "--- a/gone.py\n+++ /dev/null\n@@ -1 +0,0 @@\n-c\n")
             rev = reviewcons.compute_revision(diff, tmp)
-            self.assertEqual(rev["files"]["x.py"], entry("print(1)\n"))
+            x_entry = entry("print(1)\n")
+            x_entry["mode"] = 0o644
+            self.assertEqual(rev["files"]["x.py"], x_entry)
             self.assertEqual(rev["files"]["gone.py"], {"state": "absent"})
             self.assertEqual(rev["diff_sha256"], sha(diff))
 
@@ -174,6 +191,27 @@ class TestFloor(unittest.TestCase):
         self.assertIsNone(reviewcons.lower_cost_target("swe:low", effort="medium"))
         # unknown effort falls back to the documented default
         self.assertEqual(reviewcons.lower_cost_target("swe:max", effort="bogus"), "swe:medium")
+
+
+class TestTierGate(unittest.TestCase):
+    """O7: chain evidence is only as strong as the reviewer that produced it."""
+
+    def test_swe_record_never_satisfies_frontier_requirement(self):
+        rec = record("r1", {"diff_sha256": "x", "files": {}}, "full", ["a.py"],
+                     matrix_target="swe:max")
+        self.assertFalse(reviewcons.record_tier_satisfies(rec, "frontier"))
+        self.assertFalse(reviewcons.record_tier_satisfies(rec, "frontier-independent"))
+        self.assertTrue(reviewcons.record_tier_satisfies(rec, "swe:max"))
+
+    def test_missing_binding_fails_closed(self):
+        rec = record("r1", {"diff_sha256": "x", "files": {}}, "full", ["a.py"])
+        del rec["coverage"]
+        self.assertFalse(reviewcons.record_tier_satisfies(rec, "swe:max"))
+
+    def test_frontier_record_satisfies_lower_tier(self):
+        rec = record("r1", {"diff_sha256": "x", "files": {}}, "full", ["a.py"],
+                     matrix_target="frontier")
+        self.assertTrue(reviewcons.record_tier_satisfies(rec, "swe:max"))
 
 
 class TestClassification(unittest.TestCase):
