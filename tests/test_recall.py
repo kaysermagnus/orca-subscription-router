@@ -52,7 +52,8 @@ class RecallCase(unittest.TestCase):
 
 class TestRecallSchema(RecallCase):
     def test_fresh_database_has_stemmed_fts_index(self):
-        self.assertEqual(TS.schema_version(self.db), 8)
+        self.assertEqual(TS.schema_version(self.db), TS.SCHEMA_VERSION)
+        self.assertGreaterEqual(TS.schema_version(self.db), 8)
         row = self.db.execute(
             "SELECT sql FROM sqlite_master WHERE name='lessons_fts'").fetchone()
         self.assertIsNotNone(row, "the recall index must exist after migration")
@@ -1202,7 +1203,9 @@ class TestMigrationComposition(RecallCase):
     def test_v7_to_v8_backfills_existing_lessons(self):
         self.lesson("seed so the repository exists")
         self.raw_revert_to_v7()
-        self.assertEqual(TS.schema_version(self.db), 8)
+        # the chain composes through every later version — the terminal version
+        # is the schema constant, and the v8 work is what the assertions below pin
+        self.assertEqual(TS.schema_version(self.db), TS.SCHEMA_VERSION)
         row = self.db.execute(
             "SELECT 1 FROM lessons_fts WHERE lesson_id='les-prev7'").fetchone()
         self.assertIsNotNone(row, "the migration backfills pre-v8 lessons into the index")
@@ -1243,7 +1246,7 @@ class TestMigrationComposition(RecallCase):
         self.lesson("seed content zqremig")
         count = self.db.execute("SELECT COUNT(*) c FROM lessons_fts").fetchone()["c"]
         self.db.close()
-        self.db = TS.connect()  # already v8 — the chain must not re-fire
-        self.assertEqual(TS.schema_version(self.db), 8)
+        self.db = TS.connect()  # already current — the chain must not re-fire
+        self.assertEqual(TS.schema_version(self.db), TS.SCHEMA_VERSION)
         count2 = self.db.execute("SELECT COUNT(*) c FROM lessons_fts").fetchone()["c"]
         self.assertEqual(count, count2, "re-migration neither duplicates nor drops index rows")

@@ -15,7 +15,7 @@ import time
 import uuid
 from contextlib import closing
 
-SCHEMA_VERSION = 8
+SCHEMA_VERSION = 9
 
 ACTIVE_STATES = {"planned", "researching", "planning", "implementing", "validating",
                  "reviewing", "correcting", "diagnosing"}
@@ -534,6 +534,40 @@ def migrate_7_to_8(db):
         WHERE NOT EXISTS (SELECT 1 FROM lessons_fts f WHERE f.lesson_id = l.id)""")
 
 
+def migrate_8_to_9(db):
+    """Optional Hindsight adapter bookkeeping: per-lesson remote publication state.
+
+    The table is pure bookkeeping for the opt-in adapter — canonical truth
+    stays in lessons rows exactly as before. One row per lesson the adapter
+    has attempted to mirror, keyed by lesson id; the reconciliation pass
+    derives work by diffing canonical state against these rows, so the rows
+    themselves are never load-bearing for correctness, only for failure
+    detail and audit. Introspecting guard per the v7 lesson: databases that
+    passed through an intermediate build may carry a wrong-shaped table, and
+    bookkeeping rows are safe to rebuild because reconciliation rederives
+    every entry from canonical lessons state."""
+    row = db.execute(
+        "SELECT sql FROM sqlite_master WHERE type='table' AND name='remote_publications'").fetchone()
+    if row is not None:
+        cols = {r["name"] for r in db.execute("PRAGMA table_info(remote_publications)").fetchall()}
+        if not {"lesson_id", "bank", "state", "published_version", "detail",
+                "created_ts", "updated_ts"} <= cols:
+            # wrong shape from an intermediate build: the contents are
+            # rederivable bookkeeping, so drop and recreate rather than
+            # silently keeping a shape the adapter cannot write
+            db.execute("DROP TABLE remote_publications")
+            row = None
+    if row is None:
+        db.execute("""CREATE TABLE remote_publications (
+            lesson_id TEXT PRIMARY KEY REFERENCES lessons(id),
+            bank TEXT NOT NULL,
+            state TEXT NOT NULL CHECK (state IN ('published','failed','withdrawn')),
+            published_version INTEGER,
+            detail TEXT,
+            created_ts REAL NOT NULL,
+            updated_ts REAL NOT NULL)""")
+
+
 MIGRATIONS = {
     2: migrate_1_to_2,
     3: migrate_2_to_3,
@@ -542,6 +576,7 @@ MIGRATIONS = {
     6: migrate_5_to_6,
     7: migrate_6_to_7,
     8: migrate_7_to_8,
+    9: migrate_8_to_9,
 }
 
 

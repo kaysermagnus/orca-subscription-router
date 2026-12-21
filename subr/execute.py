@@ -24,6 +24,7 @@ from . import contexts, integrations, launch as launchmod, plan as planmod
 from . import terminal as terminalmod
 from . import policy as P
 from . import reviewcons
+from . import hindsight as hsmod
 from . import memory as memmod
 from . import taskstore as TS
 
@@ -799,7 +800,8 @@ def dispatch(db, task, checkout, inventory, pol, launcher, root=None, now=None,
     try:
         recall = memmod.recall_lessons(
             db, task["repo_id"], task["request"], phase=role, task_id=task_id,
-            budget_tokens=pol["history_budget_tokens"])
+            budget_tokens=pol["history_budget_tokens"],
+            hindsight=hsmod.adapter_from_policy(pol))
         history_text = memmod.recall_brief_text(recall)
         if history_text:
             evidence = dict(evidence)
@@ -821,6 +823,11 @@ def dispatch(db, task, checkout, inventory, pol, launcher, root=None, now=None,
             recall_meta["excluded_count"] = len(recall["excluded"])
         if recall.get("detail"):
             recall_meta["detail"] = recall["detail"]
+        if recall.get("degraded"):
+            # the outage is evidence: degraded recall is reported, never
+            # silently absorbed — dispatch continues either way because memory
+            # is advisory and the local chain is always available
+            recall_meta["degraded"] = recall["degraded"]
     except Exception as exc:
         # deliberately broad, same contract as consolidation: the degradation
         # IS the report — a broken memory layer must never break execution
@@ -1519,6 +1526,11 @@ def reconcile(db, task, artifact, pol, now=None):
         # best-effort here because memory is advisory and never blocks
         # execution; failure names the retry path
         cons = memmod.consolidate_best_effort(db, task["id"], actor="coordinator")
+        adapter = hsmod.adapter_from_policy(pol)
+        if adapter is not None:
+            # publication mirror follows the local commit, never precedes or
+            # blocks it — retries reconcile the same lesson ids idempotently
+            hsmod.reconcile_best_effort(db, adapter)
         if cons.get("error"):
             print(f"memory consolidation: {cons['detail']}", file=sys.stderr)
         return outcome

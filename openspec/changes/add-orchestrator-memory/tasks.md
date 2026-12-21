@@ -17,9 +17,9 @@
 
 ## 4. Optional Hindsight
 
-- [ ] 4.1 Verify local inference, embeddings and data boundaries before enabling the opt-in adapter. Provision separate banks per scope, never widened tags.
-- [ ] 4.2 Implement candidate-ID recall resolved against local rows, plus idempotent publication after local commit. Test foreign results, stale versions and duplicate retries.
-- [ ] 4.3 Simulate outages during recall and publication. Verify degraded-recall continuation and zero memory writes during previews.
+- [x] 4.1 Verify local inference, embeddings and data boundaries before enabling the opt-in adapter. Provision separate banks per scope, never widened tags.
+- [x] 4.2 Implement candidate-ID recall resolved against local rows, plus idempotent publication after local commit. Test foreign results, stale versions and duplicate retries.
+- [x] 4.3 Simulate outages during recall and publication. Verify degraded-recall continuation and zero memory writes during previews.
 
 ## 5. Release checks
 

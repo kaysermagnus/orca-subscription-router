@@ -24,6 +24,7 @@ import time
 import uuid
 
 from .contexts import estimate_tokens
+from . import hindsight as hsmod
 from .taskstore import git_common_dir, resolve_repo, write_transaction
 
 SCOPES = ("task", "repository", "workspace", "global")
@@ -766,7 +767,8 @@ def withdraw_lesson(db, lesson_id, actor=None, rationale=None, now=None):
 # transitions: a stale hit is filtered, never trusted.
 
 RECALL_BUDGET_TOKENS = 2000  # spec default: history gets at most 2,000 tokens within the brief budget
-RECALL_CANDIDATE_LIMIT = 40  # verified applicable candidates resolved before packing; the budget binds first
+RECALL_CANDIDATE_LIMIT = 40
+RECALL_HINDSIGHT_RETRIEVAL_CAP = 200  # hard work bound on remote candidates; the verified window is 40  # verified applicable candidates resolved before packing; the budget binds first
 
 # the advisory framing is part of the history section the brief carries, so it
 # is part of the budgeted content — packing accounts for it exactly rather
@@ -973,7 +975,7 @@ def _scope_filter_sql(applicable):
 
 
 def recall_lessons(db, repo_id, query_text, phase=None, task_id=None,
-                   budget_tokens=RECALL_BUDGET_TOKENS):
+                   budget_tokens=RECALL_BUDGET_TOKENS, hindsight=None):
     """Ranked, bounded recall over the applicable scopes.
 
     Returns a dict with selected entries, omissions, the retrieval source and
@@ -993,9 +995,51 @@ def recall_lessons(db, repo_id, query_text, phase=None, task_id=None,
                             "padded with phase-only or weak matches")
         return result
 
-    source = "fts5" if _fts_table_present(db) else "scoped-records"
     excluded = []
     ordered = []
+    source = None  # the hindsight attempt assigns on success; failure falls through
+
+    if hindsight is not None:
+        # the opt-in remote index is tried first when active: its semantic
+        # retrieval strictly subsumes keyword matching, and its results are
+        # candidate ids resolved through the exact verification gate every
+        # other source passes. degradation is all-or-nothing — any failure
+        # falls back to the local chain with the outage recorded, because a
+        # partial remote picture is incoherent evidence about what memory
+        # holds, and the local chain never depends on the network at all
+        candidates, hs_error = hsmod.recall_candidates(hindsight, applicable, query_text)
+        if hs_error is None:
+            source = "hindsight"
+            resolved = []
+            # the retrieval is bounded hard regardless of what the service
+            # returns; verification runs over everything retrieved, then the
+            # final-ranking sort precedes truncation, so the window is a true
+            # top-N prefix of the spec ordering rather than a relevance-only
+            # slice — the ws3 window lesson applied to remote candidates
+            for docid, relevance in candidates[:RECALL_HINDSIGHT_RETRIEVAL_CAP]:
+                row = db.execute("SELECT * FROM lessons WHERE id=?", (docid,)).fetchone()
+                if row is None:
+                    excluded.append({"id": docid, "reason": "foreign result: no canonical "
+                                     "row — remote index content is never trusted"})
+                    continue
+                reason = _verify_candidate(row, applicable, repo_id=repo_id)
+                if reason is not None:
+                    excluded.append({"id": docid, "reason": reason})
+                    continue
+                resolved.append((row, relevance))
+            resolved.sort(key=lambda pair: _recall_sort_key(pair[0], pair[1], phase))
+            ordered = [row for row, _ in resolved[:RECALL_CANDIDATE_LIMIT]]
+            for row, _ in resolved[RECALL_CANDIDATE_LIMIT:]:
+                excluded.append({"id": row["id"], "reason": "beyond the bounded candidate "
+                                 "window — lower-ranked than verified peers"})
+        else:
+            result["degraded"] = {
+                "from": "hindsight", "error": str(hs_error),
+                "detail": "remote retrieval failed — recall degrades to the local chain; "
+                          "the brief is built locally and execution continues"}
+
+    if source is None:
+        source = "fts5" if _fts_table_present(db) else "scoped-records"
 
     if source == "fts5":
         scope_sql, scope_params = _scope_filter_sql(applicable)
