@@ -215,6 +215,16 @@ class TestTierGate(unittest.TestCase):
                      matrix_target="frontier")
         self.assertTrue(reviewcons.record_tier_satisfies(rec, "swe:max"))
 
+    def test_plain_frontier_never_satisfies_frontier_independent(self):
+        # independence is conjunctive with tier: a review dispatched under the
+        # plain frontier target may share the planner's family
+        rec = record("r1", {"diff_sha256": "x", "files": {}}, "full", ["a.py"],
+                     matrix_target="frontier")
+        self.assertFalse(reviewcons.record_tier_satisfies(rec, "frontier-independent"))
+        rec_ind = record("r2", {"diff_sha256": "x", "files": {}}, "full", ["a.py"],
+                         matrix_target="frontier-independent")
+        self.assertTrue(reviewcons.record_tier_satisfies(rec_ind, "frontier-independent"))
+
 
 class TestSplitDiffSectionsRound2(unittest.TestCase):
     """R2-1 regression: section keys must survive adversarial diff shapes."""
@@ -262,6 +272,55 @@ class TestSplitDiffSectionsRound2(unittest.TestCase):
         self.assertEqual(list(sections), ["trail.py "])
 
 
+class TestParserRound3(unittest.TestCase):
+    """R3-1/R3-2 regression: adversarial path shapes must key exactly."""
+
+    def test_untracked_empty_spaced_file_keys_full_path(self):
+        diff = "diff --git a/dev/null b/my empty.py\nnew file\n(empty file)\n"
+        self.assertEqual(list(reviewcons.split_diff_sections(diff)), ["my empty.py"])
+
+    def test_rename_to_prefixed_name_not_stripped(self):
+        # a file literally named b/x.py must survive: rename metadata carries
+        # no a/ or b/ prefix to strip
+        diff = ("diff --git a/x.py b/b/x.py\nsimilarity index 90%\n"
+                "rename from x.py\nrename to b/x.py\n")
+        self.assertEqual(list(reviewcons.split_diff_sections(diff)), ["b/x.py"])
+
+    def test_binary_section_keys_from_marker_line(self):
+        diff = ("diff --git a/logo.png b/logo.png\nindex 1..2 100644\n"
+                "Binary files a/logo.png and b/logo.png differ\n")
+        self.assertEqual(list(reviewcons.split_diff_sections(diff)), ["logo.png"])
+
+
+class TestNormalizeManifestPath(unittest.TestCase):
+    def test_dotfiles_survive(self):
+        self.assertEqual(reviewcons.normalize_manifest_path(".github/workflows/ci.yml"),
+                         ".github/workflows/ci.yml")
+        self.assertEqual(reviewcons.normalize_manifest_path(".pre-commit-config.yaml"),
+                         ".pre-commit-config.yaml")
+
+    def test_redundant_segments_collapse(self):
+        self.assertEqual(reviewcons.normalize_manifest_path("subr//alpha.py"), "subr/alpha.py")
+        self.assertEqual(reviewcons.normalize_manifest_path("subr/./x.py"), "subr/x.py")
+        self.assertEqual(reviewcons.normalize_manifest_path("./alpha.py"), "alpha.py")
+
+    def test_navigation_only_normalizes_to_empty(self):
+        for p in (".", "./", "", "/", "//"):
+            self.assertEqual(reviewcons.normalize_manifest_path(p), "")
+
+    def test_whitespace_only_path_counts_unbound_in_classification(self):
+        base = record("r1", {"diff_sha256": "x", "files": {"alpha.py": {"sha256": "a"}}},
+                      "full", ["alpha.py"], matrix_target="swe:max",
+                      blocking=[{"blocking": True, "summary": "vague", "path": "  "}])
+        revision = {"diff_sha256": "y", "files": {"alpha.py": {"sha256": "a"},
+                                                  "tests/test_alpha.py": {"sha256": "t"}}}
+        decision = reviewcons.classify_review_scope(
+            "swe:max", [base], revision, True,
+            {"allow_focused_delta": True, "allow_lower_cost_independent": True})
+        self.assertEqual(decision["scope"], "full",
+                         "a whitespace-only finding path is unbound and must escalate")
+
+
 class TestUnboundFindings(unittest.TestCase):
     """R2-3: unbound blocking findings escalate to full scope."""
 
@@ -294,7 +353,7 @@ class TestUnboundFindings(unittest.TestCase):
         self.assertEqual(decision["scope"], "lower-cost-independent")
 
 
-class TestTierGate(unittest.TestCase):
+class TestClassification(unittest.TestCase):
     def current(self, files):
         return {"diff_sha256": sha("current"), "files": dict(files)}
 

@@ -16,6 +16,7 @@ are not clean coverage.
 
 import hashlib
 import os
+import posixpath
 import stat
 import re
 
@@ -144,7 +145,7 @@ def split_diff_sections(diff_text):
     current_lines = None
 
     header_re = re.compile(
-        r'^diff --git ("(?:[^"\\]|\\.)*?"|"[^"]*"|\S+) ("(?:[^"\\]|\\.)*?"|"[^"]*"|\S+)')
+        r'^diff --git ("(?:[^"\\]|\\.)*?"|"[^"]*"|\S+) ("(?:[^"\\]|\\.)*?"|"[^"]*"|\S+)$')
     for line in diff_text.splitlines(keepends=True):
         if line.startswith("diff --git "):
             if current_lines is not None:
@@ -198,7 +199,21 @@ def split_diff_sections(diff_text):
         # exact post-image path
         for candidate in (rename_to, copy_to):
             if candidate:
-                return _strip_prefix(candidate)
+                # rename/copy metadata carries the bare post-image path with no
+                # a/ or b/ prefix — stripping one would corrupt files literally
+                # named b/x or a/x
+                return _unquote_git_path(candidate) if candidate.startswith('"') else candidate
+        # binary sections name both sides in the marker line; the b/ side is
+        # exact unless spaces make it ambiguous, in which case the fail-closed
+        # provisional key stands
+        for textline in text.splitlines()[:20]:
+            if textline.startswith("Binary files ") and " and b/" in textline:
+                b_side = textline.rsplit(" and b/", 1)[1].rstrip("\n")
+                if b_side.endswith(" differ"):
+                    b_side = b_side[:-len(" differ")]
+                if " " not in b_side:
+                    return b_side
+                break
         return provisional
 
     sections = {}
@@ -206,7 +221,13 @@ def split_diff_sections(diff_text):
         first_line = text.splitlines()[0] if text.splitlines() else ""
         match = header_re.match(first_line)
         b_token = match.group(2) if match else None
-        if b_token is not None and b_token.startswith('"'):
+        if first_line.startswith("diff --git a/dev/null b/"):
+            # normalized untracked-file sections carry the post-image path as
+            # the whole rest of the line — truncating at spaces would lose the
+            # file entirely
+            rest = first_line[len("diff --git a/dev/null b/"):].rstrip("\n")
+            provisional = _unquote_git_path(rest) if rest.startswith('"') else rest
+        elif b_token is not None and b_token.startswith('"'):
             unquoted = _unquote_git_path(b_token)
             provisional = unquoted[2:] if unquoted.startswith("b/") else unquoted
         elif b_token is not None and b_token.startswith("b/") and " " not in b_token:
@@ -495,8 +516,12 @@ def classify_review_scope(level_review_target, records, current_revision,
     production_delta = [e for e in delta if classify_path(e["path"]) == "production"]
     other_delta = [e for e in delta if classify_path(e["path"]) != "production"]
     finding_paths = sorted({normalize_manifest_path(f["path"]) for f in open_findings
-                            if isinstance(f.get("path"), str) and f["path"].strip()})
-    has_unbound_findings = any(not f.get("path") for f in open_findings)
+                            if isinstance(f.get("path"), str) and f["path"].strip()
+                            and normalize_manifest_path(f["path"])})
+    has_unbound_findings = any(
+        not (isinstance(f.get("path"), str) and f["path"].strip()
+             and normalize_manifest_path(f["path"]))
+        for f in open_findings)
     if has_unbound_findings:
         # a blocking finding that cannot bind to a file means the resolution
         # verification target is unknown — narrowing scope would mark production
@@ -550,10 +575,9 @@ def classify_review_scope(level_review_target, records, current_revision,
     review_files = sorted({e["path"] for e in other_delta} | set(finding_paths))
     override = lower_cost_target(
         level_review_target, effort=config.get("lower_cost_effort"))
-    if production_finding_paths or has_unbound_findings:
+    if production_finding_paths:
         # resolution verification on production findings is production review
-        # work and stays at the matrix tier; unbound findings cannot prove
-        # they are not production, so they fail toward cost the same way
+        # work and stays at the matrix tier
         override = None
     if override is not None:
         # the conjunctive floor is structural, not advisory: whatever
@@ -580,9 +604,26 @@ def classify_review_scope(level_review_target, records, current_revision,
 # --- coverage manifest validation ----------------------------------------------
 
 def normalize_manifest_path(path):
+    """Canonical spelling for manifest comparison: forward slashes, no leading
+    or redundant segments. Leading dots that are part of the NAME survive —
+    dotfiles like .github/workflows/ci.yml are production files, and stripping
+    their leading dot misbinds findings and coverage to files that do not
+    exist. Trailing whitespace is significant filename bytes and survives too.
+    """
     if not isinstance(path, str):
         return ""
-    return path.replace("\\", "/").lstrip("./")
+    text = path.replace("\\", "/")
+    # posixpath.normpath collapses '//', '/./' and resolves '..' segments
+    # lexically; leading './' prefixes disappear. Dotfiles survive because the
+    # dot is part of the segment name, not a navigation segment.
+    normalized = posixpath.normpath(text)
+    # checkout-relative comparison never carries leading slashes; POSIX
+    # preserves exactly-two leading slashes as implementation-defined, which
+    # must not smuggle an absolute-looking spelling past the intersection
+    normalized = normalized.lstrip("/")
+    if normalized in (".", ""):
+        return ""
+    return normalized
 
 
 def coverage_problems(coverage):
@@ -606,21 +647,6 @@ def coverage_problems(coverage):
             problems.append("coverage.excluded entries must be paths or {path, reason} objects")
             break
     return problems
-
-
-def excluded_paths(coverage):
-    """Normalized paths the worker reports as excluded from review."""
-    out = []
-    for entry in coverage.get("excluded") or []:
-        if isinstance(entry, str):
-            out.append(normalize_manifest_path(entry))
-        elif isinstance(entry, dict) and isinstance(entry.get("path"), str):
-            out.append(normalize_manifest_path(entry["path"]))
-    return out
-
-
-def reviewed_paths(coverage):
-    return [normalize_manifest_path(f) for f in coverage.get("files") or []]
 
 
 def scope_review_diff(decision, diff_text):
@@ -779,6 +805,13 @@ def validate_review_coverage(artifact, scope_files):
     if voided:
         problems.append("in-scope production files excluded from review: "
                         + ", ".join(voided[:10]))
+    # a file in both lists is internally contradictory evidence: the reviewer
+    # claims and disclaims the same file, and exactly_covered would trust the
+    # claim — exclusion must dominate, so the contradiction voids coverage
+    contradictory = sorted(set(files) & excluded_paths)
+    if contradictory:
+        problems.append("files both reviewed and excluded (contradictory evidence): "
+                        + ", ".join(contradictory[:10]))
     return (not problems, problems)
 
 

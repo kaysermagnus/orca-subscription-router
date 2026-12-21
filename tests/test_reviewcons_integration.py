@@ -435,24 +435,28 @@ class TestRound1ResidualRegression(ReviewConservationCase):
         # review round 1 carries findings so the chain seeds, then the
         # correction ONLY chmods the production file — no content change
         task = TS.get_task(self.db, tid)
-        self.close_review(task, findings=[{"blocking": True, "summary": "needs docs",
-                                           "path": "alpha.py"}])
+        # a TEST-file finding keeps production_finding_paths empty, so the
+        # scope outcome is driven by the delta alone — not masked by the
+        # production-finding tier hold
+        self.close_review(task, findings=[{"blocking": True, "summary": "test coverage insufficient",
+                                           "path": "tests/test_run.py"}])
         task = TS.get_task(self.db, tid)
-        if task["state"] == "correcting":
-            os.chmod(os.path.join(self.checkout, "run.py"), 0o755)
-            self.artifact(task, "correct")
-            supervised_resume(self.db, task, self.checkout, self.inv, self.pol, self.launcher)
-            task = TS.get_task(self.db, tid)
-            self.assertEqual(task["state"], "reviewing", task["next_action"])
-            ev, _ = self.review_attempt_evidence(tid)
-            scope = ev["review_scope"]
-            self.assertIn("run.py", scope.get("delta_kinds") or {},
-                          "the mode-only change must be detected as a delta entry")
-            self.assertEqual(scope["scope"], "focused-delta",
-                             "a small production delta reviews as focused-delta, not lower-cost")
-            self.assertIn("run.py", scope["review_files"])
-            self.assertIsNone(scope["target_override"],
-                              "production deltas never reduce below the matrix tier")
+        self.assertEqual(task["state"], "correcting",
+                         "test premise: findings route to correcting, got " + task["state"])
+        os.chmod(os.path.join(self.checkout, "run.py"), 0o755)
+        self.artifact(task, "correct")
+        supervised_resume(self.db, task, self.checkout, self.inv, self.pol, self.launcher)
+        task = TS.get_task(self.db, tid)
+        self.assertEqual(task["state"], "reviewing", task["next_action"])
+        ev, _ = self.review_attempt_evidence(tid)
+        scope = ev["review_scope"]
+        self.assertIn("run.py", scope.get("delta_kinds") or {},
+                      "the mode-only change must be detected as a delta entry")
+        self.assertEqual(scope["scope"], "focused-delta",
+                         "a small production delta reviews as focused-delta, not lower-cost")
+        self.assertIn("run.py", scope["review_files"])
+        self.assertIsNone(scope["target_override"],
+                          "production deltas never reduce below the matrix tier")
 
 
 class TestDegradationEvidence(ReviewConservationCase):

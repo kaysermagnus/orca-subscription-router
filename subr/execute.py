@@ -2777,15 +2777,15 @@ def _resume_impl(db, task, checkout, inventory, pol, launcher, root=None, now=No
                 # never compound into a wedge; only a reviewer persistently
                 # failing the coverage contract escalates
                 # only rounds where a worker actually produced review evidence
-                # count or reset the streak: pre-launch terminal statuses never
-                # carried a reviewer, and letting capacity-superseded rows reset
-                # the count would wedge the cap at 1 forever while burning
-                # frontier quota on every redispatch
+                # count or reset the streak. An allowlist, not a denylist:
+                # pre-launch terminal statuses never carried a reviewer, and
+                # letting any of them (capacity-superseded, capacity-exhausted
+                # failover links, pin failures, launch failures, or any future
+                # pre-evidence status) reset the count would wedge the cap at 1
+                # forever while burning quota on every redispatch
                 streak_rows = db.execute(
                     "SELECT status FROM attempts WHERE task_id=? AND role='review' "
-                    "AND status NOT IN ('capacity-superseded', 'capacity-deferred', "
-                    "'capacity-approval-pending', 'dispatch-superseded', 'pin-unverified', "
-                    "'pin-mismatch', 'launch-failed', 'launch-unsupported') "
+                    "AND status IN ('insufficient-coverage', 'success', 'failed', 'blocked') "
                     "ORDER BY started_ts DESC, rowid DESC", (task_id,)).fetchall()
                 insufficient_count = 0
                 for status_row in streak_rows:
