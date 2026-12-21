@@ -409,5 +409,182 @@ class TestRound1RegressionFixes(ReviewConservationCase):
                          f"critical review launched non-frontier model {model}")
 
 
+class TestRound1ResidualRegression(ReviewConservationCase):
+    def test_amendment_after_validation_blocks_reduction(self):
+        """F7: validation evidence binds the fingerprint it ran against. Once
+        the checkout mutates posterior to validation, validation_evidence_ok
+        must return False — stale cycles cannot satisfy the reduction gate."""
+        import subr.execute as execmod
+        write_file(self.checkout, "alpha.py", "alpha = 1\n")
+        tid, _, _ = self.start()
+        task = self.reach_reviewing(tid)
+        # validation ran during the flow and binds the current fingerprint
+        self.assertTrue(execmod.validation_evidence_ok(self.db, tid, checkout=self.checkout),
+                        "fresh validation should satisfy the gate")
+        # mutate the checkout posterior to validation — any byte change
+        write_file(self.checkout, "alpha.py", "alpha = 2\n")
+        self.assertFalse(execmod.validation_evidence_ok(self.db, tid, checkout=self.checkout),
+                         "post-validation mutation must invalidate the execution-evidence gate")
+
+    def test_mode_only_change_enters_delta(self):
+        """F9: chmod +x on a production script is a production change — a
+        mode-only mutation must produce a delta entry and prevent reduction."""
+        write_file(self.checkout, "run.py", "print(1)\n")
+        tid, _, _ = self.start()
+        task = self.reach_reviewing(tid)
+        # review round 1 carries findings so the chain seeds, then the
+        # correction ONLY chmods the production file — no content change
+        task = TS.get_task(self.db, tid)
+        self.close_review(task, findings=[{"blocking": True, "summary": "needs docs",
+                                           "path": "alpha.py"}])
+        task = TS.get_task(self.db, tid)
+        if task["state"] == "correcting":
+            os.chmod(os.path.join(self.checkout, "run.py"), 0o755)
+            self.artifact(task, "correct")
+            supervised_resume(self.db, task, self.checkout, self.inv, self.pol, self.launcher)
+            task = TS.get_task(self.db, tid)
+            self.assertEqual(task["state"], "reviewing", task["next_action"])
+            ev, _ = self.review_attempt_evidence(tid)
+            scope = ev["review_scope"]
+            self.assertIn("run.py", scope.get("delta_kinds") or {},
+                          "the mode-only change must be detected as a delta entry")
+            self.assertEqual(scope["scope"], "focused-delta",
+                             "a small production delta reviews as focused-delta, not lower-cost")
+            self.assertIn("run.py", scope["review_files"])
+            self.assertIsNone(scope["target_override"],
+                              "production deltas never reduce below the matrix tier")
+
+
+class TestDegradationEvidence(ReviewConservationCase):
+    def test_conservation_failure_visible_and_fails_full(self):
+        """F6: a broken conservation path must degrade visibly — the attempt
+        evidence carries review_conservation_error and the review dispatches
+        full-scope rather than silently trusting nothing."""
+        from unittest import mock
+        import subr.execute as execmod
+        import subr.reviewcons as reviewcons_mod
+        write_file(self.checkout, "alpha.py", "alpha = 1\n")
+        real_classify = reviewcons_mod.classify_review_scope
+
+        def broken_classify(*args, **kwargs):
+            raise RuntimeError("simulated conservation breakage")
+
+        with mock.patch.object(execmod.reviewcons, "classify_review_scope",
+                               side_effect=broken_classify):
+            tid, _, _ = self.start()
+            task = self.reach_reviewing(tid)
+        self.assertEqual(task["state"], "reviewing", task["next_action"])
+        ev, _ = self.review_attempt_evidence(tid)
+        self.assertIn("review_conservation_error", ev,
+                      "conservation breakage must be visible in the attempt evidence")
+        self.assertIn("simulated conservation breakage", ev["review_conservation_error"])
+        self.assertNotIn("review_scope", ev,
+                         "a broken classification must not produce partial scope evidence")
+
+    def test_mid_dispatch_mutation_defers(self):
+        """F8: the revision binding, scoped diff and dispatch fingerprint must
+        describe one tree state. A mutation between the conservation decision
+        and the dispatch fingerprint must defer the task for a consistent
+        snapshot rather than bind a stale diff."""
+        from unittest import mock
+        import subr.execute as execmod
+        from subr import contexts
+        write_file(self.checkout, "alpha.py", "alpha = 1\n")
+        tid, _, _ = self.start()
+        task = self.reach_reviewing(tid)
+        task = TS.get_task(self.db, tid)
+        self.close_review(task, findings=[{"blocking": True, "summary": "fix alpha",
+                                           "path": "alpha.py"}])
+        task = TS.get_task(self.db, tid)
+        self.assertEqual(task["state"], "correcting")
+        write_file(self.checkout, "alpha.py", "alpha = 2\n")
+        self.artifact(task, "correct")
+        real_diff = contexts.checkout_diff
+        mutated = {"done": False}
+
+        def mutating_diff(checkout):
+            # the conservation decision checkpoints the tree, then computes
+            # the diff; mutating inside that window is exactly the production
+            # race the single-snapshot binding exists to catch
+            result = real_diff(checkout)
+            if not mutated["done"]:
+                mutated["done"] = True
+                write_file(checkout, "alpha.py", "alpha = 3\n")
+            return result
+
+        with mock.patch.object(execmod.contexts, "checkout_diff", side_effect=mutating_diff):
+            supervised_resume(self.db, task, self.checkout, self.inv, self.pol, self.launcher)
+        task = TS.get_task(self.db, tid)
+        self.assertTrue(mutated["done"], "test premise: the mutation hook fired")
+        self.assertEqual(task["state"], "deferred",
+                         "a mutated mid-dispatch tree must defer: " + task["next_action"])
+        self.assertIn("consistent snapshot", task["next_action"])
+
+
+class TestRound2RegressionFixes(ReviewConservationCase):
+    def test_streak_ignores_prelaunch_terminal_rows(self):
+        """R2-2: capacity-superseded rows never carried a reviewer — they must
+        neither count nor reset the consecutive insufficient-coverage streak,
+        or the cap wedges at 1 forever while burning frontier quota."""
+        write_file(self.checkout, "alpha.py", "alpha = 1\n")
+        tid, _, _ = self.start()
+        task = self.reach_reviewing(tid)
+
+        def rubber_stamp(task):
+            row = self.db.execute(
+                "SELECT id, evidence FROM attempts WHERE task_id=? AND status='dispatched' "
+                "ORDER BY started_ts DESC LIMIT 1", (tid,)).fetchone()
+            evidence = json.loads(row["evidence"])
+            data = {"schema_version": 1, "task_id": tid, "attempt_id": row["id"],
+                    "phase": task["phase"], "role": "review", "status": "success",
+                    "summary": "rubber stamp", "decisions": [], "checks": [],
+                    "failures": [], "findings": [],
+                    "coverage": {"files": [], "excluded": [], "limitations": ""}}
+            with open(evidence["artifact"], "w") as f:
+                json.dump(data, f)
+            return supervised_resume(self.db, task, self.checkout, self.inv, self.pol, self.launcher)
+
+        # round 1: rubber stamp -> insufficient-coverage -> redispatch
+        task = TS.get_task(self.db, tid)
+        rubber_stamp(task)
+        task = TS.get_task(self.db, tid)
+        self.assertEqual(task["state"], "reviewing")
+        # inject a pre-launch capacity-superseded review row between the two
+        # insufficient closes — the wedge shape from production
+        import time as _time
+        self.db.execute(
+            "INSERT INTO attempts (id, task_id, phase, role, agent, model, started_ts, ended_ts, status) "
+            "VALUES (?,?,?,?,?,?,?,?,?)",
+            ("att-injected", tid, "review", "review", "antigravity", "claude-opus-5-5",
+             _time.time(), _time.time(), "capacity-superseded"))
+        self.db.commit()
+        # round 2: rubber stamp again — the cap must engage despite the
+        # injected superseded row sitting between the two insufficient closes
+        rubber_stamp(task)
+        task = TS.get_task(self.db, tid)
+        self.assertEqual(task["state"], "waiting_user",
+                         "pre-launch rows must not reset the streak: " + task["next_action"])
+        self.assertIn("human review required", task["next_action"])
+
+    def test_unbound_finding_holds_full_scope_end_to_end(self):
+        """R2-3 end-to-end: a finding with path=None must keep round 2 at full
+        scope — narrowing would carry production files exactly when the chain
+        cannot prove them clean."""
+        write_file(self.checkout, "alpha.py", "alpha = 1\n")
+        tid, _, _ = self.start()
+        task = self.reach_reviewing(tid)
+        task = self.correction_cycle(
+            tid, {"tests/test_alpha.py": "def test_alpha(): assert True\n"},
+            findings=[{"blocking": True, "summary": "cross-module transaction boundary broken",
+                       "path": None}])
+        self.assertEqual(task["state"], "reviewing", task["next_action"])
+        ev, model = self.review_attempt_evidence(tid)
+        scope = ev["review_scope"]
+        self.assertEqual(scope["scope"], "full",
+                         "unbound findings must escalate to full: " + (scope.get("rationale") or ""))
+        self.assertIn("alpha.py", scope["review_files"])
+        self.assertEqual(scope["chain_carried_files"], [])
+
+
 if __name__ == "__main__":
     unittest.main()

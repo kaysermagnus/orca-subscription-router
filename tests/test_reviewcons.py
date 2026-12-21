@@ -5,6 +5,7 @@ mirrored here at the unit level; end-to-end regression lives in test_execute."""
 import hashlib
 import os
 import tempfile
+import stat
 import unittest
 
 from subr import reviewcons
@@ -100,7 +101,8 @@ class TestSplitDiffSections(unittest.TestCase):
 class TestComputeRevision(unittest.TestCase):
     def test_hashes_content_binds_deleted_and_absent(self):
         with tempfile.TemporaryDirectory() as tmp:
-            with open(os.path.join(tmp, "x.py"), "w") as f:
+            x_path = os.path.join(tmp, "x.py")
+            with open(x_path, "w") as f:
                 f.write("print(1)\n")
             diff = ("diff --git a/x.py b/x.py\nindex 1..2 100644\n"
                     "--- a/x.py\n+++ b/x.py\n@@ -1 +1 @@\n-a\n+b\n"
@@ -108,7 +110,7 @@ class TestComputeRevision(unittest.TestCase):
                     "--- a/gone.py\n+++ /dev/null\n@@ -1 +0,0 @@\n-c\n")
             rev = reviewcons.compute_revision(diff, tmp)
             x_entry = entry("print(1)\n")
-            x_entry["mode"] = 0o644
+            x_entry["mode"] = stat.S_IMODE(os.lstat(x_path).st_mode)
             self.assertEqual(rev["files"]["x.py"], x_entry)
             self.assertEqual(rev["files"]["gone.py"], {"state": "absent"})
             self.assertEqual(rev["diff_sha256"], sha(diff))
@@ -214,7 +216,85 @@ class TestTierGate(unittest.TestCase):
         self.assertTrue(reviewcons.record_tier_satisfies(rec, "swe:max"))
 
 
-class TestClassification(unittest.TestCase):
+class TestSplitDiffSectionsRound2(unittest.TestCase):
+    """R2-1 regression: section keys must survive adversarial diff shapes."""
+
+    def test_provisional_key_collision_drops_nothing(self):
+        # two spaced files sharing a long prefix must produce two sections
+        p1 = "averylongsharedprefixdirectory/aaaaaaaaaaaaaaaaaaaaaaaaaa/my module one.py"
+        p2 = "averylongsharedprefixdirectory/aaaaaaaaaaaaaaaaaaaaaaaaaa/my module two.py"
+        diff = (f"diff --git a/{p1} b/{p1}\nindex 1..2 100644\n--- a/{p1}\t\n+++ b/{p1}\t\n@@ -1 +1 @@\n-a\n+b\n"
+                f"diff --git a/{p2} b/{p2}\nindex 1..2 100644\n--- a/{p2}\t\n+++ b/{p2}\t\n@@ -1 +1 @@\n-c\n+d\n")
+        sections = reviewcons.split_diff_sections(diff)
+        self.assertEqual(len(sections), 2)
+        self.assertIn(p1, sections)
+        self.assertIn(p2, sections)
+
+    def test_hunk_content_cannot_hijack_the_key(self):
+        # an added line whose content starts with '++ ' appears as '+++ ' in
+        # the diff; the key must still come from the file headers
+        diff = ("diff --git a/fixtures.md b/fixtures.md\n"
+                "index 1..2 100644\n"
+                "--- a/fixtures.md\n"
+                "+++ b/fixtures.md\n"
+                "@@ -1,2 +1,3 @@\n"
+                " line1\n"
+                "+++ this is added content that began with '++ '\n"
+                " line2\n")
+        sections = reviewcons.split_diff_sections(diff)
+        self.assertEqual(list(sections), ["fixtures.md"])
+
+    def test_pure_rename_spaced_path_uses_rename_to(self):
+        diff = ("diff --git a/old name.py b/new name.py\n"
+                "similarity index 95%\n"
+                "rename from old name.py\n"
+                "rename to new name.py\n")
+        sections = reviewcons.split_diff_sections(diff)
+        self.assertEqual(list(sections), ["new name.py"])
+
+    def test_trailing_space_path_preserved_exactly(self):
+        diff = ("diff --git a/trail.py  b/trail.py \n"
+                "index 1..2 100644\n"
+                "--- a/trail.py \t\n"
+                "+++ b/trail.py \t\n"
+                "@@ -1 +1 @@\n-a\n+b\n")
+        sections = reviewcons.split_diff_sections(diff)
+        self.assertEqual(list(sections), ["trail.py "])
+
+
+class TestUnboundFindings(unittest.TestCase):
+    """R2-3: unbound blocking findings escalate to full scope."""
+
+    def test_unbound_finding_forces_full_scope(self):
+        base = record("r1", {"diff_sha256": "x", "files": {"alpha.py": {"sha256": "a"}}},
+                      "full", ["alpha.py"], matrix_target="swe:max",
+                      blocking=[{"blocking": True, "summary": "cross-module invariant broken",
+                                 "path": None}])
+        revision = {"diff_sha256": "y", "files": {"alpha.py": {"sha256": "a"},
+                                                  "tests/test_alpha.py": {"sha256": "t"}}}
+        decision = reviewcons.classify_review_scope(
+            "swe:max", [base], revision, True,
+            {"allow_focused_delta": True, "allow_lower_cost_independent": True})
+        self.assertEqual(decision["scope"], "full",
+                         "unbound findings must never narrow scope")
+        self.assertEqual(decision["chain_carried_files"], [])
+        self.assertIsNone(decision["target_override"])
+
+    def test_bound_test_finding_still_narrows(self):
+        base = record("r1", {"diff_sha256": "x", "files": {"alpha.py": {"sha256": "a"}}},
+                      "full", ["alpha.py"], matrix_target="swe:max",
+                      blocking=[{"blocking": True, "summary": "test coverage insufficient",
+                                 "path": "tests/test_alpha.py"}])
+        revision = {"diff_sha256": "y", "files": {"alpha.py": {"sha256": "a"},
+                                                  "tests/test_alpha.py": {"sha256": "t"}}}
+        decision = reviewcons.classify_review_scope(
+            "swe:max", [base], revision, True,
+            {"allow_focused_delta": True, "allow_lower_cost_independent": True,
+             "lower_cost_effort": "medium"})
+        self.assertEqual(decision["scope"], "lower-cost-independent")
+
+
+class TestTierGate(unittest.TestCase):
     def current(self, files):
         return {"diff_sha256": sha("current"), "files": dict(files)}
 
@@ -359,28 +439,50 @@ class TestCoverageValidation(unittest.TestCase):
         self.assertTrue(reviewcons.coverage_problems({"files": [], "excluded": "x"}))
         self.assertFalse(reviewcons.coverage_problems({"files": ["x.py"], "excluded": []}))
 
+    def _validate(self, coverage, scope, findings=None):
+        artifact = {"coverage": coverage, "findings": findings or []}
+        return reviewcons.validate_review_coverage(artifact, scope)[1]
+
     def test_empty_selection_is_not_clean_coverage(self):
-        # spec: zero comments with empty selection are not clean coverage
-        problems = reviewcons.clean_coverage_problems({"files": []}, ["subr/x.py"])
+        # spec: zero comments with empty selection are not clean coverage —
+        # whatever the file types involved
+        problems = self._validate({"files": []}, ["subr/x.py"])
         self.assertTrue(any("empty" in p for p in problems))
+        problems = self._validate({"files": []}, ["tests/test_x.py"])
+        self.assertTrue(any("empty" in p for p in problems),
+                        "tests-only scope rubber-stamped empty must not pass either")
 
     def test_excluded_production_in_scope_is_not_clean(self):
-        # spec: excluded production files of the scope are not clean coverage
+        # spec: excluded production files of the scope are not clean coverage,
+        # whatever the rationale
         coverage = {"files": ["tests/test_x.py"], "excluded": [{"path": "subr/x.py",
                                                                 "reason": "too large"}]}
-        problems = reviewcons.clean_coverage_problems(coverage, ["subr/x.py", "tests/test_x.py"])
+        problems = self._validate(coverage, ["subr/x.py", "tests/test_x.py"])
         self.assertTrue(any("excluded" in p for p in problems))
 
-    def test_excluded_tests_do_not_invalidate(self):
-        coverage = {"files": ["subr/x.py"], "excluded": ["tests/test_x.py"]}
-        problems = reviewcons.clean_coverage_problems(coverage, ["subr/x.py", "tests/test_x.py"])
+    def test_excluded_tests_with_rationale_do_not_invalidate(self):
+        coverage = {"files": ["subr/x.py"],
+                    "excluded": [{"path": "tests/test_x.py", "reason": "generated fixture"}]}
+        problems = self._validate(coverage, ["subr/x.py", "tests/test_x.py"])
         self.assertEqual(problems, [])
+
+    def test_excluded_tests_without_rationale_invalidate(self):
+        coverage = {"files": ["subr/x.py"], "excluded": ["tests/test_x.py"]}
+        problems = self._validate(coverage, ["subr/x.py", "tests/test_x.py"])
+        self.assertTrue(any("rationale" in p for p in problems),
+                        "a rationale-less exclusion is indistinguishable from silence")
+
+    def test_unaccounted_tests_invalidate(self):
+        coverage = {"files": ["subr/x.py"], "excluded": []}
+        problems = self._validate(coverage, ["subr/x.py", "tests/test_x.py"])
+        self.assertTrue(any("neither reviewed nor excluded" in p for p in problems),
+                        "silence about an in-scope file is rubber-stamping by omission")
 
     def test_out_of_scope_production_exclusion_is_noise(self):
         # chain-carried production files are outside the assigned scope; their
         # exclusion from the focused review is expected and not invalidating
         coverage = {"files": ["subr/delta.py"], "excluded": ["subr/carried.py"]}
-        problems = reviewcons.clean_coverage_problems(coverage, ["subr/delta.py"])
+        problems = self._validate(coverage, ["subr/delta.py"])
         self.assertEqual(problems, [])
 
 

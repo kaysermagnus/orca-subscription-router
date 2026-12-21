@@ -618,9 +618,12 @@ def write_instructions(path, brief, artifact_target, role, read_only,
             "  files: every file you actually reviewed (paths relative to the checkout)",
             "  excluded: any file you did not or could not review, with the reason",
             "  limitations: everything this review does not cover",
-            "Zero findings with an empty file selection, or with production files of",
-            "the review scope excluded, is not clean coverage: the coordinator rejects",
-            "such evidence and the review does not count as approval.",
+            "The coverage contract, exactly: zero findings with an empty file selection",
+            "is not clean coverage; every production file of the review scope must appear",
+            "in files (excluding one voids coverage whatever the reason); every other",
+            "in-scope file must be accounted — reviewed in files, or excluded with a",
+            "non-empty reason. The coordinator rejects insufficient coverage and the",
+            "review does not count as approval.",
         ]
     lines += [
         "",
@@ -862,6 +865,13 @@ def dispatch(db, task, checkout, inventory, pol, launcher, root=None, now=None,
             "chain_carried_files": conservation["decision"]["chain_carried_files"],
             "target_override": conservation["decision"]["target_override"],
             "matrix_target": conservation["matrix_target"],
+            # the audit surface: conservation exists to make review spend
+            # accountable, and the decision's operative details must be
+            # inspectable — what changed, what obligations carried forward,
+            # and which records the chain relied on
+            "delta_kinds": conservation["decision"].get("delta_kinds") or {},
+            "open_findings": conservation["decision"].get("open_findings") or [],
+            "contributing_coverage_ids": conservation["decision"].get("contributing_coverage_ids") or [],
         }
 
     # Record the attempt BEFORE launching: a lost receipt never means lost state.
@@ -1349,8 +1359,13 @@ def review_conservation_decision(db, task, checkout, pol):
     target = P.MATRIX.get(level, P.MATRIX["medium"])["review"]
     if target == "checks":
         return None
-    diff_text = contexts.checkout_diff(checkout)
+    # checkpoint BEFORE the diff: a mutation between fingerprint and diff
+    # computation must be visible as a fingerprint mismatch at dispatch's
+    # single-snapshot comparison, not silently bound as a stale diff under a
+    # fresh fingerprint. compute_revision then hashes exactly the paths the
+    # diff binds, in the same tree state.
     checkpoint = contexts.checkpoint(checkout)
+    diff_text = contexts.checkout_diff(checkout)
     revision = reviewcons.compute_revision(diff_text, checkout)
     records = TS.review_coverage_for_task(db, task["id"])
     config = (pol.get("capacity") or {}).get("review_conservation") or {}
@@ -2728,11 +2743,16 @@ def _resume_impl(db, task, checkout, inventory, pol, launcher, root=None, now=No
                             "SELECT family FROM capacity_admissions WHERE attempt_id=? "
                             "AND status='final' ORDER BY version DESC LIMIT 1",
                             (row["id"],)).fetchone()
+                        family = admission_row["family"] if admission_row else None
+                        if family is None:
+                            # non-metered agents never carry admissions; the
+                            # pinned model evidence is the family binding
+                            pin = attempt_meta.get("model_pin") or {}
+                            family = pin.get("family") if isinstance(pin, dict) else None
                         coverage_record = reviewcons.coverage_record_for_close(
                             artifact, attempt_meta, scope_ev, now,
                             task_id=task_id, attempt_id=row["id"], agent=row["agent"],
-                            model=row["model"],
-                            family=admission_row["family"] if admission_row else None)
+                            model=row["model"], family=family)
                     elif artifact.get("status") == "success":
                         coverage_failure = cov_problems
                     else:
@@ -2756,8 +2776,16 @@ def _resume_impl(db, task, checkout, inventory, pol, launcher, root=None, now=No
                 # count, so transient worker glitches separated by real progress
                 # never compound into a wedge; only a reviewer persistently
                 # failing the coverage contract escalates
+                # only rounds where a worker actually produced review evidence
+                # count or reset the streak: pre-launch terminal statuses never
+                # carried a reviewer, and letting capacity-superseded rows reset
+                # the count would wedge the cap at 1 forever while burning
+                # frontier quota on every redispatch
                 streak_rows = db.execute(
                     "SELECT status FROM attempts WHERE task_id=? AND role='review' "
+                    "AND status NOT IN ('capacity-superseded', 'capacity-deferred', "
+                    "'capacity-approval-pending', 'dispatch-superseded', 'pin-unverified', "
+                    "'pin-mismatch', 'launch-failed', 'launch-unsupported') "
                     "ORDER BY started_ts DESC, rowid DESC", (task_id,)).fetchall()
                 insufficient_count = 0
                 for status_row in streak_rows:

@@ -133,79 +133,94 @@ def split_diff_sections(diff_text):
 
     The coordinator diff carries git-generated sections (``diff --git a/X b/Y``)
     and normalized untracked-file sections (``diff --git a/dev/null b/Y``).
-    Unparseable section headers are keyed by their raw text so no content is
-    silently lost; such keys never match real paths and therefore never count
-    as bound coverage.
+    Sections are collected as a list and keyed only after each section's own
+    metadata is parsed: merging on the provisional header token can collapse
+    two different files into one entry and silently drop content. Unparseable
+    section headers are keyed by their raw text so no content is silently
+    lost; such keys never match real paths and therefore never count as bound
+    coverage.
     """
-    sections = {}
-    current_lines = []
-    current_key = None
-
-    def flush():
-        nonlocal current_lines, current_key
-        if current_key is not None and current_lines:
-            text = "".join(current_lines)
-            if current_key in sections:
-                # duplicate section headers: concatenate rather than overwrite
-                # so no reviewed content is silently dropped
-                sections[current_key] += "\n" + text
-            else:
-                sections[current_key] = text
-        current_lines = []
-        current_key = None
+    raw_sections = []
+    current_lines = None
 
     header_re = re.compile(
         r'^diff --git ("(?:[^"\\]|\\.)*?"|"[^"]*"|\S+) ("(?:[^"\\]|\\.)*?"|"[^"]*"|\S+)')
     for line in diff_text.splitlines(keepends=True):
         if line.startswith("diff --git "):
-            flush()
-            # the key is provisional until flush: the section's own +++/---
-            # file headers carry the post-image path as the rest of the line
-            # and cannot truncate on ASCII spaces the way this token parse
-            # does (git emits spaced paths unquoted in diff --git headers)
-            match = header_re.match(line.rstrip("\n"))
-            b_token = match.group(2) if match else None
-            if b_token is None:
-                current_key = "(unparseable:" + line.strip()[:60] + ")"
-            elif b_token.startswith('"'):
-                unquoted = _unquote_git_path(b_token)
-                current_key = unquoted[2:] if unquoted.startswith("b/") else unquoted
-            else:
-                current_key = _unquote_git_path(b_token[2:]) if b_token.startswith("b/") \
-                    else "(unparseable:" + line.strip()[:60] + ")"
+            if current_lines is not None:
+                raw_sections.append("".join(current_lines))
             current_lines = [line]
-        elif current_key is not None:
+        elif current_lines is not None:
             current_lines.append(line)
         # content before the first section header carries no binding and is dropped
-    flush()
+    if current_lines is not None:
+        raw_sections.append("".join(current_lines))
 
-    def finalize_key(text, fallback):
-        plus = minus = None
-        for textline in text.splitlines()[:14]:
-            if textline.startswith("+++ "):
-                plus = textline[4:].rstrip("\t").strip()
-            elif textline.startswith("--- "):
-                minus = textline[4:].rstrip("\t").strip()
-        chosen = None
-        for candidate in (plus, minus):
-            if candidate and candidate != "/dev/null":
-                chosen = candidate
-                break
-        if chosen is None:
-            return fallback
-        unquoted = _unquote_git_path(chosen) if chosen.startswith('"') else chosen
+    def _clean_path_token(raw):
+        """The path payload of a +++/---/rename line: strip the trailing newline
+        and exactly one trailing tab delimiter git appends as an end-of-name
+        marker. Never whitespace-strip: trailing spaces are legal filename
+        bytes and stripping them corrupts the binding."""
+        text = raw.rstrip("\n")
+        if text.endswith("\t"):
+            text = text[:-1]
+        return text
+
+    def _strip_prefix(token):
+        unquoted = _unquote_git_path(token) if token.startswith('"') else token
         if unquoted.startswith("b/") or unquoted.startswith("a/"):
             return unquoted[2:]
-        return unquoted or fallback
+        return unquoted
 
-    finalized = {}
-    for key, text in sections.items():
-        better = finalize_key(text, key)
-        if better in finalized:
-            finalized[better] += "\n" + text
+    def key_section(text, provisional):
+        # the section's own file headers are authoritative: they carry the
+        # path as the rest of the line and cannot truncate on ASCII spaces
+        # the way the diff --git token parse does. The scan stops at the
+        # first hunk header — added or deleted hunk lines can themselves
+        # start with '+++ ' or '--- ' and must never overwrite the key.
+        plus = minus = rename_to = copy_to = None
+        for textline in text.splitlines()[:20]:
+            if textline.startswith("@@ "):
+                break
+            if textline.startswith("+++ "):
+                plus = _clean_path_token(textline[4:])
+            elif textline.startswith("--- "):
+                minus = _clean_path_token(textline[4:])
+            elif textline.startswith("rename to "):
+                rename_to = _clean_path_token(textline[len("rename to "):])
+            elif textline.startswith("copy to "):
+                copy_to = _clean_path_token(textline[len("copy to "):])
+        for candidate in (plus, minus):
+            if candidate and candidate != "/dev/null":
+                return _strip_prefix(candidate)
+        # headerless sections (pure renames/copies, mode-only changes, binary
+        # content) carry no +++/--- lines; the rename/copy metadata is the
+        # exact post-image path
+        for candidate in (rename_to, copy_to):
+            if candidate:
+                return _strip_prefix(candidate)
+        return provisional
+
+    sections = {}
+    for text in raw_sections:
+        first_line = text.splitlines()[0] if text.splitlines() else ""
+        match = header_re.match(first_line)
+        b_token = match.group(2) if match else None
+        if b_token is not None and b_token.startswith('"'):
+            unquoted = _unquote_git_path(b_token)
+            provisional = unquoted[2:] if unquoted.startswith("b/") else unquoted
+        elif b_token is not None and b_token.startswith("b/") and " " not in b_token:
+            provisional = _unquote_git_path(b_token[2:])
         else:
-            finalized[better] = text
-    return finalized
+            provisional = "(unparseable:" + first_line.strip()[:60] + ")"
+        key = key_section(text, provisional)
+        if key in sections:
+            # identical final keys: concatenate rather than overwrite so no
+            # reviewed content is silently dropped
+            sections[key] += "\n" + text
+        else:
+            sections[key] = text
+    return sections
 
 
 def _hash_file(checkout, relpath):
@@ -318,7 +333,7 @@ def file_content_key(entry):
         return None
     if "sha256" in entry:
         key = "sha256:" + entry["sha256"]
-        if isinstance(entry.get("mode"), int):
+        if isinstance(entry.get("mode"), int) and not isinstance(entry.get("mode"), bool):
             key += "+mode:" + format(entry["mode"], "o")
         return key
     if isinstance(entry.get("state"), str):
@@ -357,6 +372,12 @@ def record_tier_satisfies(rec, required_target):
     coverage = rec.get("coverage") if isinstance(rec.get("coverage"), dict) else {}
     bound = coverage.get("matrix_target")
     if not isinstance(bound, str) or not bound:
+        return False
+    if required_target == "frontier-independent" and bound != "frontier-independent":
+        # independence is conjunctive with tier: a review dispatched under the
+        # plain frontier target may share the planner's family, and tier rank
+        # says nothing about it. Only evidence produced under the independent
+        # target itself satisfies the independent requirement.
         return False
     try:
         return TIER_RANK.get(tier_of_target(bound), 0) >= TIER_RANK[tier_of_target(required_target)]
@@ -437,13 +458,17 @@ def classify_review_scope(level_review_target, records, current_revision,
     usable.sort(key=lambda r: r.get("created_ts") or 0)
     base = usable[-1]
     decision["base_coverage_id"] = base.get("id")
+    decision["contributing_coverage_ids"] = [r.get("id") for r in usable if r.get("id")]
 
     # open blocking findings the next review must verify resolved; carrying
     # them is what prevents scope reduction from weakening blocking rules
     open_findings = []
     for rec in usable:
         for finding in rec.get("blocking_findings") or []:
-            if is_blocking_finding(finding) and isinstance(finding, dict) and finding.get("summary"):
+            # records store only blocking findings by construction — trusting
+            # the record's own judgment is the design, and re-filtering would
+            # silently drop obligations whose markers aged or vary in shape
+            if isinstance(finding, dict) and finding.get("summary"):
                 open_findings.append({
                     "summary": str(finding["summary"])[:300],
                     "path": finding.get("path"),
@@ -469,8 +494,17 @@ def classify_review_scope(level_review_target, records, current_revision,
 
     production_delta = [e for e in delta if classify_path(e["path"]) == "production"]
     other_delta = [e for e in delta if classify_path(e["path"]) != "production"]
-    finding_paths = sorted({f["path"] for f in open_findings if f.get("path")})
+    finding_paths = sorted({normalize_manifest_path(f["path"]) for f in open_findings
+                            if isinstance(f.get("path"), str) and f["path"].strip()})
     has_unbound_findings = any(not f.get("path") for f in open_findings)
+    if has_unbound_findings:
+        # a blocking finding that cannot bind to a file means the resolution
+        # verification target is unknown — narrowing scope would mark production
+        # files chain-carried precisely when the chain cannot prove they are
+        # clean. Full review is the only honest scope.
+        decision["rationale"] = ("unbound blocking finding in the chain: resolution "
+                                 "verification target unknown, full review required")
+        return decision
     production_finding_paths = sorted(p for p in finding_paths
                                       if classify_path(p) == "production")
     # a file whose review raised an unresolved blocking finding is coverage
@@ -589,32 +623,6 @@ def reviewed_paths(coverage):
     return [normalize_manifest_path(f) for f in coverage.get("files") or []]
 
 
-def clean_coverage_problems(coverage, scope_files):
-    """Whether zero-findings evidence may count as clean coverage.
-
-    Zero comments with an empty selection, or with production files of the
-    assigned scope excluded, are not clean coverage — the evidence must not be
-    accepted as approval. Returns a list of problems; empty means clean.
-    """
-    problems = coverage_problems(coverage)
-    if problems:
-        return problems
-    reviewed = reviewed_paths(coverage)
-    if not reviewed:
-        problems.append("empty file selection is not coverage")
-        return problems
-    excluded = set(excluded_paths(coverage))
-    scope_excluded = [p for p in (scope_files or [])
-                      if classify_path(p) == "production"
-                      and normalize_manifest_path(p) in excluded]
-    if scope_excluded:
-        problems.append("production files of the review scope excluded: "
-                        + ", ".join(sorted(scope_excluded)[:5]))
-    return problems
-
-
-# --- scoped diff presentation ----------------------------------------------------
-
 def scope_review_diff(decision, diff_text):
     """The diff evidence for a reduced-scope review: an explicit scope statement
     followed by exactly the delta sections under review. Full scope returns the
@@ -655,10 +663,12 @@ def scope_review_diff(decision, diff_text):
         for finding in findings[:20]:
             where = (" [%s]" % finding["path"]) if finding.get("path") else ""
             lines.append("  - %s%s" % (finding.get("summary"), where))
-    if decision.get("base_coverage_id"):
+    contributing = decision.get("contributing_coverage_ids") or []
+    if decision.get("base_coverage_id") or contributing:
         lines.append("")
-        lines.append("Prior exact review evidence this scope relies on: coverage record "
-                     + str(decision["base_coverage_id"]))
+        ids = contributing or [decision.get("base_coverage_id")]
+        lines.append("Prior exact review evidence this scope relies on: coverage records "
+                     + ", ".join(str(x) for x in ids if x))
     lines.append("")
     lines.append("In your result artifact's coverage object, list exactly the files you "
                  "reviewed in 'files', any files you could not review in 'excluded' with "
@@ -681,21 +691,24 @@ def scope_review_diff(decision, diff_text):
 def validate_review_coverage(artifact, scope_files):
     """Validate a review artifact's coverage manifest against the review scope.
 
-    Returns (ok, problems). The spec floor (6.3), hardened:
+    Returns (ok, problems). The spec floor (6.3) with exact accounting
+    semantics:
 
     - the manifest must be machine-readable in shape (coverage_problems)
     - a zero-finding review with an empty file selection over a non-empty
-      scope is not clean coverage
-    - for a CLEAN review (no blocking findings) every in-scope production
-      file must appear in the reviewed-files list: production files neither
-      reviewed nor excluded are rubber-stamped, not covered
-    - in-scope production files the reviewer excluded void coverage
+      scope is not clean coverage — whatever the file types involved
+    - every in-scope PRODUCTION file must appear in the reviewed-files
+      list, and production exclusions void coverage whatever the rationale
+      (spec 6.3 verbatim)
+    - every other in-scope file must be ACCOUNTED — reviewed, or excluded
+      with a non-empty rationale. Silence is rubber-stamping by omission;
+      a rationale-less exclusion is indistinguishable from silence
     - path comparison is normalized on both sides; equivalent spellings
       cannot smuggle an exclusion past the intersection
 
     Reviews carrying blocking findings evidence engagement — the correction
-    loop continues regardless — so the completeness and empty-selection floors
-    apply only to clean reviews. Exclusion violations always void coverage.
+    loop continues regardless — so the completeness floors apply only to
+    clean reviews. Production-exclusion violations always void coverage.
     """
     problems = []
     coverage = artifact.get("coverage") if isinstance(artifact, dict) else None
@@ -710,45 +723,61 @@ def validate_review_coverage(artifact, scope_files):
         if isinstance(raw_files, list) else []
     files = sorted(f for f in files if f)
     excluded_paths = set()
+    excluded_with_reason = set()
     raw_excluded = coverage.get("excluded")
     if isinstance(raw_excluded, list):
         for entry in raw_excluded:
+            reason = None
             if isinstance(entry, dict) and isinstance(entry.get("path"), str):
                 normalized = normalize_manifest_path(entry["path"])
+                if isinstance(entry.get("reason"), str) and entry["reason"].strip():
+                    reason = entry["reason"]
             elif isinstance(entry, str):
                 normalized = normalize_manifest_path(entry)
             else:
                 continue
             if normalized:
                 excluded_paths.add(normalized)
+                if reason:
+                    excluded_with_reason.add(normalized)
 
     blocking = [f for f in (artifact.get("findings") or [])
                 if is_blocking_finding(f)]
     scope_normalized = sorted({normalize_manifest_path(p) for p in (scope_files or [])
                                if isinstance(p, str) and p.strip()})
-    # every in-scope file requires coverage — production or not. a tests-only
-    # delta round whose scope is entirely test files must still evidence that
-    # the reviewer read them; otherwise the reduction machinery rubber-stamps
-    # exactly the reviews it exists to make cheaper. exclusion with rationale
-    # stays the explicit escape valve for genuinely mechanical files.
-    in_scope_production = sorted(p for p in scope_normalized
-                                 if classify_path(p) == "production")
-    in_scope_required = sorted(scope_normalized)
+    in_scope = sorted(p for p in scope_normalized if p)
+    in_scope_production = sorted(p for p in in_scope if classify_path(p) == "production")
     if not blocking:
-        if not files and in_scope_required:
+        if not files and in_scope:
             # the floor bites only when there was something to review: an empty
             # scope (no diff at dispatch) makes coverage vacuously exact, while
             # a non-empty scope rubber-stamped without reading anything is the
-            # evidence the spec rejects
+            # evidence the spec rejects — whatever the file types involved
             problems.append("zero-finding review with an empty file selection")
         else:
-            missing = sorted(set(in_scope_required) - set(files))
-            if missing:
-                problems.append("in-scope files absent from reviewed files: "
-                                + ", ".join(missing[:10]))
-    voided = sorted(set(in_scope_required) & excluded_paths)
+            missing_production = sorted(set(in_scope_production) - set(files))
+            if missing_production:
+                problems.append("in-scope production files absent from reviewed files: "
+                                + ", ".join(missing_production[:10]))
+            # non-production accounting: silence is rubber-stamping by omission
+            unaccounted = sorted(p for p in in_scope
+                                 if p not in in_scope_production
+                                 and p not in files and p not in excluded_paths)
+            if unaccounted:
+                problems.append("in-scope files neither reviewed nor excluded: "
+                                + ", ".join(unaccounted[:10]))
+            # non-production exclusions require a rationale; one without is
+            # indistinguishable from silence
+            vacuous = sorted(p for p in in_scope
+                             if p not in in_scope_production
+                             and p in excluded_paths and p not in excluded_with_reason)
+            if vacuous:
+                problems.append("in-scope files excluded without a rationale: "
+                                + ", ".join(vacuous[:10]))
+    # production exclusions void coverage whatever the rationale — spec 6.3
+    voided = sorted(set(in_scope_production) & excluded_paths)
     if voided:
-        problems.append("in-scope files excluded from review: "
+        problems.append("in-scope production files excluded from review: "
                         + ", ".join(voided[:10]))
     return (not problems, problems)
 
