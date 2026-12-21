@@ -23,5 +23,5 @@
 
 ## 5. Release checks
 
-- [ ] 5.1 Document memory scopes, retention configuration and Hindsight setup in the router skill.
-- [ ] 5.2 Run the full test suite and strict OpenSpec validation. Verify execution with memory disabled matches the pre-memory behavior exactly.
+- [x] 5.1 Document memory scopes, retention configuration and Hindsight setup in the router skill.
+- [x] 5.2 Run the full test suite and strict OpenSpec validation. Verify execution with memory disabled matches the pre-memory behavior exactly.
