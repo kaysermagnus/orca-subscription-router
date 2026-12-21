@@ -2643,44 +2643,70 @@ class TestCapacityFailover(ExecCase):
         self.assertEqual(len(self.launched), 1)
 
     def test_failover_replacement_respects_family_independence(self):
-        """Failover never weakens review/planner family independence."""
-        tid, inv, row, evidence = self.start_agy_multi()
-        task = self.drive_to_implement_multi(tid, inv)
-        # implement success -> validation-free checks -> review dispatch
-        self.artifact(task, "implement")
-        self.resume(tid, inv, terminal_probe=probe_state("running"))
+        """Failover never weakens review/planner family independence: the
+        replacement dispatch shares capacity_candidates with every dispatch,
+        so the independence exclusion cannot be bypassed. This test exercises
+        the mechanism directly at critical level, where independence is
+        actually required (at medium level it is deliberately off)."""
+        inv = [frontier("antigravity", "gemini-4-neon", "google", 0.9, ctx=1000000),
+               frontier("antigravity", "claude-opus-5-5", "anthropic", 0.9)]
+        tid, action, detail = EX.run_task(self.db, "migrate the payment authentication system",
+                                          self.checkout, inv, self.pol, self.launcher,
+                                          allow_supervised_read_only=True, **capacity_kwargs())
         task = TS.get_task(self.db, tid)
-        for _ in range(4):
-            if task["phase"] == "review" and task["state"] == "reviewing":
-                break
-            attempt = self.attempt_row(tid)
-            if attempt["status"] == "dispatched":
-                self.artifact(task, task["phase"] if task["phase"] in ("checks", "correct") else task["phase"])
-            self.resume(tid, inv, terminal_probe=probe_state("running"))
-            task = TS.get_task(self.db, tid)
-        self.assertEqual(task["phase"], "review")
-        review_row = self.attempt_row(tid)
-        self.assertEqual(review_row["role"], "review")
-        planner = self.db.execute(
-            "SELECT model, agent FROM attempts WHERE task_id=? AND role='plan'",
-            (tid,)).fetchone()
-        review_evidence = json.loads(review_row["evidence"])
-        # exhaust the review worker: the replacement must not join the planner family
-        self.exhaust_stream(review_row, review_evidence)
-        action, detail = self.resume(tid, inv, terminal_probe=probe_state("running"))
-        self.assertEqual(action, "capacity-exhausted", detail)
-        action, detail = self.resume(tid, inv, terminal_probe=probe_state("running"))
-        # with only gemini+claude in inventory both sharing the anthropic/google
-        # split, either an independent replacement dispatches or the task defers —
-        # but it must never dispatch a worker of the planner's family
-        if action == "dispatched":
-            planner_family_entry = next(
-                (m for m in inv if m["model"] == planner["model"]), None)
-            replacement = self.launched[-1]
-            replacement_entry = next(
-                (m for m in inv if m["model"] == replacement["model"]), None)
-            if planner_family_entry is not None and replacement_entry is not None:
-                self.assertNotEqual(planner_family_entry["family"], replacement_entry["family"])
+        # critical classification is the premise that makes independence real;
+        # without it this test would be vacuous
+        from subr import plan as planmod
+        _, _, level, _, _ = planmod.classify(task["request"])
+        self.assertEqual(level, "critical")
+        self.assertTrue(EX.independent_review_required(task))
+        # record a planner attempt on the google family in durable evidence
+        self.db.execute("""INSERT INTO attempts
+            (id, task_id, phase, role, agent, model, started_ts, status, evidence)
+            VALUES ('att-plan-google', ?, 'plan', 'plan', 'antigravity',
+                    'gemini-4-neon', 1.0, 'finalized', '{}')""", (tid,))
+        self.db.execute("""INSERT INTO capacity_admissions
+            (id, lineage_id, version, task_id, attempt_id, role, agent, model, family,
+             integration, quota_group, windows, probe_ts, cost_estimate, alternatives,
+             blockers, instruction_fingerprint, status, created_ts)
+            VALUES ('adm-plan', 'adl-plan', 1, ?, 'att-plan-google', 'plan', 'antigravity',
+                    'gemini-4-neon', 'google', 'antigravity', 'Gemini Models', '{}', 1.0,
+                    '{}', '[]', '[]', 'fp-plan', 'final', 1.0)""", (tid,))
+        self.db.commit()
+        assignment = {"agent": "antigravity", "model": "claude-opus-5-5", "allocation": "frontier"}
+        candidates = EX.capacity_candidates(self.db, task, "review", assignment, inv, self.pol)
+        self.assertTrue(candidates)
+        families = {next(m2["family"] for m2 in inv if m2["model"] == c["model"]) for c in candidates}
+        self.assertNotIn("google", families)
+        self.assertIn("anthropic", families)
+
+    def test_defer_capacity_transition_conflict_still_closes_attempt(self):
+        """F9: a concurrent task transition conflicting with the deferral must
+        not leave the never-launched attempt 'dispatched' without a receipt —
+        that would wedge every later resume in recover_ambiguous_launch."""
+        tid, inv, row, evidence = self.start_agy_multi()
+        self.close_first_exhaustion(tid, inv, row, evidence)
+        # the failover is admitted; at the replacement dispatch, force the
+        # defer-time task transition to conflict exactly once
+        original_transition = TS.transition
+        state = {"raised": False}
+        def conflicting_transition(db, task_id, expected_version, actor, kind, data=None, **fields):
+            if kind == "capacity-deferred" and not state["raised"]:
+                state["raised"] = True
+                raise TS.TransitionError("simulated concurrent transition")
+            return original_transition(db, task_id, expected_version, actor, kind, data, **fields)
+        # make admission impossible so dispatch takes the defer path: exhaust
+        # every window in the probe
+        import unittest.mock as mock
+        no_capacity = fake_capacity_probe(groups={"Gemini Models": 0.0,
+                                                  "Claude and GPT models": 0.0})
+        with mock.patch.object(TS, "transition", conflicting_transition):
+            with self.assertRaises(TS.TransitionError):
+                self.resume(tid, inv, terminal_probe=probe_state("running"),
+                            capacity_probe=no_capacity)
+        attempt = self.attempt_row(tid)
+        self.assertNotEqual(attempt["status"], "dispatched")
+        self.assertIsNotNone(attempt["ended_ts"])
 
     def test_abandonment_marks_lineage_without_releasing_reservations(self):
         """Spec 4.5/11: task abandonment ends dispatch without releasing active
@@ -2749,7 +2775,9 @@ class TestCapacityFailover(ExecCase):
         self.assertIsNotNone(surface)
         self.assertEqual(surface["kind"], "capacity-deferred")
         self.assertEqual(surface["failover_decision"], "defer")
-        self.assertEqual(surface["failover_replacements_used"], 1)
+        # two workers closed capacity-exhausted in this phase: the closures
+        # metric counts quota-consuming dead workers, not admitted replacements
+        self.assertEqual(surface["failover_closures_used"], 2)
         self.assertEqual(surface["failover_count_bound"], 1)
         self.assertEqual(surface["quota_group"], "Claude and GPT models")
         self.assertTrue(surface["exhaustion_observations"])
@@ -2833,7 +2861,36 @@ class TestCapacityFailover(ExecCase):
         self.assertEqual(len(self.launched), 1)
 
     def test_failover_lineage_unique_per_exhausted_attempt(self):
-        rows_check = self.db.execute(
-            "SELECT COUNT(*) c FROM failover_lineage").fetchone()["c"]
-        self.assertEqual(rows_check, 0)
+        """each exhaustion in a chain produces exactly one lineage row keyed to
+        its own exhausted attempt — the audit trail never merges or repeats"""
+        pol = P.load_policy({"orchestration": {"capacity": {"failover_count": 2}}})
+        inv = [frontier("antigravity", "gemini-4-neon", "google", 0.9, ctx=1000000),
+               frontier("antigravity", "claude-opus-5-5", "anthropic", 0.9)]
+        tid, action, detail = EX.run_task(self.db, "implement a small feature", self.checkout,
+                                          inv, pol, self.launcher,
+                                          allow_supervised_read_only=True, **capacity_kwargs())
+        self.assertEqual(action, "dispatched", detail)
+        exhausted_ids = []
+        for _ in range(2):
+            row = self.db.execute(
+                "SELECT id, evidence FROM attempts WHERE task_id=? ORDER BY started_ts DESC LIMIT 1",
+                (tid,)).fetchone()
+            evidence = json.loads(row["evidence"])
+            self.exhaust_stream(row, evidence)
+            task = TS.get_task(self.db, tid)
+            action, detail = EX.resume(self.db, task, self.checkout, inv, pol, self.launcher,
+                                       allow_supervised_read_only=True,
+                                       terminal_probe=probe_state("running"), **capacity_kwargs())
+            self.assertEqual(action, "capacity-exhausted", detail)
+            exhausted_ids.append(row["id"])
+            # let the failover replacement dispatch
+            task = TS.get_task(self.db, tid)
+            action, detail = EX.resume(self.db, task, self.checkout, inv, pol, self.launcher,
+                                       allow_supervised_read_only=True,
+                                       terminal_probe=probe_state("running"), **capacity_kwargs())
+        rows = self.lineage_rows(tid)
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(sorted(r["exhausted_attempt_id"] for r in rows), sorted(exhausted_ids))
+        self.assertEqual(len({r["exhausted_attempt_id"] for r in rows}), 2)
+        self.assertEqual([r["failover_index"] for r in rows], [1, 2])
 

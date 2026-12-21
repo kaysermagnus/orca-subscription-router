@@ -265,6 +265,7 @@ def normalize_agy_terminal(scan, process, now=None):
         "partial_usage_observed": scan.get("partial_usage_observed", False),
         "mutating_actions": scan.get("mutating_actions", []),
         "malformed_events": scan.get("malformed_events", 0),
+        "scan_error": scan.get("scan_error"),
         "conversation_id": scan.get("conversation_id"),
         "stream_log": scan.get("path"),
     }

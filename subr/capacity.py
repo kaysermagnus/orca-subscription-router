@@ -616,7 +616,16 @@ def evaluate_quarantine(db, integration, quota_group, windows, probe_ts, now=Non
                     latest_exhaustion = row
                     corroboration_ts = None
             elif kind == "human-resolution":
-                human_ts = row["observed_ts"]
+                # Only resolutions recorded against the exhaustion itself lift
+                # quarantine; reservation bookkeeping resolutions (release,
+                # supersede, dismiss) say nothing about shared-group recovery.
+                evidence = {}
+                try:
+                    evidence = json.loads(row["evidence"] or "{}")
+                except (TypeError, json.JSONDecodeError):
+                    evidence = {}
+                if evidence.get("lifts_exhaustion"):
+                    human_ts = row["observed_ts"]
             elif kind == "lift":
                 lift_ts = row["observed_ts"]
             elif kind == "recovery":
@@ -636,10 +645,8 @@ def evaluate_quarantine(db, integration, quota_group, windows, probe_ts, now=Non
         if exhaustion is None:
             continue
         obs_ts = exhaustion["observed_ts"]
-        # anything already lifted or human-resolved after the exhaustion stays clear
+        # anything already lifted or recovered after the exhaustion stays clear
         if state["lift_ts"] and state["lift_ts"] > obs_ts:
-            continue
-        if state["human_ts"] and state["human_ts"] > obs_ts:
             continue
         if state["recovery_ts"] and state["recovery_ts"] > obs_ts:
             continue
@@ -667,6 +674,9 @@ def evaluate_quarantine(db, integration, quota_group, windows, probe_ts, now=Non
                 "detail": ("reset has not passed" if now <= reset_ts else
                            "waiting for a post-reset authoritative probe showing capacity"),
             })
+            continue
+        # no reset evidence: recorded human resolution of the exhaustion lifts
+        if state["human_ts"] and state["human_ts"] > obs_ts:
             continue
         # no reset evidence: probe-observed recovery transition required
         if (probe_shows_capacity and state["corroboration_ts"]
@@ -1162,6 +1172,38 @@ def human_resolve_attempt_reservations(db, attempt_id, actor, resolution, note, 
                  row["window"], "human-resolution", now, None,
                  _canonical_json(evidence), now))
         return len(rows)
+
+    return _write_transaction(db, work)
+
+
+def record_exhaustion_human_resolution(db, integration, quota_group, windows,
+                                       actor, note, now=None):
+    """Record a human resolution of an active exhaustion quarantine.
+
+    This is the spec's recorded-human-resolution lifting path for windows
+    without reset evidence: the operator attests, with a note carrying the
+    evidence, that the shared group has genuinely recovered. Rows written here
+    are the only human-resolution observations that lift quarantine — the
+    per-attempt reservation bookkeeping resolutions never do. Windows with
+    reset evidence still require reset passage plus a post-reset probe."""
+    now = time.time() if now is None else now
+
+    def work():
+        written = []
+        for window in sorted(set(windows or [])):
+            evidence = {
+                "actor": actor, "note": note, "lifts_exhaustion": True,
+                "resolution": "exhaustion-human-resolution",
+            }
+            obs_id = "obs-human-exh-" + uuid.uuid4().hex[:16]
+            db.execute("""INSERT INTO quota_observations
+                (id, integration, quota_group, window, kind, observed_ts, reset_ts,
+                 evidence, created_ts)
+                VALUES (?,?,?,?,?,?,?,?,?)""",
+                (obs_id, integration, quota_group, window, "human-resolution",
+                 now, None, _canonical_json(evidence), now))
+            written.append(obs_id)
+        return written
 
     return _write_transaction(db, work)
 

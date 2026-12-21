@@ -1415,14 +1415,40 @@ class TestExhaustionQuarantine(CapacityCase):
 
     def test_no_reset_human_resolution_lifts(self):
         self.record_exhaustion(1000.0, reset_ts=None)
-        for window in ("5h", "weekly"):
-            CAP._insert_observation(self.db, "antigravity", "claude-gpt", window,
-                                    "human-resolution", 1050.0, None,
-                                    {"actor": "operator", "note": "provider confirmed reset"})
-        self.db.commit()
+        CAP.record_exhaustion_human_resolution(
+            self.db, "antigravity", "claude-gpt", ["5h", "weekly"],
+            "operator", "provider confirmed reset")
         lifted = CAP.evaluate_quarantine(
             self.db, "antigravity", "claude-gpt", self.probe_windows(0.0), 1100.0, now=1100.0)
         self.assertIsNone(lifted)
+
+    def test_reservation_resolution_never_lifts_exhaustion_quarantine(self):
+        # F2 regression: supersede-consumption/dismiss-inconsistent bookkeeping
+        # rows from human_resolve_attempt_reservations must not lift quarantine
+        self.record_exhaustion(1000.0, reset_ts=None)
+        for window in ("5h", "weekly"):
+            CAP._insert_observation(self.db, "antigravity", "claude-gpt", window,
+                                    "human-resolution", 1050.0, None,
+                                    {"actor": "operator", "note": "bookkeeping",
+                                     "resolution": "supersede-consumption",
+                                     "reservation_id": "res-x", "attempt_id": "att-x"})
+        self.db.commit()
+        blocked = CAP.evaluate_quarantine(
+            self.db, "antigravity", "claude-gpt", self.probe_windows(0.0), 1100.0, now=1100.0)
+        self.assertIsNotNone(blocked)
+
+    def test_human_resolution_does_not_lift_window_with_reset_evidence(self):
+        # spec: with reset evidence, lifting requires reset passage plus a
+        # post-reset authoritative probe — human resolution is only the
+        # no-reset lifting path
+        future = 2000.0
+        self.record_exhaustion(1000.0, reset_ts={"5h": future, "weekly": future})
+        CAP.record_exhaustion_human_resolution(
+            self.db, "antigravity", "claude-gpt", ["5h", "weekly"],
+            "operator", "provider confirmed capacity restored")
+        blocked = CAP.evaluate_quarantine(
+            self.db, "antigravity", "claude-gpt", self.probe_windows(0.9), 1100.0, now=1100.0)
+        self.assertIsNotNone(blocked)
 
     def test_human_resolution_predating_exhaustion_cannot_lift(self):
         # lifting evidence must post-date the exhaustion observation
@@ -1522,13 +1548,18 @@ class TestExhaustionQuarantine(CapacityCase):
             "weights": {"input_token": 1.0, "output_token": 1.0},
         }
         windows = self.probe_windows(0.9)
-        # the group's admission evaluation is model-independent: claude-opus
-        # and gpt-5.5 bind to the same group and share its quarantine
-        for binding_group in ("claude-gpt", "claude-gpt"):
-            fit = CAP.evaluate_capacity_fit(
-                self.db, "antigravity", binding_group, windows, cost, 1100.0, now=1100.0)
-            self.assertTrue(any("quarantined" in b for b in fit["blockers"]),
-                            f"group {binding_group} must be excluded for every bound model")
+        # exclusion is group-scoped by design: any model binding to the
+        # quarantined group — claude-opus, gpt-5.5, whatever the catalog
+        # carries — evaluates against the same group key and is blocked.
+        # both recorded windows must appear in the blockers, proving the
+        # quarantine is the group's and not one window's accident
+        fit = CAP.evaluate_capacity_fit(
+            self.db, "antigravity", "claude-gpt", windows, cost, 1100.0, now=1100.0)
+        quarantine_blockers = [b for b in fit["blockers"] if "quarantined" in b]
+        self.assertTrue(quarantine_blockers, "quarantined group must block admission")
+        blocked_text = " ".join(quarantine_blockers)
+        self.assertIn("5h", blocked_text)
+        self.assertIn("weekly", blocked_text)
         # a genuinely separate group remains clear
         fit = CAP.evaluate_capacity_fit(
             self.db, "antigravity", "gemini", windows, cost, 1100.0, now=1100.0)

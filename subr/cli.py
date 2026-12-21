@@ -17,6 +17,7 @@ import subprocess
 import sys
 import time
 
+from . import capacity as capmod
 from . import execute as execmod
 from . import integrations
 from . import inventory as invmod
@@ -283,10 +284,10 @@ def cmd_tasks(args):
             out["capacity"] = summary
         print(json.dumps(out, indent=1, default=str))
         return 0
-    if not rows:
+    if rows:
+        print(f"{'id':<14} {'state':<13} {'phase':<13} {'owner':<12} request")
+    else:
         print("no active tasks")
-        return 0
-    print(f"{'id':<14} {'state':<13} {'phase':<13} {'owner':<12} request")
     for t in rows:
         print(f"{t['id']:<14} {t['state']:<13} {(t['phase'] or '-'):<13} "
               f"{(t['owner'] or '-'):<12} {t['request'][:60]}")
@@ -295,8 +296,8 @@ def cmd_tasks(args):
             parts = []
             if cap.get("quota_group"):
                 parts.append(f"group={cap['quota_group']}")
-            if cap.get("failover_replacements_used") is not None:
-                parts.append(f"failover={cap['failover_replacements_used']}"
+            if cap.get("failover_closures_used") is not None:
+                parts.append(f"failover-closures={cap['failover_closures_used']}"
                              f"/{cap.get('failover_count_bound')}")
             if cap.get("reset_evidence"):
                 parts.append(f"reset={cap['reset_evidence'][:60]}")
@@ -347,12 +348,10 @@ def _task_action(args, verb):
                 taskstore.approve_plan(db, args.id)
                 print(f"{args.id}: plan revision approved")
         elif verb == "abandon":
-            with taskstore.write_transaction(db):
-                taskstore.abandon(db, args.id, reason=args.reason)
-                # open failover chain links become visibly abandoned; abandonment
-                # never releases active or ambiguous reservations and never
-                # refunds the bounded failover count
-                execmod.abandon_open_failover_lineage(db, args.id)
+            # failover chain links are ended inside taskstore.abandon itself;
+            # abandonment never releases active or ambiguous reservations and
+            # never refunds the bounded failover count
+            taskstore.abandon(db, args.id, reason=args.reason)
             print(f"{args.id}: abandoned; ownership released")
         elif verb == "answer":
             taskstore.answer(db, args.id, args.text)
@@ -525,6 +524,28 @@ def cmd_limit(args):
     return 2
 
 
+def cmd_resolve_exhaustion(args):
+    db = _open_store()
+    if db is None:
+        return 1
+    if not args.note:
+        print("error: --note carrying the resolution evidence is required; a recorded "
+              "human resolution without evidence is not a lifting path", file=sys.stderr)
+        return 2
+    windows = [w.strip() for w in (args.windows or "").split(",") if w.strip()]
+    if not windows:
+        print("error: at least one --windows entry is required (comma-separated)",
+              file=sys.stderr)
+        return 2
+    written = capmod.record_exhaustion_human_resolution(
+        db, args.integration, args.group, windows,
+        actor=args.actor or "operator", note=args.note)
+    print(f"recorded human exhaustion resolution for {args.integration}/{args.group} "
+          f"windows {','.join(windows)} ({len(written)} observations); "
+          "windows without reset evidence lift on the next admission evaluation")
+    return 0
+
+
 def cmd_models(args):
     cfg = store.load_config()
     providers.discover_devin(cfg)
@@ -680,6 +701,17 @@ def main(argv=None):
     sp.add_argument("key", nargs="?")
     sp.add_argument("tokens", nargs="?", type=int)
     sp.set_defaults(fn=cmd_limit)
+
+    sp = sub.add_parser("resolve-exhaustion",
+                        help="record a human resolution of an exhaustion quarantine (evidence required)")
+    sp.add_argument("group", help="shared quota group, e.g. 'Claude and GPT models'")
+    sp.add_argument("--integration", default="antigravity")
+    sp.add_argument("--windows", required=True,
+                    help="comma-separated window names the resolution covers (e.g. 5h,weekly)")
+    sp.add_argument("--note", required=True,
+                    help="the resolution evidence: what the operator verified and how")
+    sp.add_argument("--actor", default=None)
+    sp.set_defaults(fn=cmd_resolve_exhaustion)
 
     sp = sub.add_parser("models", help="list configured subscriptions/models/capabilities")
     sp.set_defaults(fn=cmd_models)
