@@ -48,9 +48,24 @@ class TestMigrationUpgradePath(StoreCase):
 
     def test_v2_to_current_upgrade_preserves_data(self):
         # build a v2 database: fresh schema then walk back the version marker
-        # and drop the post-v2 tables, exactly the pre-ws5 on-disk shape
-        self.db.execute("DROP TABLE IF EXISTS usage_observations")
-        self.db.execute("DROP TABLE IF EXISTS review_coverage")
+        # and drop every post-v2 table, exactly the pre-ws5 on-disk shape.
+        # dropping by exclusion rather than enumeration keeps the fixture
+        # correct when later versions add tables — an enumerated list went
+        # stale at v5 and the migration collided with the leftover tables
+        v2_tables = {"meta", "repositories", "repo_aliases", "tasks", "events",
+                     "attempts", "capacity_admissions", "capacity_reservations",
+                     "quota_observations", "failover_lineage"}
+        for row in self.db.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'").fetchall():
+            if row["name"] not in v2_tables and not row["name"].startswith("sqlite_"):
+                self.db.execute(f"DROP TABLE IF EXISTS {row['name']}")
+        # column-level evolution survives table exclusion: v5 ALTERs repo_aliases
+        # with audit columns, so the walk-back must recreate the table in its
+        # authentic v1/v2 shape. no fixture data lives in it, nothing is lost
+        self.db.execute("DROP TABLE repo_aliases")
+        self.db.execute("""CREATE TABLE repo_aliases (
+            host TEXT, common_dir TEXT, repo_id TEXT, created_ts REAL,
+            PRIMARY KEY (host, common_dir))""")
         self.db.execute("UPDATE meta SET value='2' WHERE key='schema_version'")
         self.db.commit()
         self.assertEqual(TS.schema_version(self.db), 2)
@@ -216,7 +231,8 @@ class TestIdentity(StoreCase):
                        capture_output=True)
         # clone inside another dir still has its own .git; associate explicitly
         canonical = TS.resolve_repo(self.db, origin)
-        TS.associate_clone(self.db, canonical, clone)  # before any independent resolution
+        from subr import memory as MEM
+        MEM.associate_clone(self.db, clone, canonical)  # before any independent resolution
         self.assertEqual(TS.resolve_repo(self.db, clone), canonical)
 
     def test_association_conflict_after_independent_registration(self):
@@ -228,8 +244,9 @@ class TestIdentity(StoreCase):
                        capture_output=True)
         canonical = TS.resolve_repo(self.db, origin)
         TS.resolve_repo(self.db, clone)  # clone independently registered first
-        with self.assertRaises(ValueError):
-            TS.associate_clone(self.db, canonical, clone)
+        from subr import memory as MEM
+        with self.assertRaises(MEM.MemoryError):
+            MEM.associate_clone(self.db, clone, canonical)
 
 
 

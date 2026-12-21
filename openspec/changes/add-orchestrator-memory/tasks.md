@@ -1,7 +1,7 @@
 ## 1. Scopes and schema
 
-- [ ] 1.1 Add versioned memory tables (scopes, lessons, promotions, retention config) to the coordinator database migration chain. Test upgrade from the execution-only schema.
-- [ ] 1.2 Implement workspace association, clone association and identity resolution commands. Test same-name repositories in different workspaces and shared identity across a clone and its worktree.
+- [x] 1.1 Add versioned memory tables (scopes, lessons, promotions, retention config) to the coordinator database migration chain. Test upgrade from the execution-only schema.
+- [x] 1.2 Implement workspace association, clone association and identity resolution commands. Test same-name repositories in different workspaces and shared identity across a clone and its worktree.
 
 ## 2. Consolidation and retention
 

@@ -15,7 +15,7 @@ import time
 import uuid
 from contextlib import closing
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 6
 
 ACTIVE_STATES = {"planned", "researching", "planning", "implementing", "validating",
                  "reviewing", "correcting", "diagnosing"}
@@ -283,10 +283,105 @@ def migrate_3_to_4(db):
         ON review_coverage(task_id, created_ts)""")
 
 
+def migrate_4_to_5(db):
+    """Add orchestrator memory: scope hierarchy, canonical lesson rows,
+    promotion records and configurable retention. Memory is advisory only —
+    no row here ever authorizes actions, proves completion or replaces
+    checkpoints."""
+    db.execute("""CREATE TABLE workspaces (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL UNIQUE,
+        created_ts REAL NOT NULL)""")
+    # one workspace per repository at most: membership rows are insert-only
+    # so the row itself is the recorded action (actor, rationale, timestamp)
+    db.execute("""CREATE TABLE workspace_members (
+        workspace_id TEXT NOT NULL,
+        repo_id TEXT NOT NULL UNIQUE,
+        actor TEXT,
+        rationale TEXT,
+        created_ts REAL NOT NULL,
+        PRIMARY KEY (workspace_id, repo_id),
+        FOREIGN KEY (workspace_id) REFERENCES workspaces(id),
+        FOREIGN KEY (repo_id) REFERENCES repositories(id))""")
+    db.execute("""CREATE TABLE lessons (
+        id TEXT PRIMARY KEY,
+        scope TEXT NOT NULL CHECK (scope IN ('task','repository','workspace','global')),
+        scope_key TEXT NOT NULL,
+        repo_id TEXT,
+        task_id TEXT,
+        phase TEXT,
+        revision TEXT,
+        kind TEXT NOT NULL,
+        content TEXT NOT NULL,
+        evidence_ref TEXT,
+        status TEXT NOT NULL CHECK (status IN ('candidate','active','withdrawn','superseded')),
+        supersedes TEXT CHECK (supersedes IS NULL OR supersedes != id),
+        created_ts REAL NOT NULL,
+        withdrawn_ts REAL,
+        version INTEGER NOT NULL DEFAULT 1,
+        FOREIGN KEY (repo_id) REFERENCES repositories(id),
+        FOREIGN KEY (task_id) REFERENCES tasks(id),
+        FOREIGN KEY (supersedes) REFERENCES lessons(id))""")
+    db.execute("""CREATE INDEX idx_lessons_scope
+        ON lessons(scope, scope_key, status)""")
+    db.execute("""CREATE INDEX idx_lessons_task
+        ON lessons(task_id, created_ts)""")
+    # promotion rows are the complete decision record: proposals, approvals,
+    # rejections (rejection memory — the same lesson is never re-proposed) and
+    # withdrawals all live here with actor, rationale and timestamps
+    db.execute("""CREATE TABLE promotions (
+        id TEXT PRIMARY KEY,
+        lesson_id TEXT NOT NULL,
+        from_scope TEXT NOT NULL CHECK (from_scope IN ('task','repository','workspace','global')),
+        to_scope TEXT NOT NULL CHECK (to_scope IN ('task','repository','workspace','global')),
+        status TEXT NOT NULL CHECK (status IN ('proposed','approved','rejected','withdrawn')),
+        actor TEXT,
+        rationale TEXT,
+        created_ts REAL NOT NULL,
+        decided_ts REAL,
+        FOREIGN KEY (lesson_id) REFERENCES lessons(id))""")
+    db.execute("""CREATE INDEX idx_promotions_lesson
+        ON promotions(lesson_id, created_ts)""")
+    db.execute("""CREATE TABLE retention_config (
+        scope TEXT NOT NULL,
+        artifact_type TEXT NOT NULL,
+        retention_days REAL CHECK (retention_days IS NULL OR retention_days >= 0),
+        updated_ts REAL NOT NULL,
+        PRIMARY KEY (scope, artifact_type))""")
+    # seeded defaults: transient artifacts expire 30 days after archival per
+    # the spec; the wildcard row is the fallback when no exact (scope, type)
+    # row exists. retention_days NULL means never expires.
+    db.execute("""INSERT INTO retention_config VALUES ('*', 'transient', 30, 0)""")
+
+
+
+def migrate_5_to_6(db):
+    """Clone associations are recorded actions: the spec requires every memory
+    management action to carry timestamp and rationale, but repo_aliases
+    predates the audit surface. v5 was hardened in place during pre-merge
+    review, so databases stamped v5 before the hardening batch (verified to
+    exist) lack these columns and the version short-circuit would never repair
+    them — introspect rather than assume. Positional inserts into this table
+    are broken-by-design from here: always name the columns.
+
+    Asymmetry note: the v5 CHECK constraints (promotion scopes, supersedes
+    self-reference, retention_days) exist only in databases created at the
+    final v5 shape — sqlite cannot ALTER constraints onto existing tables
+    without rebuilds, and the write paths validate regardless, so intermediate
+    databases carry the deficit harmlessly."""
+    cols = {r["name"] for r in db.execute("PRAGMA table_info(repo_aliases)").fetchall()}
+    if "actor" not in cols:
+        db.execute("ALTER TABLE repo_aliases ADD COLUMN actor TEXT")
+    if "rationale" not in cols:
+        db.execute("ALTER TABLE repo_aliases ADD COLUMN rationale TEXT")
+
+
 MIGRATIONS = {
     2: migrate_1_to_2,
     3: migrate_2_to_3,
     4: migrate_3_to_4,
+    5: migrate_4_to_5,
+    6: migrate_5_to_6,
 }
 
 
@@ -349,10 +444,14 @@ def migrate(db):
 
 def git_common_dir(path):
     """The shared git common directory for a checkout, or None outside git."""
+    if not isinstance(path, str) or "\x00" in path:
+        # embedded NUL is never a valid path — fail soft rather than leak the
+        # subprocess layer's raw ValueError to callers expecting a checkout-or-None
+        return None
     try:
         out = subprocess.run(["git", "-C", path, "rev-parse", "--git-common-dir"],
                              capture_output=True, timeout=8)
-    except (OSError, subprocess.SubprocessError):
+    except (OSError, ValueError, subprocess.SubprocessError):
         return None
     if out.returncode != 0:
         return None
@@ -367,6 +466,13 @@ def git_common_dir(path):
 def resolve_repo(db, path, register=True):
     """Repository identity for a checkout: Orca repo id or a locally registered
     UUID bound to the shared git common directory. Read-only when register=False."""
+    if not isinstance(path, str) or not path.strip() or "\x00" in path:
+        # fail closed at the store boundary too, not just in memory entry
+        # points: empty would implicitly resolve the cwd, non-strings and NUL
+        # leak raw TypeError/ValueError out of the os.path layer below
+        if register:
+            raise ValueError("path must be a non-empty string without embedded NUL bytes")
+        return None
     common = git_common_dir(path)
     host = platform.node()
     if common:
@@ -380,11 +486,19 @@ def resolve_repo(db, path, register=True):
             return row["id"]
         if not register:
             return None
-        rid = uuid.uuid4().hex[:12]
-        with db:
+        with write_transaction(db):
+            # re-check under the write lock: the outer SELECT raced any
+            # concurrent registration of this same checkout, and duplicate
+            # rows would split tasks and lessons across unstable identities —
+            # the corruption class insert-only identity exists to prevent
+            row = db.execute("SELECT id FROM repositories WHERE host=? AND common_dir=?",
+                             (host, common)).fetchone()
+            if row:
+                return row["id"]
+            rid = uuid.uuid4().hex[:12]
             db.execute("INSERT INTO repositories VALUES (?,?,?,?)",
                        (rid, host, common, time.time()))
-        return rid
+            return rid
     # outside git: key by absolute path
     key = os.path.realpath(path)
     row = db.execute("SELECT id FROM repositories WHERE host=? AND common_dir=?",
@@ -393,29 +507,16 @@ def resolve_repo(db, path, register=True):
         return row["id"]
     if not register:
         return None
-    rid = uuid.uuid4().hex[:12]
-    with db:
+    with write_transaction(db):
+        # same serialized re-check as the git branch above
+        row = db.execute("SELECT id FROM repositories WHERE host=? AND common_dir=?",
+                         (host, "path:" + key)).fetchone()
+        if row:
+            return row["id"]
+        rid = uuid.uuid4().hex[:12]
         db.execute("INSERT INTO repositories VALUES (?,?,?,?)",
                    (rid, host, "path:" + key, time.time()))
-    return rid
-
-
-def associate_clone(db, existing_repo_id, path):
-    """Bind a separate clone's git common dir to an existing repository identity."""
-    common = git_common_dir(path)
-    if not common:
-        raise ValueError("not a git checkout")
-    host = platform.node()
-    row = db.execute("SELECT id FROM repositories WHERE host=? AND common_dir=?",
-                     (host, common)).fetchone()
-    if row and row["id"] != existing_repo_id:
-        raise ValueError("clone is already associated with a different repository")
-    if row:
-        return row["id"]
-    with db:
-        db.execute("INSERT OR REPLACE INTO repo_aliases VALUES (?,?,?,?)",
-                   (host, common, existing_repo_id, time.time()))
-    return existing_repo_id
+        return rid
 
 
 # --- tasks --------------------------------------------------------------------

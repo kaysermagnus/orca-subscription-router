@@ -18,6 +18,7 @@ import sys
 import time
 
 from . import capacity as capmod
+from . import memory as memmod
 from . import execute as execmod
 from . import integrations
 from . import inventory as invmod
@@ -530,6 +531,62 @@ def cmd_limit(args):
     return 2
 
 
+def cmd_memory(args):
+    db = _open_store()
+    if db is None:
+        return 1
+    actor = getattr(args, "actor", None) or os.environ.get("USER") or "operator"
+    rationale = getattr(args, "note", None)
+    try:
+        if args.memory_cmd == "identity":
+            path = args.path or os.getcwd()
+            report = memmod.identity_report(db, path)
+            if args.json:
+                print(json.dumps(report, indent=1, sort_keys=True))
+            else:
+                print(f"path: {report['path']}")
+                print(f"git common dir: {report['common_dir']}")
+                print(f"repository identity: {report['repo_id']} ({report['resolution']})")
+                ws = report["workspace"]
+                if ws:
+                    print(f"workspace: {ws['name']} ({ws['member_count']} member(s))")
+                else:
+                    print("workspace: none — repository-scoped memory only")
+                for key, count in sorted(report["lessons"].items()):
+                    print(f"lessons {key}: {count}")
+            return 0
+        if args.memory_cmd == "associate-workspace":
+            # one transaction: validation failure rolls the registration back
+            # with it — a failed command leaves zero permanent trace
+            with taskstore.write_transaction(db):
+                repo_id = taskstore.resolve_repo(db, os.getcwd(), register=True)
+                outcome = memmod.associate_workspace(
+                    db, repo_id, args.name, actor=actor, rationale=rationale)
+            print(outcome["detail"])
+            return 0
+        if args.memory_cmd == "associate-clone":
+            if not taskstore.git_common_dir(os.getcwd()):
+                print("error: associate-clone must run inside the canonical git checkout; "
+                      "from a non-git directory there is no git-backed target identity "
+                      "to bind the clone to", file=sys.stderr)
+                return 2
+            # one transaction: if the association refuses (non-git clone
+            # path, already-registered conflict, ...), the registration rolls
+            # back with it. insert-only state offers no recovery from the
+            # poison a half-committed command would leave behind
+            with taskstore.write_transaction(db):
+                repo_id = taskstore.resolve_repo(db, os.getcwd(), register=True)
+                outcome = memmod.associate_clone(
+                    db, args.path, repo_id, actor=actor, rationale=rationale)
+            print(outcome["detail"])
+            return 0
+        print(f"error: unknown memory command {args.memory_cmd!r}", file=sys.stderr)
+        return 2
+    except memmod.MemoryError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+
+
 def cmd_resolve_exhaustion(args):
     db = _open_store()
     if db is None:
@@ -735,6 +792,23 @@ def main(argv=None):
     sp.add_argument("key", nargs="?")
     sp.add_argument("tokens", nargs="?", type=int)
     sp.set_defaults(fn=cmd_limit)
+
+    sp = sub.add_parser("memory", help="orchestrator memory: identity resolution and scope associations")
+    memsub = sp.add_subparsers(dest="memory_cmd", required=True)
+    mp = memsub.add_parser("identity", help="show how a checkout resolves through the memory identity chain")
+    mp.add_argument("path", nargs="?")
+    mp.add_argument("--json", action="store_true")
+    mp = memsub.add_parser("associate-workspace",
+                           help="bind this checkout's repository to a workspace (recorded, insert-only)")
+    mp.add_argument("name")
+    mp.add_argument("--note", help="rationale recorded with the association")
+    mp.add_argument("--actor")
+    mp = memsub.add_parser("associate-clone",
+                           help="bind a separate clone checkout to this repository's identity")
+    mp.add_argument("path", help="path to the other clone's checkout")
+    mp.add_argument("--note", help="rationale recorded with the association")
+    mp.add_argument("--actor")
+    sp.set_defaults(fn=cmd_memory)
 
     sp = sub.add_parser("resolve-exhaustion",
                         help="record a human resolution of an exhaustion quarantine (evidence required)")
