@@ -372,9 +372,15 @@ class TestSchemaV6Repair(MemoryCase):
     and the version short-circuit never repairs them. v6 must."""
 
     def _stamp_broken_intermediate_v5(self):
-        """Reproduce the intermediate state: v5 schema present, repo_aliases
-        in its original four-column shape, version stamped 5."""
+        """Reproduce the intermediate state authentically: a database stamped
+        v5 carries no trace of anything later — not the v6 audit columns, not
+        the v7 consolidation tables or lesson content hashes. re-stamping the
+        version alone would leave later columns in place, and the migration
+        chain would then crash on duplicate columns instead of repairing."""
         TS.migrate(self.db)
+        for table in ("artifacts", "consolidations", "secret_exclusions"):
+            self.db.execute(f"DROP TABLE IF EXISTS {table}")
+        self.db.execute("ALTER TABLE lessons DROP COLUMN content_hash")
         self.db.execute("ALTER TABLE repo_aliases RENAME TO repo_aliases_rebuilt")
         self.db.execute("""CREATE TABLE repo_aliases (
             host TEXT, common_dir TEXT, repo_id TEXT, created_ts REAL,

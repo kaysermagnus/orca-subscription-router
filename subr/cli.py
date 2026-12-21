@@ -360,6 +360,11 @@ def _task_action(args, verb):
             # never refunds the bounded failover count
             taskstore.abandon(db, args.id, reason=args.reason)
             print(f"{args.id}: abandoned; ownership released")
+            # abandoned tasks consolidate too — partial history is still
+            # knowledge, and transient artifacts deserve expiry just the same
+            cons = memmod.consolidate_best_effort(db, args.id, actor="coordinator")
+            if cons.get("error"):
+                print(f"memory consolidation: {cons['detail']}", file=sys.stderr)
         elif verb == "answer":
             taskstore.answer(db, args.id, args.text)
             print(f"{args.id}: answer recorded; resume to continue")
@@ -579,6 +584,54 @@ def cmd_memory(args):
                 outcome = memmod.associate_clone(
                     db, args.path, repo_id, actor=actor, rationale=rationale)
             print(outcome["detail"])
+            return 0
+        if args.memory_cmd == "record":
+            lid = memmod.record_lesson(
+                db, args.scope, args.scope_key, args.kind, args.content,
+                actor=actor, rationale=rationale)
+            print(f"lesson {lid} recorded as candidate in {args.scope} scope")
+            return 0
+        if args.memory_cmd == "consolidate":
+            outcome = memmod.consolidate_task(db, args.task_id, actor=actor)
+            print(f"{outcome['detail']} — {outcome['archived']} transient artifact(s) archived, "
+                  f"{len(outcome['promoted'])} lesson(s) promoted, {len(outcome['skipped'])} skipped")
+            return 0
+        if args.memory_cmd == "propose":
+            outcome = memmod.propose_promotion(db, args.lesson_id, args.to_scope,
+                                               actor=actor, rationale=rationale)
+            print(outcome["detail"])
+            return 0
+        if args.memory_cmd == "decide":
+            outcome = memmod.decide_promotion(db, args.promotion_id, args.approve,
+                                              actor=actor, rationale=rationale)
+            print(outcome["detail"])
+            return 0
+        if args.memory_cmd == "withdraw":
+            outcome = memmod.withdraw_lesson(db, args.lesson_id, actor=actor, rationale=rationale)
+            print(outcome["detail"])
+            return 0
+        if args.memory_cmd == "sweep":
+            outcome = memmod.sweep_expired(db, actor=actor, dry_run=args.dry_run)
+            if args.dry_run:
+                print(f"dry run: {outcome['expired']} expired transient artifact(s) eligible")
+                for ref in outcome["refs"]:
+                    print(f"  {ref}")
+            else:
+                print(outcome["detail"])
+            return 0
+        if args.memory_cmd == "retention":
+            days = None if args.days.lower() in ("null", "never", "none") else float(args.days)
+            outcome = memmod.retention_for(db, args.scope, args.artifact_type, days, actor=actor)
+            print(f"retention for {outcome['scope']}/{outcome['artifact_type']}: "
+                  f"{outcome['retention_days']} — {outcome['detail']}")
+            return 0
+        if args.memory_cmd == "exclude-secret":
+            with open(args.content_file) as f:
+                content = f.read()
+            outcome = memmod.record_secret_exclusion(
+                db, content, args.pattern_class, actor=actor, rationale=rationale)
+            print(f"exclusion recorded for content {outcome['content_hash'][:12]}… "
+                  f"class {outcome['pattern_class']}")
             return 0
         print(f"error: unknown memory command {args.memory_cmd!r}", file=sys.stderr)
         return 2
@@ -807,6 +860,43 @@ def main(argv=None):
                            help="bind a separate clone checkout to this repository's identity")
     mp.add_argument("path", help="path to the other clone's checkout")
     mp.add_argument("--note", help="rationale recorded with the association")
+    mp.add_argument("--actor")
+    mp = memsub.add_parser("record", help="record a lesson (candidate status, secret-scanned)")
+    mp.add_argument("scope", choices=["task", "repository", "workspace", "global"])
+    mp.add_argument("scope_key")
+    mp.add_argument("kind")
+    mp.add_argument("content")
+    mp.add_argument("--note", help="rationale recorded with the action")
+    mp.add_argument("--actor")
+    mp = memsub.add_parser("consolidate", help="consolidate a terminal task (idempotent)")
+    mp.add_argument("task_id")
+    mp.add_argument("--actor")
+    mp = memsub.add_parser("propose", help="propose a lesson for workspace/global promotion")
+    mp.add_argument("lesson_id")
+    mp.add_argument("to_scope", choices=["workspace", "global"])
+    mp.add_argument("--note")
+    mp.add_argument("--actor")
+    mp = memsub.add_parser("decide", help="approve or reject a proposed promotion")
+    mp.add_argument("promotion_id")
+    mp.add_argument("--approve", action="store_true", default=False)
+    mp.add_argument("--reject", dest="approve", action="store_false")
+    mp.add_argument("--note")
+    mp.add_argument("--actor")
+    mp = memsub.add_parser("withdraw", help="withdraw a lesson in every scope it reached")
+    mp.add_argument("lesson_id")
+    mp.add_argument("--note")
+    mp.add_argument("--actor")
+    mp = memsub.add_parser("sweep", help="clean up expired transient artifacts")
+    mp.add_argument("--dry-run", action="store_true")
+    mp = memsub.add_parser("retention", help="set retention policy for a scope/type pair")
+    mp.add_argument("scope")
+    mp.add_argument("artifact_type")
+    mp.add_argument("days", help="days, or 'never'")
+    mp = memsub.add_parser("exclude-secret",
+                           help="record a per-case false-positive secret-scan exclusion")
+    mp.add_argument("pattern_class")
+    mp.add_argument("content_file", help="file carrying the exact reviewed content")
+    mp.add_argument("--note")
     mp.add_argument("--actor")
     sp.set_defaults(fn=cmd_memory)
 

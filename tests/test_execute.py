@@ -937,6 +937,32 @@ class TestHappyPath(ExecCase):
         models = [l["model"] for l in self.launched]
         self.assertTrue(all(m.startswith("swe") for m in models))
 
+    def test_completion_consolidates_memory(self):
+        """ws2 integration: the completion transition fires consolidation —
+        artifacts archived with expiry stamps, consolidation marker recorded,
+        all best-effort so execution never blocks on memory."""
+        from subr import memory as MEM
+        tid, action, detail = self.start()
+        for expected_role in ("research", "plan", "implement"):
+            task = TS.get_task(self.db, tid)
+            self.artifact(task, expected_role)
+            supervised_resume(self.db, task, self.checkout, self.inv, self.pol, self.launcher)
+        task = TS.get_task(self.db, tid)
+        if task["state"] == "reviewing":
+            self.artifact(task, "review")
+            supervised_resume(self.db, task, self.checkout, self.inv, self.pol, self.launcher)
+        task = TS.get_task(self.db, tid)
+        self.assertEqual(task["state"], "complete")
+        marker = self.db.execute(
+            "SELECT * FROM consolidations WHERE task_id=?", (tid,)).fetchone()
+        self.assertIsNotNone(marker,
+                             "completion-time consolidation fired with the lifecycle")
+        arts = self.db.execute(
+            "SELECT artifact_type FROM artifacts WHERE task_id=?", (tid,)).fetchall()
+        types = [r[0] for r in arts]
+        self.assertIn("evidence", types)
+        self.assertIn("outcome", types)
+
     def test_artifact_contract_in_instructions(self):
         tid, _, _ = self.start()
         prompt = self.launched[0]["prompt"]
