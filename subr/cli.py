@@ -17,6 +17,7 @@ import subprocess
 import sys
 import time
 
+from . import capacity as capmod
 from . import execute as execmod
 from . import integrations
 from . import inventory as invmod
@@ -268,16 +269,67 @@ def cmd_tasks(args):
     if db is None:
         return 1
     rows = taskstore.list_tasks(db, include_terminal=args.all)
+    capacity_rows = {}
+    for t in rows:
+        evidence = execmod.capacity_deferral_evidence(db, t["id"])
+        if evidence is not None:
+            capacity_rows[t["id"]] = evidence
+    summary = execmod.capacity_operator_summary(db)
     if args.json:
-        print(json.dumps({"tasks": rows}, indent=1, default=str))
+        for t in rows:
+            if t["id"] in capacity_rows:
+                t["capacity"] = capacity_rows[t["id"]]
+        out = {"tasks": rows}
+        if summary["counted_reservations"] or summary["quarantined_groups"]:
+            out["capacity"] = summary
+        print(json.dumps(out, indent=1, default=str))
         return 0
-    if not rows:
+    if rows:
+        print(f"{'id':<14} {'state':<13} {'phase':<13} {'owner':<12} request")
+    else:
         print("no active tasks")
-        return 0
-    print(f"{'id':<14} {'state':<13} {'phase':<13} {'owner':<12} request")
     for t in rows:
         print(f"{t['id']:<14} {t['state']:<13} {(t['phase'] or '-'):<13} "
               f"{(t['owner'] or '-'):<12} {t['request'][:60]}")
+        cap = capacity_rows.get(t["id"])
+        if cap is not None and t["state"] in ("deferred", "waiting_user", "blocked"):
+            parts = []
+            if cap.get("quota_group"):
+                parts.append(f"group={cap['quota_group']}")
+            if cap.get("failover_closures_used") is not None:
+                if cap.get("failover_count_bound") is not None:
+                    parts.append(f"failover-closures={cap['failover_closures_used']}"
+                                 f"/{cap['failover_count_bound']}")
+                else:
+                    parts.append(f"failover-closures={cap['failover_closures_used']}")
+            if cap.get("reset_evidence"):
+                parts.append(f"reset={cap['reset_evidence'][:60]}")
+            elif cap.get("exhaustion_observations"):
+                resets = [o.get("reset_ts") for o in cap["exhaustion_observations"]]
+                if any(r for r in resets):
+                    parts.append("reset-ts-recorded")
+                else:
+                    parts.append("no reset evidence (recovery transition or human resolution required)")
+            if cap.get("human_resolutions"):
+                latest = cap["human_resolutions"][-1]
+                parts.append(f"human-resolution by {latest.get('actor')}")
+            if parts:
+                print(f"{'':<14} └ capacity: {'; '.join(parts)}")
+    if summary["quarantined_groups"]:
+        print("\ncapacity quarantine:")
+        for group, detail in sorted(summary["quarantined_groups"].items()):
+            print(f"  {group}: {detail[:110]}")
+    if summary["counted_reservations"]:
+        print("\nactive/ambiguous shared-quota reservations blocking admission:")
+        for r in summary["reservations"][:10]:
+            print(f"  {r['id'][:20]:<21} attempt={r['attempt_id'][:20]:<21} "
+                  f"{r['integration']}/{r['quota_group']} {r['window']} "
+                  f"status={r['status']} age={int(r.get('age_seconds') or 0)}s")
+        if len(summary["reservations"]) > 10:
+            print(f"  ... and {len(summary['reservations']) - 10} more "
+                  f"({len(summary['reservations'])} total blocking)")
+        print("  resolution: time alone never frees these; use a recorded human resolution "
+              "(release-zero-usage / supersede-consumption / dismiss-inconsistent)")
     return 0
 
 
@@ -302,6 +354,9 @@ def _task_action(args, verb):
                 taskstore.approve_plan(db, args.id)
                 print(f"{args.id}: plan revision approved")
         elif verb == "abandon":
+            # failover chain links are ended inside taskstore.abandon itself;
+            # abandonment never releases active or ambiguous reservations and
+            # never refunds the bounded failover count
             taskstore.abandon(db, args.id, reason=args.reason)
             print(f"{args.id}: abandoned; ownership released")
         elif verb == "answer":
@@ -475,6 +530,56 @@ def cmd_limit(args):
     return 2
 
 
+def cmd_resolve_exhaustion(args):
+    db = _open_store()
+    if db is None:
+        return 1
+    if not args.note or not args.note.strip():
+        print("error: --note carrying the resolution evidence is required; a recorded "
+              "human resolution without evidence is not a lifting path", file=sys.stderr)
+        return 2
+    windows = [w.strip() for w in (args.windows or "").split(",") if w.strip()]
+    if not windows:
+        print("error: at least one --windows entry is required (comma-separated)",
+              file=sys.stderr)
+        return 2
+    try:
+        written = capmod.record_exhaustion_human_resolution(
+            db, args.integration, args.group, windows,
+            actor=args.actor or "operator", note=args.note)
+    except capmod.CapacityValidationError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    print(f"recorded human exhaustion resolution for {args.integration}/{args.group} "
+          f"windows {','.join(windows)} ({len(written)} observations); "
+          "windows without reset evidence lift on the next admission evaluation")
+    return 0
+
+
+def cmd_resolve_reservation(args):
+    db = _open_store()
+    if db is None:
+        return 1
+    if not args.note or not args.note.strip():
+        print("error: --note carrying the resolution evidence is required", file=sys.stderr)
+        return 2
+    try:
+        resolved = capmod.human_resolve_attempt_reservations(
+            db, args.attempt, actor=args.actor or "operator",
+            resolution=args.resolution, note=args.note)
+    except capmod.CapacityReservationError as exc:
+        problems = exc.args[0] if exc.args and isinstance(exc.args[0], list) else [str(exc)]
+        print("error: " + "; ".join(str(p) for p in problems), file=sys.stderr)
+        return 2
+    if not resolved:
+        print(f"{args.attempt}: no unresolved reservations")
+        return 0
+    print(f"{args.attempt}: {resolved} reservation(s) recorded as human-resolved "
+          f"({args.resolution}); the resolution never releases consumption evidence — "
+          "the rows remain visible as resolved")
+    return 0
+
+
 def cmd_models(args):
     cfg = store.load_config()
     providers.discover_devin(cfg)
@@ -630,6 +735,27 @@ def main(argv=None):
     sp.add_argument("key", nargs="?")
     sp.add_argument("tokens", nargs="?", type=int)
     sp.set_defaults(fn=cmd_limit)
+
+    sp = sub.add_parser("resolve-exhaustion",
+                        help="record a human resolution of an exhaustion quarantine (evidence required)")
+    sp.add_argument("group", help="shared quota group, e.g. 'Claude and GPT models'")
+    sp.add_argument("--integration", default="antigravity")
+    sp.add_argument("--windows", required=True,
+                    help="comma-separated window names the resolution covers (e.g. 5h,weekly)")
+    sp.add_argument("--note", required=True,
+                    help="the resolution evidence: what the operator verified and how")
+    sp.add_argument("--actor", default=None)
+    sp.set_defaults(fn=cmd_resolve_exhaustion)
+
+    sp = sub.add_parser("resolve-reservation",
+                        help="record a human resolution of an attempt's counted reservations")
+    sp.add_argument("attempt", help="attempt id whose reservations are resolved")
+    sp.add_argument("--resolution", required=True,
+                    choices=["release-zero-usage", "supersede-consumption", "dismiss-inconsistent"],
+                    help="the resolution kind being attested; the note carries the evidence")
+    sp.add_argument("--note", required=True, help="the resolution evidence")
+    sp.add_argument("--actor", default=None)
+    sp.set_defaults(fn=cmd_resolve_reservation)
 
     sp = sub.add_parser("models", help="list configured subscriptions/models/capabilities")
     sp.set_defaults(fn=cmd_models)

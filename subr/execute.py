@@ -778,10 +778,26 @@ def dispatch(db, task, checkout, inventory, pol, launcher, root=None, now=None,
                 TS.finish_attempt(db, attempt, status)
 
         def defer_capacity(attempt, reason, data, status="capacity-deferred"):
-            close_dispatched(attempt, status)
-            TS.transition(db, task_id, task["version"], "coordinator", "capacity-deferred",
-                          data, state="deferred", owner=None, return_phase=role,
-                          next_action="resume when shared quota capacity returns: " + reason)
+            try:
+                with TS.write_transaction(db):
+                    close_dispatched(attempt, status)
+                    TS.transition(db, task_id, task["version"], "coordinator", "capacity-deferred",
+                                  data, state="deferred", owner=None, return_phase=role,
+                                  next_action="resume when shared quota capacity returns: " + reason)
+                    # a failover chain whose replacement could not be admitted is
+                    # deferred, not lost: a later retry rebinds it to the attempt
+                    # that actually launches
+                    db.execute("""UPDATE failover_lineage SET status='deferred', updated_ts=?
+                        WHERE task_id=? AND phase=? AND status='pending'""",
+                               (time.time(), task_id, role))
+            except TS.TransitionError:
+                # The task moved concurrently, rolling back the attempt close —
+                # but a never-launched attempt must never remain 'dispatched'
+                # without a receipt, or pending_attempt would wedge it in
+                # recover_ambiguous_launch. Close it zero-usage outside the
+                # conflicted transaction, mirroring the dispatch-superseded path.
+                close_dispatched(attempt, status)
+                raise
             return False, "capacity admission deferred: " + reason
 
         lineage_id = "adl-" + uuid.uuid4().hex[:16]
@@ -809,6 +825,25 @@ def dispatch(db, task, checkout, inventory, pol, launcher, root=None, now=None,
         except CAP.QuotaProbeError as exc:
             return defer_capacity(attempt_id, "fresh quota probe unavailable",
                                   {"role": role, "error": str(exc)})
+
+        # Bounded failover backstop: every capacity-exhausted closure for this
+        # task+phase is durable evidence of one worker that consumed shared
+        # quota and died. Dispatching again replaces it, so the closure count
+        # must stay within the configured bound — regardless of which group
+        # currently appears to have capacity, and no matter how much time has
+        # passed. Recovery past the bound is an operator decision, never an
+        # automatic retry.
+        closures = db.execute("""SELECT COUNT(*) c FROM attempts
+            WHERE task_id=? AND phase=? AND status='capacity-exhausted'""",
+            (task_id, role)).fetchone()["c"]
+        failover_bound = pol["capacity"].get("failover_count", 1)
+        if closures > failover_bound:
+            return defer_capacity(
+                attempt_id,
+                f"bounded failover count exhausted ({closures - 1}/{failover_bound} replacements); "
+                "automatic replacement stopped",
+                {"role": role, "failover_closures_used": closures,
+                 "failover_count_bound": failover_bound})
 
         candidates = capacity_candidates(db, task, role, assignment, execution_inventory, pol)
         if not candidates:
@@ -980,12 +1015,16 @@ def dispatch(db, task, checkout, inventory, pol, launcher, root=None, now=None,
 
     state = active_state_for_role(role)
     try:
-        TS.transition(db, task_id, task["version"], "coordinator", "dispatched",
-                      {"attempt": attempt_id, "model": model, "agent": agent,
-                       "fingerprint": cp["fingerprint"], "read_only": read_only,
-                       "enforcement_mode": enforcement_mode},
-                      state=state, owner=agent,
-                      next_action=f"await result artifact for {attempt_id}")
+        with TS.write_transaction(db):
+            TS.transition(db, task_id, task["version"], "coordinator", "dispatched",
+                          {"attempt": attempt_id, "model": model, "agent": agent,
+                           "fingerprint": cp["fingerprint"], "read_only": read_only,
+                           "enforcement_mode": enforcement_mode},
+                          state=state, owner=agent,
+                          next_action=f"await result artifact for {attempt_id}")
+            # a pending/deferred failover lineage row means this dispatch IS the
+            # bounded replacement; binding is atomic with the dispatch transition
+            finalize_pending_lineage(db, task_id, role, attempt_id)
     except TS.TransitionError:
         finish_terminal_attempt(db, attempt_id, "dispatch-superseded", zero_usage=True,
                                 proof=zero_usage_proof("dispatch-superseded", "task transition conflict"),
@@ -1018,6 +1057,7 @@ def dispatch(db, task, checkout, inventory, pol, launcher, root=None, now=None,
         finish_terminal_attempt(db, attempt_id, "pin-unverified", zero_usage=True,
                             proof=zero_usage_proof("pin-verification-pre-effect", exc),
                             probe_cache=quota_probe_cache)
+        unbind_dispatched_lineage(db, task_id, role, attempt_id)
         fresh = latest_task(db, task_id)
         TS.transition(db, task_id, fresh["version"], "coordinator", "pin-unverified",
                       {"error": str(exc)}, state="deferred", owner=None,
@@ -1035,6 +1075,7 @@ def dispatch(db, task, checkout, inventory, pol, launcher, root=None, now=None,
         finish_terminal_attempt(db, attempt_id, "launch-unsupported", zero_usage=True,
                             proof=zero_usage_proof("unsupported-before-effect", exc),
                             probe_cache=quota_probe_cache)
+        unbind_dispatched_lineage(db, task_id, role, attempt_id)
         fresh = latest_task(db, task_id)
         TS.transition(db, task_id, fresh["version"], "coordinator", "unsupported-integration",
                       {"error": str(exc)}, state="blocked", owner=None,
@@ -1047,6 +1088,7 @@ def dispatch(db, task, checkout, inventory, pol, launcher, root=None, now=None,
         finish_terminal_attempt(db, attempt_id, "launch-failed", zero_usage=True,
                             proof=zero_usage_proof("launcher-pre-effect", exc),
                             probe_cache=quota_probe_cache)
+        unbind_dispatched_lineage(db, task_id, role, attempt_id)
         fresh = latest_task(db, task_id)
         TS.transition(db, task_id, fresh["version"], "coordinator", "launch-failed",
                       {"error": str(exc)}, state="deferred", owner=None,
@@ -1436,15 +1478,339 @@ TERMINAL_CLOSE_STATUSES = {
 }
 
 
-def close_terminal_outcome(db, task_id, row, outcome, pin, grace, probe_cache=None):
-    """Close a proven-terminal artifactless attempt and block for human review.
+def failover_lineage_rows(db, task_id, phase):
+    return db.execute("""SELECT * FROM failover_lineage
+        WHERE task_id=? AND phase=? ORDER BY failover_index""",
+        (task_id, phase)).fetchall()
 
-    Closing never replaces the worker: replacement decisions belong to the
-    bounded-failover machinery, which additionally requires unambiguous
-    termination, zero-mutation evidence and checkout fingerprints. Capacity
-    exhaustion is a distinct outcome that never increments correction or
-    failure-signature counters.
+
+def failover_replacements_used(db, task_id, phase):
+    """Count bounded replacements already consumed for this task+phase.
+
+    Every recorded lineage row represents one automatic replacement decision,
+    whether or not its replacement dispatch completed: abandonment or deferral
+    of the chain must never silently refund the bound."""
+    return len(failover_lineage_rows(db, task_id, phase))
+
+
+def capacity_exhausted_closures(db, task_id, phase):
+    """Count capacity-exhausted attempt closures for one task+phase.
+
+    This is the single failover-budget metric shared by the close-time gates
+    and the dispatch-time backstop: every closure is a quota-consuming dead
+    worker, whatever its close decision was, so the two layers cannot
+    diverge."""
+    row = db.execute("""SELECT COUNT(*) AS n FROM attempts
+        WHERE task_id=? AND phase=? AND status='capacity-exhausted'""",
+        (task_id, phase)).fetchone()
+    return row["n"] if row is not None else 0
+
+
+def record_failover_lineage(db, task_id, phase, role, exhausted_attempt_id,
+                            failover_index, evidence, now=None):
+    now = time.time() if now is None else now
+    lineage_id = "fov-" + uuid.uuid4().hex[:16]
+    db.execute("""INSERT INTO failover_lineage
+        (id, task_id, phase, role, exhausted_attempt_id, replacement_attempt_id,
+         failover_index, status, evidence, created_ts, updated_ts)
+        VALUES (?,?,?,?,?,NULL,?,?,?,?,?)""",
+        (lineage_id, task_id, phase, role, exhausted_attempt_id,
+         failover_index, "pending", json.dumps(evidence), now, now))
+    return lineage_id
+
+
+def unbind_dispatched_lineage(db, task_id, phase, attempt_id, now=None):
+    """Return failover lineage rows to pending when their bound replacement
+    verifiably never launched (pin-unverified, unsupported, launch-failed —
+    zero-usage-proven pre-effect failures only). The failover episode is still
+    open: the retry that actually launches rebinds the chain instead of
+    spawning an uncounted replacement outside the lineage."""
+    now = time.time() if now is None else now
+    # never a bare execute: outside an outer transaction sqlite3 opens an
+    # implicit transaction on the connection, silently degrading every
+    # following write_transaction to a never-committing savepoint
+    with TS.write_transaction(db):
+        db.execute("""UPDATE failover_lineage
+            SET status='pending', replacement_attempt_id=NULL, updated_ts=?
+            WHERE task_id=? AND phase=? AND replacement_attempt_id=? AND status='dispatched'""",
+            (now, task_id, phase, attempt_id))
+
+
+def finalize_pending_lineage(db, task_id, phase, replacement_attempt_id, now=None):
+    """Bind the pending failover lineage row to its replacement attempt.
+
+    Returns the lineage id when a pending row existed. Exactly-once: a second
+    call for the same replacement is a no-op, and a pending row can only be
+    bound once because replacement_attempt_id is unique."""
+    now = time.time() if now is None else now
+    row = db.execute("""SELECT * FROM failover_lineage
+        WHERE task_id=? AND phase=? AND status IN ('pending','deferred')
+        ORDER BY failover_index DESC LIMIT 1""", (task_id, phase)).fetchone()
+    if row is None:
+        return None
+    evidence = json.loads(row["evidence"] or "{}")
+    evidence["replacement_attempt_id"] = replacement_attempt_id
+    evidence["dispatched_ts"] = now
+    cursor = db.execute("""UPDATE failover_lineage
+        SET replacement_attempt_id=?, status='dispatched', evidence=?, updated_ts=?
+        WHERE id=? AND status IN ('pending','deferred')""",
+        (replacement_attempt_id, json.dumps(evidence), now, row["id"]))
+    if cursor.rowcount != 1:
+        raise TS.TransitionError(f"failover lineage {row['id']} was not finalized exactly once")
+    return row["id"]
+
+
+def update_lineage_status(db, lineage_id, status, evidence_updates, now=None):
+    now = time.time() if now is None else now
+    row = db.execute("SELECT * FROM failover_lineage WHERE id=?", (lineage_id,)).fetchone()
+    if row is None:
+        return False
+    evidence = json.loads(row["evidence"] or "{}")
+    evidence.update(evidence_updates)
+    db.execute("UPDATE failover_lineage SET status=?, evidence=?, updated_ts=? WHERE id=?",
+               (status, json.dumps(evidence), now, lineage_id))
+    return True
+
+
+def abandon_open_failover_lineage(db, task_id, now=None):
+    """Mark every non-terminal lineage row of an abandoned task abandoned.
+
+    Operator visibility only: abandonment never releases reservations and never
+    refunds the bounded failover count."""
+    now = time.time() if now is None else now
+    rows = db.execute("""SELECT * FROM failover_lineage
+        WHERE task_id=? AND status IN ('pending','dispatched','deferred')""",
+        (task_id,)).fetchall()
+    for row in rows:
+        update_lineage_status(db, row["id"], "abandoned",
+                              {"abandoned_ts": now}, now=now)
+    return len(rows)
+
+
+def evaluate_failover_gates(db, task, row, outcome, checkout, pol, now=None):
+    """Effect-aware failover decision for a proven-terminal capacity exhaustion.
+
+    Returns (decision, evidence) where decision is one of:
+    - ``failover``: zero effect proven, count available — replace automatically;
+    - ``defer``: zero effect proven but the bounded count is exhausted;
+    - ``block``: effect safety unproven — checkpointed handoff for human review.
+
+    The gates never weaken with repetition: mutation evidence, a changed or
+    unfingerprintable checkout, or missing dispatch fingerprint evidence all
+    fail closed to human review."""
+    now = time.time() if now is None else now
+    role = row["role"]
+    read_only = role in integrations.READ_ONLY_ROLES
+    evidence_base = json.loads(row["evidence"] or "{}")
+    gate_evidence = {"role": role, "read_only": read_only, "evaluated_ts": now}
+
+    mutating = outcome.get("mutating_actions") or []
+    if mutating:
+        gate_evidence["mutating_actions"] = mutating[:20]
+        return "block", dict(gate_evidence, reason=(
+            "externally visible mutation evidence exists; checkpointed handoff "
+            "requires human review"))
+
+    # Zero-effect proof is only as strong as the scan that produced it: a
+    # corrupted, truncated or partially parsed stream may have lost exactly the
+    # mutating step lines the gate relies on, and evidence methods without
+    # mutation scanning cannot prove anything about externally visible effect.
+    if outcome.get("method") != "agy-stream-json":
+        return "block", dict(gate_evidence, reason=(
+            f"mutation evidence is unavailable for evidence method "
+            f"{outcome.get('method')!r}; zero externally visible effect cannot "
+            "be proven"))
+    if outcome.get("scan_error"):
+        gate_evidence["scan_error"] = outcome["scan_error"]
+        return "block", dict(gate_evidence, reason=(
+            f"stream scan incomplete ({outcome['scan_error']}); mutating "
+            "evidence may be missing and zero effect cannot be proven"))
+    malformed = outcome.get("malformed_events") or 0
+    if malformed:
+        gate_evidence["malformed_events"] = malformed
+        return "block", dict(gate_evidence, reason=(
+            f"stream contains {malformed} unparseable events; a corrupted "
+            "mutating step is indistinguishable from zero effect"))
+
+    expected = {"head": evidence_base.get("head"), "fingerprint": evidence_base.get("fingerprint")}
+    if not expected["head"] or not expected["fingerprint"]:
+        return "block", dict(gate_evidence, reason=(
+            "no coordinator checkout fingerprint evidence recorded at dispatch; "
+            "zero effect cannot be proven"))
+    ok, detail = contexts.verify_checkpoint(checkout, expected)
+    gate_evidence["checkout_verification"] = detail
+    if not ok:
+        return "block", dict(gate_evidence, reason=(
+            f"coordinator checkout fingerprint changed since dispatch ({detail}); "
+            "zero effect cannot be proven"))
+
+    used = capacity_exhausted_closures(db, task["id"], row["phase"])
+    capcfg = pol["capacity"]
+    bound = capcfg.get("failover_count", 1)
+    gate_evidence["failover_closures_used"] = used
+    gate_evidence["failover_count_bound"] = bound
+    if used > bound:
+        return "defer", dict(gate_evidence, reason=(
+            f"bounded failover count exhausted ({used}/{bound} exhausted closures); "
+            "deferring until shared quota capacity returns"))
+    return "failover", dict(gate_evidence, reason=(
+        f"unambiguous capacity exhaustion with zero externally visible effect; "
+        f"automatic replacement within bound ({used}/{bound} exhausted closures)"))
+
+
+def capacity_deferral_evidence(db, task_id):
+    """Operator-facing capacity deferral evidence for one task.
+
+    Assembles what the spec requires operators to see for capacity-deferred
+    work: model/family/group/window, reset evidence when known, cost class,
+    rejected alternatives, failover chain state, and any human-resolution
+    identity with its evidence. Pure read; returns None when the task has no
+    capacity deferral evidence."""
+    rows = db.execute("""SELECT kind, data, ts FROM events
+        WHERE task_id=? AND kind IN ('capacity-deferred','capacity-failover',
+                                     'capacity-approval-required','capacity-exhausted')
+        ORDER BY id DESC LIMIT 8""", (task_id,)).fetchall()
+    if not rows:
+        return None
+    # the newest event determines the surfaced state/kind, but evidence keys
+    # merge across the recent chain: a retry's thin deferral must not erase
+    # the exhaustion close's group, reset and gate evidence
+    newest = rows[0]
+    newest_data = json.loads(newest["data"] or "{}")
+    newest_gate = newest_data.get("gate_evidence") if isinstance(newest_data.get("gate_evidence"), dict) else {}
+    episode_role = newest_data.get("role") or newest_gate.get("role")
+    merged = {}
+    for row in reversed(rows):
+        row_data = json.loads(row["data"] or "{}")
+        row_gate = row_data.get("gate_evidence") if isinstance(row_data.get("gate_evidence"), dict) else {}
+        row_role = row_data.get("role") or row_gate.get("role")
+        # merge within the current deferral episode only: a thin deferral in
+        # one phase must not inherit exhaustion evidence from an unrelated
+        # phase's earlier episode
+        if episode_role is not None and row_role is not None and row_role != episode_role:
+            continue
+        merged.update(row_data)
+    data = merged
+    surface = {
+        "kind": newest["kind"], "ts": newest["ts"],
+        "role": data.get("role"),
+        "alternatives": data.get("alternatives"),
+        "reset_evidence": data.get("reset_evidence"),
+        "detail": data.get("detail"),
+    }
+    gate = data.get("gate_evidence") if isinstance(data.get("gate_evidence"), dict) else {}
+    quota_group = gate.get("quota_group") or data.get("quota_group")
+    surface["failover_decision"] = data.get("failover_decision")
+    # closure evidence lives in gate_evidence for close-time deferrals but at
+    # the top level for dispatch-time backstop deferrals. An episode can carry
+    # both at different ages — a newer thin backstop deferral atop an older
+    # close's gate evidence — and closures are monotonic per task/phase, so
+    # the maximum is always the true count regardless of which is newer.
+    closure_candidates = [v for v in (gate.get("failover_closures_used"),
+                                      data.get("failover_closures_used"))
+                          if isinstance(v, int) and not isinstance(v, bool)]
+    # the live durable metric is always at least as current as any recorded
+    # evidence: closures only accumulate, and a thin retry episode may slide
+    # the close event carrying the count past the merge window entirely.
+    # The metric keys on attempts.phase, and phase==role by construction
+    # (every record_attempt call passes role for both) — the capacity events
+    # carry "role", never "phase".
+    phase = data.get("role")
+    if isinstance(phase, str) and phase:
+        closure_candidates.append(capacity_exhausted_closures(db, task_id, phase))
+    if closure_candidates:
+        surface["failover_closures_used"] = max(closure_candidates)
+    count_bound = gate.get("failover_count_bound")
+    if not isinstance(count_bound, int) or isinstance(count_bound, bool):
+        count_bound = data.get("failover_count_bound")
+    if isinstance(count_bound, int) and not isinstance(count_bound, bool):
+        surface["failover_count_bound"] = count_bound
+    if data.get("cost_class"):
+        surface["cost_class"] = data.get("cost_class")
+    if data.get("agent") or data.get("model"):
+        surface["agent"] = data.get("agent")
+        surface["model"] = data.get("model")
+
+    # quarantine state for the task's group: machine reset evidence, lifting
+    # requirements, and any human-resolution identity/notes
+    if quota_group:
+        observations = db.execute("""SELECT * FROM quota_observations
+            WHERE quota_group=? ORDER BY observed_ts""", (quota_group,)).fetchall()
+        ordered = sorted(observations, key=lambda o: (o["observed_ts"], o["id"]))
+        parsed = [(obs, json.loads(obs["evidence"] or "{}")) for obs in ordered]
+        # first pass: latest clearing evidence per window — explicit lift or
+        # recovery rows always clear; exhaustion-addressing human resolutions
+        # clear only windows whose exhaustion carried no reset evidence
+        cleared = {}
+        for obs, evidence in parsed:
+            if obs["kind"] in ("lift", "recovery"):
+                cleared[obs["window"]] = max(cleared.get(obs["window"]) or 0, obs["observed_ts"])
+            elif obs["kind"] == "human-resolution" and evidence.get("lifts_exhaustion"):
+                key = "human:" + obs["window"]
+                cleared[key] = max(cleared.get(key) or 0, obs["observed_ts"])
+        unlifted = []
+        human = []
+        for obs, evidence in parsed:
+            if obs["kind"] == "human-resolution":
+                human.append({"actor": evidence.get("actor"), "note": evidence.get("note"),
+                              "resolution": evidence.get("resolution"),
+                              "attempt_id": evidence.get("attempt_id"),
+                              "reservation_id": evidence.get("reservation_id"),
+                              "lifts_exhaustion": bool(evidence.get("lifts_exhaustion")),
+                              "observed_ts": obs["observed_ts"]})
+            elif obs["kind"] == "exhaustion" and not evidence.get("probe_corroboration"):
+                obs_ts = obs["observed_ts"]
+                lifted = (cleared.get(obs["window"]) or 0) > obs_ts
+                human_cleared = ((cleared.get("human:" + obs["window"]) or 0) > obs_ts
+                                 and not obs["reset_ts"])
+                if lifted or human_cleared:
+                    continue
+                unlifted.append({"window": obs["window"], "reset_ts": obs["reset_ts"],
+                                 "observed_ts": obs_ts,
+                                 "reset_evidence_text": evidence.get("reset_evidence_text")})
+        surface["quota_group"] = quota_group
+        if unlifted:
+            surface["exhaustion_observations"] = unlifted
+        if human:
+            surface["human_resolutions"] = human
+
+    lineage = db.execute("""SELECT id, failover_index, status, exhausted_attempt_id,
+        replacement_attempt_id FROM failover_lineage
+        WHERE task_id=? ORDER BY failover_index""", (task_id,)).fetchall()
+    if lineage:
+        surface["failover_lineage"] = [dict(r) for r in lineage]
+    return surface
+
+
+def capacity_operator_summary(db):
+    """Active/stale reservation and quarantine evidence for operator surfaces."""
+    reservations = CAP.stale_reservations(db)
+    groups = {}
+    rows = db.execute("""SELECT DISTINCT integration, quota_group FROM quota_observations""").fetchall()
+    for row in rows:
+        state = CAP.evaluate_quarantine(db, row["integration"], row["quota_group"], {}, 0)
+        if state is not None:
+            groups[row["quota_group"]] = state["detail"]
+    return {
+        "counted_reservations": len(reservations),
+        "reservations": reservations,
+        "quarantined_groups": groups,
+    }
+
+
+def close_terminal_outcome(db, task_id, row, outcome, pin, grace, probe_cache=None,
+                           checkout=None, pol=None, now=None):
+    """Close a proven-terminal artifactless attempt and decide what follows.
+
+    Non-capacity outcomes block for human review: closing never replaces the
+    worker outside the bounded-failover machinery. Capacity exhaustion instead
+    records durable quarantine evidence and evaluates effect-aware failover
+    gates — zero-effect proof permits a bounded automatic replacement, an
+    exhausted count defers, and unproven effects checkpoint for human review.
+    Capacity exhaustion never increments correction or failure-signature
+    counters.
     """
+    now = time.time() if now is None else now
     status = TERMINAL_CLOSE_STATUSES[outcome["outcome"]]
     usage = outcome.get("usage") if isinstance(outcome.get("usage"), dict) else None
     pin_evidence = pin if isinstance(pin, dict) else None
@@ -1457,19 +1823,112 @@ def close_terminal_outcome(db, task_id, row, outcome, pin, grace, probe_cache=No
                   f"the {grace}s artifact-settling grace period")
     elif outcome["outcome"] == "capacity-exhausted" and outcome.get("reset_evidence"):
         detail += f" ({outcome['reset_evidence']})"
-    # Close, reservation reconciliation and task blocking commit atomically:
-    # a crash between them would otherwise leave an active task with no pending
-    # attempt, and the next resume would silently dispatch a replacement worker
-    # for a phase whose safety invariant is explicit non-replacement.
+    exhausted_close = outcome["outcome"] == "capacity-exhausted"
+
+    # Close, quarantine recording, failover decisioning and the task transition
+    # commit atomically: a crash between them would otherwise leave an active
+    # task with no pending attempt, and the next resume would silently dispatch
+    # a replacement worker outside the bounded failover machinery.
     with TS.write_transaction(db):
         finish_terminal_attempt(db, row["id"], status, usage=usage, evidence=evidence,
                                 terminal_ts=outcome.get("terminal_ts"), probe_cache=probe_cache)
         fresh = TS.get_task(db, task_id)
+        if not exhausted_close:
+            TS.transition(db, task_id, fresh["version"], "coordinator", status,
+                          {"detail": detail, "outcome": outcome["outcome"]},
+                          state="blocked", owner=None,
+                          next_action="human review required: " + detail[:120])
+            return status, detail
+
+        # --- capacity exhaustion: durable quarantine, then effect-aware failover ---
+        admission = db.execute("""SELECT * FROM capacity_admissions
+            WHERE attempt_id=? AND status='final'
+            ORDER BY version DESC LIMIT 1""", (row["id"],)).fetchone()
+        quota_group = None
+        quarantine_windows = []
+        if admission is not None:
+            integration = admission["integration"]
+            quota_group = admission["quota_group"]
+            admission_windows = json.loads(admission["windows"] or "{}")
+            reservation_windows = [r["window"] for r in db.execute(
+                "SELECT DISTINCT window FROM capacity_reservations WHERE attempt_id=?",
+                (row["id"],)).fetchall()]
+            # attribution is always conservative: every reserved/admitted window.
+            # Narrowing by provider error prose was removed after four adversarial
+            # review rounds each found new under-quarantine paths — the failure
+            # direction of a wrong narrow is workers launched into genuinely
+            # exhausted capacity. The wedge cost of over-attribution is bounded
+            # by window reset times and mitigated by cross-family failover.
+            quarantine_windows = sorted(
+                set(reservation_windows) | set(admission_windows.keys()))
+            # Machine reset evidence comes only from structured provider probe
+            # data captured in the admission windows — never parsed from prose.
+            reset_map = {}
+            for window in quarantine_windows:
+                window_evidence = admission_windows.get(window) or {}
+                reset_value = window_evidence.get("reset_ts")
+                if (isinstance(reset_value, (int, float))
+                        and not isinstance(reset_value, bool)
+                        and math.isfinite(reset_value) and reset_value > now):
+                    reset_map[window] = reset_value
+            if quarantine_windows:
+                CAP.record_exhaustion_observation(
+                    db, integration, quota_group, quarantine_windows,
+                    {"attempt_id": row["id"], "task_id": task_id,
+                     "outcome": outcome["outcome"], "detail": outcome.get("detail"),
+                     "error_class": outcome.get("error_class"),
+                     "reset_evidence_text": outcome.get("reset_evidence")},
+                    reset_ts=reset_map, now=now)
+
+        # if this attempt was itself a failover replacement, its chain link is spent
+        db.execute("""UPDATE failover_lineage SET status='exhausted', updated_ts=?
+            WHERE replacement_attempt_id=? AND status IN ('dispatched','deferred')""",
+                   (now, row["id"]))
+
+        if checkout is None or pol is None:
+            decision, gate_evidence = "block", {
+                "reason": "failover gates could not be evaluated without checkout "
+                          "and policy context; failing closed to human review"}
+        else:
+            decision, gate_evidence = evaluate_failover_gates(
+                db, fresh, row, outcome, checkout, pol, now=now)
+        gate_evidence["quota_group"] = quota_group
+        gate_evidence["quarantine_windows"] = quarantine_windows
+        transition_data = {"detail": detail, "outcome": outcome["outcome"],
+                           "failover_decision": decision, "gate_evidence": gate_evidence}
+        if outcome.get("reset_evidence"):
+            transition_data["reset_evidence"] = outcome["reset_evidence"]
+
+        if decision == "failover":
+            used = gate_evidence["failover_closures_used"]
+            lineage_index = failover_replacements_used(db, task_id, row["phase"]) + 1
+            lineage_id = record_failover_lineage(
+                db, task_id, row["phase"], row["role"], row["id"], lineage_index,
+                {"gate_evidence": {k: v for k, v in gate_evidence.items()
+                                   if k != "mutating_actions"},
+                 "exhausted_outcome": outcome["outcome"]})
+            transition_data["failover_lineage_id"] = lineage_id
+            TS.transition(db, task_id, fresh["version"], "coordinator", "capacity-failover",
+                          transition_data, state=active_state_for_role(row["role"]),
+                          phase=row["role"], owner=None,
+                          next_action=f"dispatch failover replacement for {row['role']}")
+            return status, (detail + f"; bounded failover replacement "
+                            f"within {used}/{gate_evidence['failover_count_bound']} "
+                            "exhausted-closure bound admitted")
+        if decision == "defer":
+            reset_note = ""
+            if outcome.get("reset_evidence"):
+                reset_note = f"; reset evidence: {outcome['reset_evidence']}"
+            TS.transition(db, task_id, fresh["version"], "coordinator", "capacity-deferred",
+                          transition_data, state="deferred", owner=None,
+                          return_phase=row["role"],
+                          next_action=("resume when shared quota capacity returns: "
+                                       "bounded failover count exhausted" + reset_note))
+            return status, detail + "; bounded failover count exhausted, deferred"
         TS.transition(db, task_id, fresh["version"], "coordinator", status,
-                      {"detail": detail, "outcome": outcome["outcome"]},
-                      state="blocked", owner=None,
-                      next_action="human review required: " + detail[:120])
-    return status, detail
+                      transition_data, state="blocked", owner=None,
+                      next_action="human review required: " + gate_evidence["reason"][:110])
+        return status, detail + "; " + gate_evidence["reason"]
 
 
 def resume(db, task, checkout, inventory, pol, launcher, root=None, now=None,
@@ -1589,7 +2048,8 @@ def resume(db, task, checkout, inventory, pol, launcher, root=None, now=None,
                             return "waiting", (f"worker exited successfully; waiting up to {grace}s "
                                                f"for the result artifact to settle for {row['id']}")
                     return close_terminal_outcome(db, task_id, row, outcome, pin, grace,
-                                                  probe_cache=quota_probe_cache)
+                                                  probe_cache=quota_probe_cache,
+                                                  checkout=checkout, pol=pol, now=now)
                 if pin["status"] == "unsupported":
                     return block_pin_failure(db, task_id, row["id"], "pin-unverified", pin["detail"],
                                   probe_cache=quota_probe_cache)

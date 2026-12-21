@@ -48,7 +48,6 @@ _RESET_PATTERN = re.compile(
     # and newline-separated numbers belong to unrelated text
     r"resets in ((?:\d+[ \t]*(?:hours?|days?|minutes?|seconds?|[dhms](?![a-z]))[ \t]*)+)",
     re.IGNORECASE)
-_WINDOW_PATTERN = re.compile(r"(\d+)[ -](hour|day|week)(?:ly)?\b", re.IGNORECASE)
 _RATE_LIMIT_PATTERN = re.compile(
     r"\b429\b|rate[ -]?limit|too many requests", re.IGNORECASE)
 
@@ -58,25 +57,22 @@ def classify_provider_error(text):
 
     Returns ``usage-limit`` only for high-confidence structured or tightly
     patterned exhaustion evidence; bare HTTP 429/rate-limiting stays generic.
-    Reset/window evidence is preserved as raw provider text when present.
+    Reset evidence is preserved as raw provider text when present.
     """
     if not isinstance(text, str) or not text.strip():
         return None
     exhausted = "RESOURCE_EXHAUSTED" in text or any(
         p.search(text) for p in _USAGE_LIMIT_PATTERNS)
     reset = _RESET_PATTERN.search(text)
-    window = _WINDOW_PATTERN.search(text)
     if exhausted:
         return {
             "class": "usage-limit",
             "reset_evidence": reset.group(0).rstrip() if reset else None,
-            "window_evidence": window.group(0) if window else None,
         }
     return {
         "class": "generic",
         "rate_limited": bool(_RATE_LIMIT_PATTERN.search(text)),
         "reset_evidence": None,
-        "window_evidence": None,
     }
 
 
@@ -265,6 +261,7 @@ def normalize_agy_terminal(scan, process, now=None):
         "partial_usage_observed": scan.get("partial_usage_observed", False),
         "mutating_actions": scan.get("mutating_actions", []),
         "malformed_events": scan.get("malformed_events", 0),
+        "scan_error": scan.get("scan_error"),
         "conversation_id": scan.get("conversation_id"),
         "stream_log": scan.get("path"),
     }
@@ -285,12 +282,11 @@ def normalize_agy_terminal(scan, process, now=None):
             return base
         error = terminal.get("error") or terminal.get("status") or "terminal result"
         classification = classify_provider_error(str(error))
-        base["error_text"] = str(error)[:2000]
+        base["error_text"] = str(error)[:10000]
         base["finished_reason"] = terminal.get("finished_reason")
         if classification and classification["class"] == "usage-limit":
             base.update(outcome="capacity-exhausted", error_class="usage-limit",
                         reset_evidence=classification.get("reset_evidence"),
-                        window_evidence=classification.get("window_evidence"),
                         detail=f"stream-json terminal result is high-confidence exhaustion: {error}")
         else:
             base.update(outcome="failed", error_class="generic",

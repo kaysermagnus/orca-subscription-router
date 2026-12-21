@@ -3,6 +3,7 @@ these tests never launch a real agent."""
 import hashlib
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -2051,7 +2052,11 @@ class TestTerminalOutcomeResume(ExecCase):
         self.assertEqual(len(self.launched), 1)
 
     def test_observed_exhaustion_shape_closes_capacity_exhausted_without_corrections(self):
-        """Regression: verified init, then usage-limit ERROR, no artifact — must not wait forever."""
+        """Regression: verified init, then usage-limit ERROR, no artifact — must not wait forever.
+
+        With only same-group alternatives in inventory, the failover decision is
+        made (zero effect proven) but the replacement cannot be admitted: the
+        task defers instead of retrying the exhausted group."""
         tid, inv, row, evidence = self.start_agy()
         self.write_stream(row, evidence, [agy_init_event(self.checkout),
                                           agy_result_error(REAL_EXHAUSTION_ERROR)])
@@ -2059,7 +2064,6 @@ class TestTerminalOutcomeResume(ExecCase):
         self.assertEqual(action, "capacity-exhausted", detail)
         self.assertIn("Resets in 4h47m24s", detail)
         task = TS.get_task(self.db, tid)
-        self.assertEqual(task["state"], "blocked")
         self.assertEqual(task["corrections_total"], 0)
         attempt = self.attempt_row(tid)
         self.assertEqual(attempt["status"], "capacity-exhausted")
@@ -2071,6 +2075,35 @@ class TestTerminalOutcomeResume(ExecCase):
         self.assertTrue(reservations)
         self.assertTrue(all(r["status"] == "reconciled" for r in reservations),
                         [r["status"] for r in reservations])
+        self.assertEqual(len(self.launched), 1)
+        # failover was decided: zero mutating actions, unchanged checkout
+        self.assertEqual(task["state"], "researching", task["next_action"])
+        lineage = self.db.execute(
+            "SELECT * FROM failover_lineage WHERE task_id=?", (tid,)).fetchall()
+        self.assertEqual(len(lineage), 1)
+        self.assertEqual(lineage[0]["status"], "pending")
+        self.assertEqual(lineage[0]["exhausted_attempt_id"], attempt["id"])
+        # durable quarantine: exhaustion observations recorded per reservation window
+        observations = self.db.execute(
+            "SELECT * FROM quota_observations WHERE kind='exhaustion'").fetchall()
+        self.assertTrue(observations)
+        self.assertTrue(all(json.loads(o["evidence"]).get("attempt_id") == attempt["id"]
+                            for o in observations))
+        # correction invariance: failure signatures untouched
+        self.assertEqual(task["failure_counts"], {})
+        # the replacement dispatch cannot admit: every candidate is in the
+        # quarantined group, so the task defers instead of retrying it
+        action, detail = self.resume(tid, inv, terminal_probe=probe_state("running"))
+        self.assertEqual(action, "deferred", detail)
+        task = TS.get_task(self.db, tid)
+        self.assertEqual(task["state"], "deferred")
+        self.assertIn("quarantined", detail)
+        self.assertEqual(len(self.launched), 1)
+        lineage = self.db.execute(
+            "SELECT * FROM failover_lineage WHERE task_id=?", (tid,)).fetchall()
+        self.assertEqual(lineage[0]["status"], "deferred")
+        # and the deferral is stable: no retry storm, no further launches
+        self.resume(tid, inv, terminal_probe=probe_state("running"))
         self.assertEqual(len(self.launched), 1)
 
     def test_terminal_success_within_grace_waits_for_artifact(self):
@@ -2169,7 +2202,7 @@ class TestTerminalOutcomeResume(ExecCase):
                                           agy_result_error(REAL_EXHAUSTION_ERROR)])
         original = TS.transition
         def boom(db, task_id, version, actor, kind, *args, **kwargs):
-            if kind == "capacity-exhausted":
+            if kind == "capacity-failover":
                 raise TS.TransitionError("forced stale version")
             return original(db, task_id, version, actor, kind, *args, **kwargs)
         TS.transition = boom
@@ -2181,7 +2214,10 @@ class TestTerminalOutcomeResume(ExecCase):
         # the attempt close must have rolled back with the failed transition
         self.assertEqual(self.attempt_row(tid)["status"], "dispatched")
         task = TS.get_task(self.db, tid)
-        self.assertNotEqual(task["state"], "blocked")
+        events = self.db.execute(
+            "SELECT kind FROM events WHERE task_id=? AND kind='capacity-failover'",
+            (tid,)).fetchall()
+        self.assertFalse(events)
         # the reservation reconciliation must have rolled back with it: rows
         # stay active rather than partially reconciled
         rows = self.db.execute(
@@ -2190,15 +2226,23 @@ class TestTerminalOutcomeResume(ExecCase):
         self.assertTrue(rows)
         self.assertTrue(all(r["status"] == "active" for r in rows),
                         [r["status"] for r in rows])
-        # and the next resume retries the close cleanly
+        # quarantine recording and lineage are inside the same transaction:
+        # nothing partially persists
+        self.assertEqual(self.db.execute(
+            "SELECT COUNT(*) c FROM quota_observations").fetchone()["c"], 0)
+        self.assertEqual(self.db.execute(
+            "SELECT COUNT(*) c FROM failover_lineage").fetchone()["c"], 0)
+        # and the next resume retries the close cleanly and exactly once
         action, detail = self.resume(tid, inv, terminal_probe=probe_state("running"))
         self.assertEqual(action, "capacity-exhausted", detail)
-        self.assertEqual(TS.get_task(self.db, tid)["state"], "blocked")
+        self.assertEqual(TS.get_task(self.db, tid)["state"], "researching")
         rows = self.db.execute(
             "SELECT status FROM capacity_reservations WHERE attempt_id=?",
             (row["id"],)).fetchall()
         self.assertTrue(all(r["status"] == "reconciled" for r in rows),
                         [r["status"] for r in rows])
+        self.assertEqual(self.db.execute(
+            "SELECT COUNT(*) c FROM failover_lineage").fetchone()["c"], 1)
 
     def test_unwitnessed_exit_reservation_terminal_ts_is_observation(self):
         tid, inv, row, evidence = self.start_agy()
@@ -2380,3 +2424,640 @@ class TestTerminalOutcomeResume(ExecCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def agy_tool_step(name, index=5, state="DONE", conversation="conv-test"):
+    return {"event": "step_update", "step_update": {
+        "conversation_id": conversation, "step_index": index, "state": state,
+        "step_type": "tool", "tool_name": name,
+        "tool_info": {"name": name, "parameters": {}}}}
+
+
+class TestCapacityFailover(ExecCase):
+    """4.3/4.4: bounded effect-aware failover after capacity exhaustion."""
+
+    def start_agy_multi(self):
+        inv = [frontier("antigravity", "gemini-4-neon", "google", 0.9, ctx=1000000),
+               frontier("antigravity", "claude-opus-5-5", "anthropic", 0.9)]
+        tid, action, detail = EX.run_task(self.db, "implement a small feature", self.checkout,
+                                          inv, self.pol, self.launcher,
+                                          allow_supervised_read_only=True, **capacity_kwargs())
+        self.assertEqual(action, "dispatched", detail)
+        row = self.db.execute(
+            "SELECT id, evidence FROM attempts WHERE task_id=?", (tid,)).fetchone()
+        return tid, inv, row, json.loads(row["evidence"])
+
+    def write_stream(self, row, evidence, events, age_seconds=None):
+        path = evidence["receipt"]["runtime_pin"]["stream_log"]
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as f:
+            for event in events:
+                f.write(json.dumps(event) + "\n")
+        if age_seconds:
+            old = time.time() - age_seconds
+            os.utime(path, (old, old))
+        return path
+
+    def resume(self, tid, inv, **extra):
+        task = TS.get_task(self.db, tid)
+        kwargs = {**capacity_kwargs(), **extra}
+        return EX.resume(self.db, task, self.checkout, inv, self.pol, self.launcher,
+                         allow_supervised_read_only=True, **kwargs)
+
+    def attempt_row(self, tid):
+        row = self.db.execute(
+            "SELECT * FROM attempts WHERE task_id=? ORDER BY started_ts DESC LIMIT 1",
+            (tid,)).fetchone()
+        return row
+
+    def exhaust_stream(self, row, evidence, events=None):
+        stream = events if events is not None else [
+            agy_init_event(self.checkout), agy_result_error(REAL_EXHAUSTION_ERROR)]
+        return self.write_stream(row, evidence, stream)
+
+    def lineage_rows(self, tid):
+        return self.db.execute(
+            "SELECT * FROM failover_lineage WHERE task_id=? ORDER BY failover_index",
+            (tid,)).fetchall()
+
+    def close_first_exhaustion(self, tid, inv, row, evidence, events=None):
+        self.exhaust_stream(row, evidence, events=events)
+        action, detail = self.resume(tid, inv, terminal_probe=probe_state("running"))
+        self.assertEqual(action, "capacity-exhausted", detail)
+        return detail
+
+    def test_readonly_failover_admits_independent_group_replacement(self):
+        """Spec: read-only review/research dies pre-effect — a different eligible
+        model in a fresh attempt, never a correction."""
+        tid, inv, row, evidence = self.start_agy_multi()
+        first_attempt = row["id"]
+        self.close_first_exhaustion(tid, inv, row, evidence)
+        # replacement dispatch: quarantined gemini group is excluded, claude is admitted
+        action, detail = self.resume(tid, inv, terminal_probe=probe_state("running"))
+        self.assertEqual(action, "dispatched", detail)
+        self.assertEqual(len(self.launched), 2)
+        replacement = self.launched[-1]
+        self.assertEqual(replacement["model"], "claude-opus-5-5")
+        replacement_id = replacement["metadata"]["attempt_id"]
+        self.assertNotEqual(replacement_id, first_attempt)
+        # lineage binds the replacement exactly once and preserves the count
+        rows = self.lineage_rows(tid)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["status"], "dispatched")
+        self.assertEqual(rows[0]["replacement_attempt_id"], replacement_id)
+        self.assertEqual(rows[0]["exhausted_attempt_id"], first_attempt)
+        self.assertEqual(rows[0]["failover_index"], 1)
+        # correction counters and failure signatures are invariant
+        task = TS.get_task(self.db, tid)
+        self.assertEqual(task["corrections_total"], 0)
+        self.assertEqual(task["failure_counts"], {})
+        # the replacement's admission is not in the quarantined group
+        admissions = self.db.execute(
+            "SELECT * FROM capacity_admissions WHERE attempt_id=?", (replacement_id,)).fetchall()
+        final = [a for a in admissions if a["status"] == "final"]
+        self.assertTrue(final)
+        self.assertNotEqual(final[0]["quota_group"],
+                            self.db.execute("SELECT quota_group FROM capacity_admissions "
+                                            "WHERE attempt_id=? AND status='final'",
+                                            (first_attempt,)).fetchone()["quota_group"])
+
+    def test_failover_loop_beyond_bounded_count_defers(self):
+        """Spec: successive replacements also exhausting beyond the bound defer
+        rather than continuously consuming quota."""
+        tid, inv, row, evidence = self.start_agy_multi()
+        self.close_first_exhaustion(tid, inv, row, evidence)
+        action, detail = self.resume(tid, inv, terminal_probe=probe_state("running"))
+        self.assertEqual(action, "dispatched", detail)
+        self.assertEqual(len(self.launched), 2)
+        # the replacement also dies of capacity exhaustion
+        repl_row = self.attempt_row(tid)
+        repl_evidence = json.loads(repl_row["evidence"])
+        self.close_first_exhaustion(tid, inv, repl_row, repl_evidence)
+        # the bounded count (default 1) is now exhausted: defer, never a third worker
+        task = TS.get_task(self.db, tid)
+        self.assertEqual(task["state"], "deferred", task["next_action"])
+        self.assertIn("bounded failover count exhausted", task["next_action"])
+        rows = self.lineage_rows(tid)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["status"], "exhausted")
+        for _ in range(2):
+            action, detail = self.resume(tid, inv, terminal_probe=probe_state("running"))
+            self.assertNotEqual(action, "dispatched", detail)
+        self.assertEqual(len(self.launched), 2)
+
+    def test_failover_count_survives_resume_reconnect(self):
+        """Spec: persisted failover lineage preserves the bounded count across resume."""
+        tid, inv, row, evidence = self.start_agy_multi()
+        self.close_first_exhaustion(tid, inv, row, evidence)
+        self.resume(tid, inv, terminal_probe=probe_state("running"))
+        repl_row = self.attempt_row(tid)
+        repl_evidence = json.loads(repl_row["evidence"])
+        self.close_first_exhaustion(tid, inv, repl_row, repl_evidence)
+        self.assertEqual(TS.get_task(self.db, tid)["state"], "deferred")
+        # simulate a coordinator crash: brand-new connection to the same store
+        self.db.close()
+        self.db = TS.connect()
+        rows = self.lineage_rows(tid)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(EX.failover_replacements_used(self.db, tid, rows[0]["phase"]), 1)
+        for _ in range(2):
+            action, detail = self.resume(tid, inv, terminal_probe=probe_state("running"))
+            self.assertNotEqual(action, "dispatched", detail)
+        self.assertEqual(len(self.launched), 2)
+
+    def drive_to_implement_multi(self, tid, inv):
+        task = TS.get_task(self.db, tid)
+        for role in ("research", "plan"):
+            if task["phase"] == role:
+                self.artifact(task, role)
+                self.resume(tid, inv, terminal_probe=probe_state("running"))
+                task = TS.get_task(self.db, tid)
+        self.assertEqual(task["phase"], "implement")
+        return task
+
+    def test_mutable_worker_zero_effect_failover_admitted(self):
+        """Spec: implementation worker dies with authoritative zero-effect proof —
+        a bounded replacement implementation worker may be admitted."""
+        tid, inv, row, evidence = self.start_agy_multi()
+        self.drive_to_implement_multi(tid, inv)
+        impl_row = self.attempt_row(tid)
+        impl_evidence = json.loads(impl_row["evidence"])
+        self.assertEqual(impl_row["role"], "implement")
+        # stream shows only read-only investigation before the exhaustion
+        self.exhaust_stream(impl_row, impl_evidence, events=[
+            agy_init_event(self.checkout), agy_tool_step("read_file"),
+            agy_result_error(REAL_EXHAUSTION_ERROR)])
+        action, detail = self.resume(tid, inv, terminal_probe=probe_state("running"))
+        self.assertEqual(action, "capacity-exhausted", detail)
+        task = TS.get_task(self.db, tid)
+        self.assertEqual(task["state"], "implementing", task["next_action"])
+        rows = self.lineage_rows(tid)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["role"], "implement")
+        action, detail = self.resume(tid, inv, terminal_probe=probe_state("running"))
+        self.assertEqual(action, "dispatched", detail)
+        replacement = self.launched[-1]
+        self.assertEqual(replacement["model"], "claude-opus-5-5")
+
+    def test_mutable_worker_mutation_evidence_never_duplicates_writer(self):
+        """Spec: implementation worker dies after mutating — checkpoint evidence
+        is preserved and no duplicate writer ever starts."""
+        tid, inv, row, evidence = self.start_agy_multi()
+        self.drive_to_implement_multi(tid, inv)
+        impl_row = self.attempt_row(tid)
+        impl_evidence = json.loads(impl_row["evidence"])
+        self.exhaust_stream(impl_row, impl_evidence, events=[
+            agy_init_event(self.checkout), agy_tool_step("write_file"),
+            agy_result_error(REAL_EXHAUSTION_ERROR)])
+        action, detail = self.resume(tid, inv, terminal_probe=probe_state("running"))
+        self.assertEqual(action, "capacity-exhausted", detail)
+        task = TS.get_task(self.db, tid)
+        self.assertEqual(task["state"], "blocked", task["next_action"])
+        self.assertIn("mutation", task["next_action"])
+        # no lineage, no replacement — the checkpoint evidence is preserved in the close
+        self.assertFalse(self.lineage_rows(tid))
+        events = self.db.execute(
+            "SELECT data FROM events WHERE task_id=? AND kind='capacity-exhausted'",
+            (tid,)).fetchall()
+        self.assertTrue(events)
+        data = json.loads(events[0]["data"])
+        self.assertEqual(data["failover_decision"], "block")
+        self.assertIn("mutating_actions", data["gate_evidence"])
+        for _ in range(2):
+            action, _ = self.resume(tid, inv, terminal_probe=probe_state("running"))
+            self.assertNotEqual(action, "dispatched")
+        self.assertEqual(len(self.launched), 3)  # research, plan, implement only
+
+    def test_changed_checkout_blocks_failover(self):
+        """Spec gate: the coordinator checkout fingerprint must be unchanged."""
+        tid, inv, row, evidence = self.start_agy_multi()
+        # modify the checkout after dispatch: fingerprint no longer matches
+        with open(os.path.join(self.checkout, "interference.txt"), "w") as f:
+            f.write("external write")
+        self.exhaust_stream(row, evidence)
+        action, detail = self.resume(tid, inv, terminal_probe=probe_state("running"))
+        self.assertEqual(action, "capacity-exhausted", detail)
+        task = TS.get_task(self.db, tid)
+        self.assertEqual(task["state"], "blocked", task["next_action"])
+        self.assertIn("fingerprint", task["next_action"])
+        self.assertFalse(self.lineage_rows(tid))
+        self.assertEqual(len(self.launched), 1)
+
+    def test_failover_replacement_respects_family_independence(self):
+        """Failover never weakens review/planner family independence: the
+        replacement dispatch shares capacity_candidates with every dispatch,
+        so the independence exclusion cannot be bypassed. This test exercises
+        the mechanism directly at critical level, where independence is
+        actually required (at medium level it is deliberately off)."""
+        inv = [frontier("antigravity", "gemini-4-neon", "google", 0.9, ctx=1000000),
+               frontier("antigravity", "claude-opus-5-5", "anthropic", 0.9)]
+        tid, action, detail = EX.run_task(self.db, "migrate the payment authentication system",
+                                          self.checkout, inv, self.pol, self.launcher,
+                                          allow_supervised_read_only=True, **capacity_kwargs())
+        task = TS.get_task(self.db, tid)
+        # critical classification is the premise that makes independence real;
+        # without it this test would be vacuous
+        from subr import plan as planmod
+        _, _, level, _, _ = planmod.classify(task["request"])
+        self.assertEqual(level, "critical")
+        self.assertTrue(EX.independent_review_required(task))
+        # record a planner attempt on the google family in durable evidence
+        self.db.execute("""INSERT INTO attempts
+            (id, task_id, phase, role, agent, model, started_ts, status, evidence)
+            VALUES ('att-plan-google', ?, 'plan', 'plan', 'antigravity',
+                    'gemini-4-neon', 1.0, 'finalized', '{}')""", (tid,))
+        self.db.execute("""INSERT INTO capacity_admissions
+            (id, lineage_id, version, task_id, attempt_id, role, agent, model, family,
+             integration, quota_group, windows, probe_ts, cost_estimate, alternatives,
+             blockers, instruction_fingerprint, status, created_ts)
+            VALUES ('adm-plan', 'adl-plan', 1, ?, 'att-plan-google', 'plan', 'antigravity',
+                    'gemini-4-neon', 'google', 'antigravity', 'Gemini Models', '{}', 1.0,
+                    '{}', '[]', '[]', 'fp-plan', 'final', 1.0)""", (tid,))
+        self.db.commit()
+        assignment = {"agent": "antigravity", "model": "claude-opus-5-5", "allocation": "frontier"}
+        candidates = EX.capacity_candidates(self.db, task, "review", assignment, inv, self.pol)
+        self.assertTrue(candidates)
+        families = {next(m2["family"] for m2 in inv if m2["model"] == c["model"]) for c in candidates}
+        self.assertNotIn("google", families)
+        self.assertIn("anthropic", families)
+
+    def test_defer_capacity_transition_conflict_still_closes_attempt(self):
+        """F9: a concurrent task transition conflicting with the deferral must
+        not leave the never-launched attempt 'dispatched' without a receipt —
+        that would wedge every later resume in recover_ambiguous_launch."""
+        tid, inv, row, evidence = self.start_agy_multi()
+        self.close_first_exhaustion(tid, inv, row, evidence)
+        # the failover is admitted; at the replacement dispatch, force the
+        # defer-time task transition to conflict exactly once
+        original_transition = TS.transition
+        state = {"raised": False}
+        def conflicting_transition(db, task_id, expected_version, actor, kind, data=None, **fields):
+            if kind == "capacity-deferred" and not state["raised"]:
+                state["raised"] = True
+                raise TS.TransitionError("simulated concurrent transition")
+            return original_transition(db, task_id, expected_version, actor, kind, data, **fields)
+        # make admission impossible so dispatch takes the defer path: exhaust
+        # every window in the probe
+        import unittest.mock as mock
+        no_capacity = fake_capacity_probe(groups={"Gemini Models": 0.0,
+                                                  "Claude and GPT models": 0.0})
+        with mock.patch.object(TS, "transition", conflicting_transition):
+            with self.assertRaises(TS.TransitionError):
+                self.resume(tid, inv, terminal_probe=probe_state("running"),
+                            capacity_probe=no_capacity)
+        attempt = self.attempt_row(tid)
+        self.assertNotEqual(attempt["status"], "dispatched")
+        self.assertIsNotNone(attempt["ended_ts"])
+
+    def test_exhaustion_quarantines_every_reserved_window_conservatively(self):
+        """Attribution is always conservative: even when the error prose names
+        a single window, every reserved window is quarantined. Prose-based
+        narrowing was removed after four adversarial review rounds each found
+        new under-quarantine paths — incorrect narrowing fails unsafe."""
+        tid, inv, row, evidence = self.start_agy_multi()
+        self.close_first_exhaustion(tid, inv, row, evidence)
+        rows = self.db.execute("""SELECT DISTINCT window FROM quota_observations
+            WHERE kind='exhaustion'""").fetchall()
+        self.assertEqual(sorted(r["window"] for r in rows), ["5h", "weekly"])
+
+    def test_exhaustion_without_window_prose_still_quarantines_all(self):
+        """Error text naming no window at all quarantines every reserved
+        window — the same conservative outcome as precise-looking prose."""
+        tid, inv, row, evidence = self.start_agy_multi()
+        error = "usage limit reached for Claude models. Resets in 4h47m24s."
+        self.close_first_exhaustion(
+            tid, inv, row, evidence,
+            events=[agy_init_event(self.checkout), agy_result_error(error)])
+        rows = self.db.execute("""SELECT DISTINCT window FROM quota_observations
+            WHERE kind='exhaustion'""").fetchall()
+        self.assertEqual(sorted(r["window"] for r in rows), ["5h", "weekly"])
+
+    def test_narrowing_prose_never_reduces_quarantine(self):
+        """Regression invariant: no error text — however precisely it appears
+        to identify one window — may reduce the quarantine below every
+        reserved window. This is the safety invariant the deleted attribution
+        heuristic kept violating."""
+        tid, inv, row, evidence = self.start_agy_multi()
+        error = "weekly usage limit reached for Claude models. Resets in 5 hours."
+        self.close_first_exhaustion(
+            tid, inv, row, evidence,
+            events=[agy_init_event(self.checkout), agy_result_error(error)])
+        rows = self.db.execute("""SELECT DISTINCT window FROM quota_observations
+            WHERE kind='exhaustion'""").fetchall()
+        self.assertEqual(sorted(r["window"] for r in rows), ["5h", "weekly"])
+
+    def test_malformed_stream_lines_block_failover(self):
+        """F3: unparseable stream lines may hide a mutating step — zero effect
+        is unprovable, so the outcome blocks instead of failing over."""
+        tid, inv, row, evidence = self.start_agy_multi()
+        stream_path = evidence["receipt"]["runtime_pin"]["stream_log"]
+        os.makedirs(os.path.dirname(stream_path), exist_ok=True)
+        with open(stream_path, "w") as f:
+            f.write(json.dumps(agy_init_event(self.checkout)) + "\n")
+            f.write("{this is not json — possibly a truncated mutating step\n")
+            f.write(json.dumps(agy_result_error(REAL_EXHAUSTION_ERROR)) + "\n")
+        action, detail = self.resume(tid, inv, terminal_probe=probe_state("running"))
+        self.assertEqual(action, "capacity-exhausted", detail)
+        task = TS.get_task(self.db, tid)
+        self.assertEqual(task["state"], "blocked", detail)
+        self.assertIn("unparseable", detail)
+        self.assertEqual(self.lineage_rows(tid), [])
+
+    def test_failover_gates_reject_missing_mutation_evidence_methods(self):
+        """F3: evidence methods without mutation scanning can never prove zero
+        externally visible effect."""
+        tid, inv, row, evidence = self.start_agy_multi()
+        task = TS.get_task(self.db, tid)
+        outcome = {"method": "devin-process-session", "mutating_actions": [],
+                   "outcome": "capacity-exhausted"}
+        decision, gate = EX.evaluate_failover_gates(
+            self.db, task, self.attempt_row(tid), outcome, self.checkout, self.pol)
+        self.assertEqual(decision, "block")
+        self.assertIn("mutation evidence is unavailable", gate["reason"])
+
+    def test_failover_gates_reject_scan_error_outcomes(self):
+        tid, inv, row, evidence = self.start_agy_multi()
+        task = TS.get_task(self.db, tid)
+        outcome = {"method": "agy-stream-json", "mutating_actions": [],
+                   "malformed_events": 0, "scan_error": "stream read truncated: x",
+                   "outcome": "capacity-exhausted"}
+        decision, gate = EX.evaluate_failover_gates(
+            self.db, task, self.attempt_row(tid), outcome, self.checkout, self.pol)
+        self.assertEqual(decision, "block")
+        self.assertIn("scan incomplete", gate["reason"])
+
+    def test_launch_failure_returns_lineage_to_pending_for_rebind(self):
+        """F5: a replacement whose launch verifiably fails pre-effect must not
+        wedge the failover chain — the retry rebinds the same lineage row."""
+        tid, inv, row, evidence = self.start_agy_multi()
+        self.close_first_exhaustion(tid, inv, row, evidence)
+        # make the next launch fail pre-effect exactly once
+        original = self.launcher
+        calls = {"n": 0}
+        def fail_once(*a, **k):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                from subr import launch as launchmod
+                raise launchmod.LaunchError("terminal registration failed")
+            return original(*a, **k)
+        self.launcher = fail_once
+        self.resume(tid, inv, terminal_probe=probe_state("running"))
+        rows = self.lineage_rows(tid)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["status"], "pending")
+        self.assertIsNone(rows[0]["replacement_attempt_id"])
+        # committed-state proof: a second connection must see the unbind and
+        # the task transition — same-connection reads cannot distinguish
+        # committed writes from a poisoned never-committing transaction chain
+        verify = sqlite3.connect(TS.db_path())
+        verify.row_factory = sqlite3.Row
+        try:
+            committed = verify.execute(
+                "SELECT status, replacement_attempt_id FROM failover_lineage WHERE task_id=?",
+                (tid,)).fetchone()
+            self.assertEqual(committed["status"], "pending")
+            self.assertIsNone(committed["replacement_attempt_id"])
+            committed_task = verify.execute(
+                "SELECT state FROM tasks WHERE id=?", (tid,)).fetchone()
+            self.assertEqual(committed_task["state"], "deferred")
+        finally:
+            verify.close()
+        # retry binds the same row to the attempt that actually launches
+        self.resume(tid, inv, terminal_probe=probe_state("running"))
+        rows = self.lineage_rows(tid)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["status"], "dispatched")
+        self.assertIsNotNone(rows[0]["replacement_attempt_id"])
+
+    def test_capacity_exhausted_closures_count_dead_workers_not_decisions(self):
+        """F7: the failover budget metric counts every capacity-exhausted
+        closure — including ones that blocked — so the close-time gate and the
+        dispatch-time backstop can never diverge."""
+        tid, inv, row, evidence = self.start_agy_multi()
+        # simulate a prior blocked exhaustion in this phase: one closure, no lineage
+        self.db.execute("""INSERT INTO attempts
+            (id, task_id, phase, role, agent, model, started_ts, ended_ts, status, evidence)
+            VALUES ('att-prior-blocked', ?, 'research', 'research', 'antigravity',
+                    'claude-opus-5-5', 1.0, 2.0, 'capacity-exhausted', '{}')""", (tid,))
+        self.db.commit()
+        self.assertEqual(EX.capacity_exhausted_closures(self.db, tid, "research"), 1)
+        # with the default bound of 1, one prior closure plus the current close
+        # must defer immediately — even though zero failover lineage rows exist
+        self.assertEqual(EX.failover_replacements_used(self.db, tid, "research"), 0)
+        detail = self.close_first_exhaustion(tid, inv, row, evidence)
+        task = TS.get_task(self.db, tid)
+        self.assertEqual(task["state"], "deferred", detail)
+        self.assertEqual(self.lineage_rows(tid), [])
+
+    def test_abandonment_marks_lineage_without_releasing_reservations(self):
+        """Spec 4.5/11: task abandonment ends dispatch without releasing active
+        or ambiguous reservations; open lineage rows become visibly abandoned."""
+        tid, inv, row, evidence = self.start_agy_multi()
+        self.close_first_exhaustion(tid, inv, row, evidence)
+        self.assertTrue(self.lineage_rows(tid))
+        # F11: the taskstore-level abandon ends open chain links itself — no
+        # caller-side helper wiring required
+        TS.abandon(self.db, tid, reason="operator gave up")
+        rows = self.lineage_rows(tid)
+        self.assertEqual(rows[0]["status"], "abandoned")
+        reservations = self.db.execute(
+            "SELECT status FROM capacity_reservations WHERE attempt_id=?", (row["id"],)).fetchall()
+        self.assertTrue(reservations)
+        self.assertTrue(all(r["status"] in ("active", "reconciled") for r in reservations),
+                        [r["status"] for r in reservations])
+        # abandoned tasks never dispatch again
+        action, detail = self.resume(tid, inv, terminal_probe=probe_state("running"))
+        self.assertNotEqual(action, "dispatched")
+        self.assertEqual(len(self.launched), 1)
+
+    def test_never_exhausted_group_cannot_exceed_bounded_count(self):
+        """Hole regression: with the bound exhausted, a retry must not dispatch
+        a replacement even in a group that never exhausted — the bound is
+        absolute per task+phase, not per group."""
+        pol = P.load_policy({"orchestration": {"capacity": {"failover_count": 0}}})
+        inv = [frontier("antigravity", "gemini-4-neon", "google", 0.9, ctx=1000000),
+               frontier("antigravity", "claude-opus-5-5", "anthropic", 0.9)]
+        tid, action, detail = EX.run_task(self.db, "implement a small feature", self.checkout,
+                                          inv, pol, self.launcher,
+                                          allow_supervised_read_only=True, **capacity_kwargs())
+        self.assertEqual(action, "dispatched", detail)
+        row = self.db.execute(
+            "SELECT id, evidence FROM attempts WHERE task_id=?", (tid,)).fetchone()
+        evidence = json.loads(row["evidence"])
+        self.exhaust_stream(row, evidence)
+        task = TS.get_task(self.db, tid)
+        action, detail = EX.resume(self.db, task, self.checkout, inv, pol, self.launcher,
+                                   allow_supervised_read_only=True,
+                                   terminal_probe=probe_state("running"), **capacity_kwargs())
+        self.assertEqual(action, "capacity-exhausted", detail)
+        task = TS.get_task(self.db, tid)
+        self.assertEqual(task["state"], "deferred", task["next_action"])
+        self.assertFalse(self.lineage_rows(tid))
+        # retries never admit the never-exhausted claude group either
+        for _ in range(3):
+            task = TS.get_task(self.db, tid)
+            action, detail = EX.resume(self.db, task, self.checkout, inv, pol, self.launcher,
+                                       allow_supervised_read_only=True,
+                                       terminal_probe=probe_state("running"), **capacity_kwargs())
+            self.assertNotEqual(action, "dispatched", detail)
+        self.assertEqual(len(self.launched), 1)
+
+    def test_deferral_operator_surface_names_group_reset_and_count(self):
+        """4.5: capacity-deferred tasks surface group/reset/count evidence,
+        never a generic failure."""
+        tid, inv, row, evidence = self.start_agy_multi()
+        self.close_first_exhaustion(tid, inv, row, evidence)
+        self.resume(tid, inv, terminal_probe=probe_state("running"))
+        repl_row = self.attempt_row(tid)
+        repl_evidence = json.loads(repl_row["evidence"])
+        self.close_first_exhaustion(tid, inv, repl_row, repl_evidence)
+        task = TS.get_task(self.db, tid)
+        self.assertEqual(task["state"], "deferred")
+        surface = EX.capacity_deferral_evidence(self.db, tid)
+        self.assertIsNotNone(surface)
+        self.assertEqual(surface["kind"], "capacity-deferred")
+        self.assertEqual(surface["failover_decision"], "defer")
+        # two workers closed capacity-exhausted in this phase: the closures
+        # metric counts quota-consuming dead workers, not admitted replacements
+        self.assertEqual(surface["failover_closures_used"], 2)
+        self.assertEqual(surface["failover_count_bound"], 1)
+        self.assertEqual(surface["quota_group"], "Claude and GPT models")
+        self.assertTrue(surface["exhaustion_observations"])
+        self.assertTrue(surface["failover_lineage"])
+        self.assertIn("reset", (surface.get("reset_evidence") or "").lower())
+        # never presented as a generic failure
+        self.assertNotIn("correction", task["next_action"])
+        self.assertIn("capacity", task["next_action"])
+
+    def test_live_closure_count_reaches_surface_through_role_only_events(self):
+        """R6 regression: capacity events carry 'role', never 'phase' — the
+        live closure lookup keyed on 'phase' was dead code. A thin deferral
+        episode with no count evidence in any event must still surface the
+        durable count from the attempts table."""
+        tid, inv, row, evidence = self.start_agy_multi()
+        # two capacity-exhausted closures for this task+phase in the durable table
+        self.close_first_exhaustion(tid, inv, row, evidence)
+        self.resume(tid, inv, terminal_probe=probe_state("running"))
+        repl_row = self.attempt_row(tid)
+        self.close_first_exhaustion(tid, inv, repl_row, json.loads(repl_row["evidence"]))
+        # overwrite the event log with a THIN deferral carrying only role —
+        # no gate evidence, no closures keys anywhere
+        self.db.execute("DELETE FROM events WHERE task_id=?", (tid,))
+        phase = self.db.execute("SELECT phase FROM attempts WHERE id=?",
+                                (row["id"],)).fetchone()["phase"]
+        self.db.execute("INSERT INTO events (task_id, ts, kind, actor, data) VALUES (?,?,?,?,?)",
+                        (tid, 9999999999.0, "capacity-deferred", "coordinator",
+                         json.dumps({"role": phase, "detail": "thin retry deferral"})))
+        self.db.commit()
+        surface = EX.capacity_deferral_evidence(self.db, tid)
+        self.assertIsNotNone(surface)
+        self.assertEqual(surface.get("failover_closures_used"), 2,
+                         "thin episodes must surface the live durable closure count")
+
+    def test_operator_surface_includes_human_resolution_identity(self):
+        """4.5: recorded human resolution identifies actor and evidence."""
+        tid, inv, row, evidence = self.start_agy_multi()
+        self.close_first_exhaustion(tid, inv, row, evidence)
+        CAP.human_resolve_attempt_reservations(
+            self.db, row["id"], "operator-cesar", "release-zero-usage",
+            "provider console confirms zero consumption")
+        surface = EX.capacity_deferral_evidence(self.db, tid)
+        resolutions = surface.get("human_resolutions") or []
+        self.assertTrue(resolutions)
+        self.assertEqual(resolutions[0]["actor"], "operator-cesar")
+        self.assertEqual(resolutions[0]["resolution"], "release-zero-usage")
+        self.assertIn("zero consumption", resolutions[0]["note"])
+
+    def test_counted_reservations_visible_in_operator_summary(self):
+        """4.5: ambiguous/active reservation blocks are visible with attempt identity."""
+        tid, inv, row, evidence = self.start_agy_multi()
+        summary = EX.capacity_operator_summary(self.db)
+        self.assertGreaterEqual(summary["counted_reservations"], 1)
+        attempt_ids = {r["attempt_id"] for r in summary["reservations"]}
+        self.assertIn(row["id"], attempt_ids)
+
+    def test_deferred_failover_chain_rebinds_on_later_retry(self):
+        """Regression: a failover chain whose first replacement dispatch deferred
+        must rebind to the attempt that eventually launches — not crash the
+        dispatch with a spurious exactly-once violation."""
+        tid, inv, row, evidence = self.start_agy_multi()
+        self.close_first_exhaustion(tid, inv, row, evidence)
+        # first retry: both groups effectively unadmittable — force claude's
+        # group to zero capacity so the replacement defers
+        depleted_probe = fake_capacity_probe(
+            groups={"Gemini Models": 0.0, "Claude and GPT models": 0.0})
+        task = TS.get_task(self.db, tid)
+        action, detail = EX.resume(self.db, task, self.checkout, inv, self.pol, self.launcher,
+                                   allow_supervised_read_only=True,
+                                   terminal_probe=probe_state("running"),
+                                   capacity_probe=depleted_probe,
+                                   quota_probe_cache=CAP.QuotaProbeCache())
+        self.assertNotEqual(action, "dispatched", detail)
+        self.assertEqual(TS.get_task(self.db, tid)["state"], "deferred")
+        rows = self.lineage_rows(tid)
+        self.assertEqual(rows[0]["status"], "deferred")
+        self.assertIsNone(rows[0]["replacement_attempt_id"])
+        # later retry with capacity back: the chain binds the launching attempt
+        action, detail = self.resume(tid, inv, terminal_probe=probe_state("running"))
+        self.assertEqual(action, "dispatched", detail)
+        rows = self.lineage_rows(tid)
+        self.assertEqual(rows[0]["status"], "dispatched")
+        self.assertEqual(rows[0]["replacement_attempt_id"],
+                         self.launched[-1]["metadata"]["attempt_id"])
+
+    def test_lost_receipt_ambiguity_never_triggers_failover(self):
+        """4.3: when the launch receipt is lost, even perfect stream exhaustion
+        evidence cannot prove exactly one matching worker reached unambiguous
+        termination — no close, no quarantine, no failover replacement."""
+        tid, inv, row, evidence = self.start_agy_multi()
+        # erase the receipt from attempt evidence: the launch is unwitnessed
+        stripped = dict(evidence)
+        stripped.pop("receipt", None)
+        self.db.execute("UPDATE attempts SET evidence=? WHERE id=?",
+                        (json.dumps(stripped), row["id"]))
+        self.db.commit()
+        self.exhaust_stream(row, evidence)
+        for _ in range(2):
+            action, detail = self.resume(tid, inv, terminal_probe=probe_state("running"),
+                                         recovery_launcher=None)
+            self.assertNotEqual(action, "dispatched", detail)
+            self.assertNotEqual(action, "capacity-exhausted", detail)
+        self.assertFalse(self.lineage_rows(tid))
+        self.assertEqual(self.db.execute(
+            "SELECT COUNT(*) c FROM quota_observations").fetchone()["c"], 0)
+        self.assertEqual(len(self.launched), 1)
+
+    def test_failover_lineage_unique_per_exhausted_attempt(self):
+        """each exhaustion in a chain produces exactly one lineage row keyed to
+        its own exhausted attempt — the audit trail never merges or repeats"""
+        pol = P.load_policy({"orchestration": {"capacity": {"failover_count": 2}}})
+        inv = [frontier("antigravity", "gemini-4-neon", "google", 0.9, ctx=1000000),
+               frontier("antigravity", "claude-opus-5-5", "anthropic", 0.9)]
+        tid, action, detail = EX.run_task(self.db, "implement a small feature", self.checkout,
+                                          inv, pol, self.launcher,
+                                          allow_supervised_read_only=True, **capacity_kwargs())
+        self.assertEqual(action, "dispatched", detail)
+        exhausted_ids = []
+        for _ in range(2):
+            row = self.db.execute(
+                "SELECT id, evidence FROM attempts WHERE task_id=? ORDER BY started_ts DESC LIMIT 1",
+                (tid,)).fetchone()
+            evidence = json.loads(row["evidence"])
+            self.exhaust_stream(row, evidence)
+            task = TS.get_task(self.db, tid)
+            action, detail = EX.resume(self.db, task, self.checkout, inv, pol, self.launcher,
+                                       allow_supervised_read_only=True,
+                                       terminal_probe=probe_state("running"), **capacity_kwargs())
+            self.assertEqual(action, "capacity-exhausted", detail)
+            exhausted_ids.append(row["id"])
+            # let the failover replacement dispatch
+            task = TS.get_task(self.db, tid)
+            action, detail = EX.resume(self.db, task, self.checkout, inv, pol, self.launcher,
+                                       allow_supervised_read_only=True,
+                                       terminal_probe=probe_state("running"), **capacity_kwargs())
+        rows = self.lineage_rows(tid)
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(sorted(r["exhausted_attempt_id"] for r in rows), sorted(exhausted_ids))
+        self.assertEqual(len({r["exhausted_attempt_id"] for r in rows}), 2)
+        self.assertEqual([r["failover_index"] for r in rows], [1, 2])
+

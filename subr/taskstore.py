@@ -550,9 +550,20 @@ def abandon(db, task_id, actor="user", reason=None):
         raise TransitionError(f"unknown task {task_id}")
     if task["state"] in TERMINAL_STATES:
         raise TransitionError(f"task already {task['state']}")
-    return transition(db, task_id, task["version"], actor, "abandoned",
-                      {"reason": reason}, state="abandoned", owner=None,
-                      next_action="none")
+    # the state transition and the lineage flip commit atomically: open
+    # failover chain links end with the task, whoever the caller is.
+    # abandonment never releases active or ambiguous reservations and never
+    # refunds the bounded failover count, but the lineage rows must not stay
+    # open forever. Composes with any surrounding write transaction.
+    with write_transaction(db):
+        result = transition(db, task_id, task["version"], actor, "abandoned",
+                            {"reason": reason}, state="abandoned", owner=None,
+                            next_action="none")
+        now = time.time()
+        db.execute("""UPDATE failover_lineage SET status='abandoned', updated_ts=?
+            WHERE task_id=? AND status IN ('pending','dispatched','deferred')""",
+            (now, task_id))
+    return result
 
 
 def answer(db, task_id, text, actor="user"):
