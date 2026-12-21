@@ -2,6 +2,7 @@
 these tests never launch a real agent."""
 import hashlib
 import json
+import math
 import os
 import sqlite3
 import subprocess
@@ -23,6 +24,7 @@ from subr import inventory as invmod
 from subr import launch as launchmod
 from subr import policy as P
 from subr import taskstore as TS
+from subr import terminal as TM
 from tests.test_plan import frontier, full_inventory, swe
 
 
@@ -2570,7 +2572,10 @@ class TestCapacityFailover(ExecCase):
         for role in ("research", "plan"):
             if task["phase"] == role:
                 self.artifact(task, role)
-                self.resume(tid, inv, terminal_probe=probe_state("running"))
+                # a completed artifact means the worker finished: driving phases
+                # with a running probe would hit the usage-settling defer, which
+                # is correct production behavior for genuinely-alive workers
+                self.resume(tid, inv, terminal_probe=probe_state("exited"))
                 task = TS.get_task(self.db, tid)
         self.assertEqual(task["phase"], "implement")
         return task
@@ -3060,4 +3065,754 @@ class TestCapacityFailover(ExecCase):
         self.assertEqual(sorted(r["exhausted_attempt_id"] for r in rows), sorted(exhausted_ids))
         self.assertEqual(len({r["exhausted_attempt_id"] for r in rows}), 2)
         self.assertEqual([r["failover_index"] for r in rows], [1, 2])
+
+class TestUsageAccounting(ExecCase):
+    """ws5 spec scenarios: raw usage extraction and idempotent normalized
+    accounting for successful and failed metered attempts."""
+
+    def with_conversion(self):
+        cap = self.pol["capacity"]
+        cap["quota_conversion_units_per_window"] = {
+            "antigravity": {"Gemini Models": {"5h": 100000, "weekly": 700000},
+                            "Claude and GPT models": {"5h": 100000, "weekly": 700000}}}
+        return cap
+
+    def start(self, conversion=True):
+        if conversion:
+            self.with_conversion()
+        inv = [frontier("antigravity", "gemini-4-neon", "google", 0.9, ctx=1000000)]
+        tid, action, detail = EX.run_task(self.db, "implement a small feature", self.checkout,
+                                          inv, self.pol, self.launcher,
+                                          allow_supervised_read_only=True, **capacity_kwargs())
+        self.assertEqual(action, "dispatched", detail)
+        row = self.db.execute("SELECT id, evidence FROM attempts WHERE task_id=?", (tid,)).fetchone()
+        return tid, inv, row, json.loads(row["evidence"])
+
+    def write_stream(self, evidence, events):
+        path = evidence["receipt"]["runtime_pin"]["stream_log"]
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as f:
+            for event in events:
+                f.write(json.dumps(event) + "\n")
+        return path
+
+    def resume(self, tid, inv):
+        return EX.resume(self.db, TS.get_task(self.db, tid), self.checkout, inv, self.pol,
+                         self.launcher, allow_supervised_read_only=True, **capacity_kwargs())
+
+    def usage_rows(self, attempt_id):
+        return self.db.execute("""SELECT * FROM usage_observations
+            WHERE attempt_id=? ORDER BY kind""", (attempt_id,)).fetchall()
+
+    def test_failed_review_still_records_consumption_once(self):
+        """Spec scenario: capacity exhaustion after reported usage — raw
+        counters recorded once even though no result artifact exists."""
+        tid, inv, row, evidence = self.start()
+        self.write_stream(evidence, [agy_init_event(self.checkout),
+                                     agy_result_error("5-hour third-party usage limit reached. Resets in 4h47m24s.")])
+        self.resume(tid, inv)
+        rows = self.usage_rows(row["id"])
+        terminal = [r for r in rows if r["kind"] == "terminal-cumulative"]
+        self.assertEqual(len(terminal), 1)
+        counters = json.loads(terminal[0]["counters"])
+        self.assertEqual(counters.get("input_tokens"), 500)
+        self.assertEqual(terminal[0]["session_identity"], "conv-test")
+
+    def test_repeated_recording_is_idempotent_no_op(self):
+        """Spec scenario: reapplying identical terminal evidence is a no-op."""
+        tid, inv, row, evidence = self.start()
+        kwargs = dict(db=self.db, attempt_id=row["id"], integration="antigravity",
+                      quota_group="Gemini Models", session_identity="conv-1",
+                      terminal_usage={"input_tokens": 1000, "output_tokens": 200},
+                      capacity_policy=self.pol["capacity"])
+        CAP.record_usage_observations(**kwargs)
+        first = self.usage_rows(row["id"])
+        CAP.record_usage_observations(**kwargs)
+        second = self.usage_rows(row["id"])
+        self.assertEqual([r["id"] for r in first], [r["id"] for r in second])
+        self.assertEqual(len(second), 1)
+
+    def test_terminal_cumulative_supersedes_partial_in_normalization(self):
+        """Spec scenario: partial usage before terminal cumulative — normalized
+        accounting uses the cumulative counters and never adds partials."""
+        tid, inv, row, evidence = self.start()
+        cap = self.with_conversion()
+        # the dispatch already created the real final admission + active
+        # reservations for this attempt — fractions math is what this verifies
+        result = CAP.record_usage_observations(
+            self.db, row["id"], "antigravity", "Gemini Models", "conv-1",
+            partial_usage={"input_tokens": 300, "output_tokens": 40},
+            terminal_usage={"input_tokens": 1000, "output_tokens": 200, "thinking_tokens": 0,
+                            "cache_read_tokens": 0, "total_tokens": 1200},
+            capacity_policy=cap)
+        self.assertTrue(result["superseded"])
+        # cumulative units: 1000 + 200 = 1200 — never plus the partial 340
+        self.assertAlmostEqual(result["usage_fractions"]["5h"], 1200 / 100000)
+        rows = self.usage_rows(row["id"])
+        partial_row = [r for r in rows if r["kind"] == "partial"][0]
+        self.assertIsNotNone(partial_row["superseded_by"])
+        terminal_row = [r for r in rows if r["kind"] == "terminal-cumulative"][0]
+        self.assertEqual(json.loads(terminal_row["normalized"])["weighted_units"], 1200)
+
+    def test_unknown_conversion_remains_unconverted_evidence(self):
+        """Spec: unknown conversion is labelled unconverted, never zero cost."""
+        tid, inv, row, evidence = self.start(conversion=False)
+        result = CAP.record_usage_observations(
+            self.db, row["id"], "antigravity", "Gemini Models", "conv-1",
+            terminal_usage={"input_tokens": 1000, "output_tokens": 200},
+            capacity_policy=self.pol["capacity"])
+        self.assertEqual(result["conversion"], "unconverted")
+        self.assertIsNone(result["usage_fractions"])
+        rows = self.usage_rows(row["id"])
+        self.assertEqual(rows[0]["conversion"], "unconverted")
+
+    def test_init_then_error_close_captures_usage_end_to_end(self):
+        """5.1: usage extraction works on the init-then-error stream shape."""
+        tid, inv, row, evidence = self.start()
+        self.write_stream(evidence, [agy_init_event(self.checkout),
+                                     agy_result_error("5-hour third-party usage limit reached. Resets in 4h47m24s.")])
+        self.resume(tid, inv)
+        rows = self.usage_rows(row["id"])
+        self.assertTrue(rows, "close must persist usage observations end to end")
+        self.assertTrue(any(r["kind"] == "terminal-cumulative" for r in rows))
+
+    def test_close_replaces_estimates_with_measured_actuals_in_ledger(self):
+        """Spec 5.2 core: understood units update the admission ledger — the
+        reservation's held estimate is replaced by the measured fraction at
+        close, so subsequent headroom reflects actual consumption."""
+        tid, inv, row, evidence = self.start()
+        before = self.db.execute("""SELECT window, reserved_fraction FROM capacity_reservations
+            WHERE attempt_id=? AND status='active'""", (row["id"],)).fetchall()
+        self.assertTrue(before, "dispatch must hold active reservations")
+        estimates = {r["window"]: r["reserved_fraction"] for r in before}
+        for w, est in estimates.items():
+            self.assertIsNotNone(est, f"dispatch must hold a numeric {w} estimate for this test to discriminate")
+        self.write_stream(evidence, [agy_init_event(self.checkout),
+                                     agy_result_error("5-hour third-party usage limit reached. Resets in 4h47m24s.")])
+        self.resume(tid, inv)
+        after = self.db.execute("""SELECT * FROM capacity_reservations
+            WHERE attempt_id=?""", (row["id"],)).fetchall()
+        self.assertTrue(after)
+        for r in after:
+            self.assertEqual(r["status"], "reconciled")
+            rev = json.loads(r["evidence"])
+            measured = rev.get("terminal_usage_fraction")
+            self.assertIsNotNone(measured, f"window {r['window']} must carry measured actuals")
+            # fixture usage: 500 input + 10 output = 510 units over 100000/700000
+            expected = 510 / (100000 if r["window"] == "5h" else 700000)
+            self.assertAlmostEqual(measured, expected, places=8)
+            self.assertAlmostEqual(r["reserved_fraction"], expected, places=8)
+            self.assertEqual(rev.get("original_estimated_fraction"), estimates[r["window"]])
+            self.assertNotEqual(estimates[r["window"]], expected,
+                                "test only discriminates when estimate differs from actuals")
+
+    def test_measured_consumption_reduces_subsequent_admission_headroom(self):
+        """Spec scenario: failed manual-evidence attempt affects admission —
+        subsequent admission evaluation sees the measured reduction, replacing
+        the estimate rather than adding to it."""
+        tid, inv, row, evidence = self.start()
+        windows = {"5h": {"remaining_fraction": 0.9, "reset_ts": None},
+                   "weekly": {"remaining_fraction": 0.9, "reset_ts": None}}
+        cost = CAP.estimate_cost("small prompt", {}, "implement", self.pol["capacity"],
+                                 integration="antigravity", quota_group="Gemini Models",
+                                 windows=list(windows))
+        # probe evidence captured before the close: its remaining fraction does
+        # not yet include the attempt's consumption, so the reconciled
+        # reservation must carry it — exactly the production admission case
+        probe_ts = time.time()
+        before = CAP.evaluate_capacity_fit(
+            self.db, "antigravity", "Gemini Models", windows, cost, probe_ts)
+        pre_5h = before["headroom"]["windows"]["5h"]["effective_remaining"]
+        self.write_stream(evidence, [agy_init_event(self.checkout),
+                                     agy_result_error("5-hour third-party usage limit reached. Resets in 4h47m24s.")])
+        self.resume(tid, inv)
+        after = CAP.evaluate_capacity_fit(
+            self.db, "antigravity", "Gemini Models", windows, cost, probe_ts)
+        post_5h = after["headroom"]["windows"]["5h"]["effective_remaining"]
+        # measured: 510 units / 100000 = 0.0051 of the 5h window; the estimate
+        # held at dispatch is replaced, so effective headroom is provider minus
+        # the measured fraction exactly
+        self.assertAlmostEqual(post_5h, 0.9 - 510 / 100000, places=8)
+        self.assertLess(post_5h, 0.9,
+                        "measured consumption must reduce admission headroom below the provider-reported fraction")
+        # replacing the large dispatch estimate with small measured actuals
+        # correctly FREES headroom — accounting moves either direction truthfully
+        self.assertGreater(post_5h, pre_5h)
+
+    def test_unconverted_close_never_zeroes_the_ledger(self):
+        """Spec: unknown conversion stays visible unconverted evidence — the
+        estimate stands as conservative consumption, never zero cost."""
+        # bounded fallback estimates exist at dispatch even though conversion
+        # is unknown — the test discriminates numeric preservation, not vacuity
+        self.pol["capacity"]["unknown_conversion_fractions"] = {"5h": 0.2, "weekly": 0.1}
+        tid, inv, row, evidence = self.start(conversion=False)
+        before = self.db.execute("""SELECT window, reserved_fraction FROM capacity_reservations
+            WHERE attempt_id=? AND status='active'""", (row["id"],)).fetchall()
+        estimates = {r["window"]: r["reserved_fraction"] for r in before}
+        self.write_stream(evidence, [agy_init_event(self.checkout),
+                                     agy_result_error("5-hour third-party usage limit reached. Resets in 4h47m24s.")])
+        self.resume(tid, inv)
+        after = self.db.execute("""SELECT * FROM capacity_reservations
+            WHERE attempt_id=?""", (row["id"],)).fetchall()
+        self.assertTrue(after)
+        for r in after:
+            rev = json.loads(r["evidence"])
+            self.assertIsNone(rev.get("terminal_usage_fraction"))
+            self.assertIsNotNone(estimates[r["window"]],
+                                 "fallback estimates must be numeric for this test to discriminate")
+            self.assertAlmostEqual(r["reserved_fraction"], estimates[r["window"]],
+                                   msg="unconverted consumption must keep the estimate, never zero")
+        rows = self.usage_rows(row["id"])
+        self.assertEqual([r["conversion"] for r in rows], ["unconverted"])
+
+    def test_successful_attempt_usage_recorded_end_to_end(self):
+        """Spec: successful attempts count too — the artifact-close path
+        records terminal counters and reconciles measured actuals."""
+        tid, inv, row, evidence = self.start()
+        self.with_conversion()
+        success = {"event": "result", "result": {
+            "conversation_id": "conv-test", "status": "SUCCESS", "response": "done",
+            "num_turns": 2, "duration_seconds": 30.0,
+            "usage": {"input_tokens": 900, "output_tokens": 100, "thinking_tokens": 0,
+                      "cache_read_tokens": 0, "total_tokens": 1000}}}
+        self.write_stream(evidence, [agy_init_event(self.checkout), success])
+        task = TS.get_task(self.db, tid)
+        self.artifact(task, task["phase"])
+        self.resume(tid, inv)
+        rows = self.usage_rows(row["id"])
+        terminal = [r for r in rows if r["kind"] == "terminal-cumulative"]
+        self.assertEqual(len(terminal), 1, "success close must record terminal usage")
+        self.assertEqual(json.loads(terminal[0]["counters"])["input_tokens"], 900)
+        self.assertEqual(terminal[0]["conversion"], "normalized")
+        reservations = self.db.execute("""SELECT * FROM capacity_reservations
+            WHERE attempt_id=?""", (row["id"],)).fetchall()
+        self.assertTrue(reservations)
+        for r in reservations:
+            rev = json.loads(r["evidence"])
+            expected = 1000 / (100000 if r["window"] == "5h" else 700000)
+            self.assertAlmostEqual(rev.get("terminal_usage_fraction"), expected, places=8)
+        attempt_row = self.db.execute("SELECT usage FROM attempts WHERE id=?",
+                                      (row["id"],)).fetchone()
+        self.assertIsNotNone(attempt_row["usage"],
+                             "the success close must persist counters on the attempt row")
+
+    def test_conflicting_terminal_evidence_never_rewrites_and_yields_no_fractions(self):
+        """Evidence corruption defense: a conflicting terminal reapplication
+        keeps the durable counters, flags the conflict, and returns no
+        fractions — the reservation estimate stands."""
+        tid, inv, row, evidence = self.start()
+        cap = self.with_conversion()
+        first = CAP.record_usage_observations(
+            self.db, row["id"], "antigravity", "Gemini Models", "conv-test",
+            terminal_usage={"input_tokens": 1000, "output_tokens": 200},
+            capacity_policy=cap)
+        self.assertEqual(first["conversion"], "normalized")
+        self.assertIsNotNone(first["usage_fractions"])
+        conflict = CAP.record_usage_observations(
+            self.db, row["id"], "antigravity", "Gemini Models", "conv-test",
+            terminal_usage={"input_tokens": 9999, "output_tokens": 200},
+            capacity_policy=cap)
+        self.assertTrue(conflict["conflict"])
+        self.assertIsNone(conflict["usage_fractions"])
+        rows = self.usage_rows(row["id"])
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(json.loads(rows[0]["counters"])["input_tokens"], 1000,
+                         "durable counters must never be silently rewritten")
+        self.assertEqual(rows[0]["conversion"], "normalized")
+        self.assertEqual(conflict["conversion"], "normalized",
+                         "result reports the durable row state, not the conflicting input")
+
+    def test_devin_usage_persists_without_admission_row(self):
+        """F8/spec: devin is unmetered — no capacity admission exists — yet
+        provider usage evidence must still persist keyed by attempt/session,
+        conversion unconverted, never feeding the admission ledger."""
+        inv = [swe("swe-2-1-high", "high")]
+        tid, action, detail = EX.run_task(self.db, "implement a small feature", self.checkout,
+                                          inv, self.pol, self.launcher,
+                                          allow_supervised_read_only=True, **capacity_kwargs())
+        self.assertEqual(action, "dispatched", detail)
+        row = self.db.execute("SELECT id, evidence FROM attempts WHERE task_id=?", (tid,)).fetchone()
+        admissions = self.db.execute(
+            "SELECT COUNT(*) FROM capacity_admissions WHERE attempt_id=?", (row["id"],)).fetchone()[0]
+        self.assertEqual(admissions, 0, "test premise: devin is unmetered, no admission row")
+        usage = {"input_tokens": 4200, "output_tokens": 300, "total_tokens": 4500}
+
+        def probe_with_usage(receipt, ev):
+            return {"session_id": "devin-sess-1", "usage": usage}
+
+        evidence = json.loads(row["evidence"])
+        task = TS.get_task(self.db, tid)
+        EX.resume(self.db, task, self.checkout, inv, self.pol, self.launcher,
+                  allow_supervised_read_only=True,
+                  terminal_probe=probe_state("exited"), session_probe=probe_with_usage,
+                  **capacity_kwargs())
+        rows = self.usage_rows(row["id"])
+        self.assertTrue(rows, "unmetered attempts must still persist raw usage evidence")
+        terminal = [r for r in rows if r["kind"] == "terminal-cumulative"]
+        self.assertEqual(len(terminal), 1)
+        self.assertEqual(terminal[0]["session_identity"], "devin-sess-1")
+        self.assertEqual(terminal[0]["conversion"], "unconverted",
+                         "no admission windows means nothing to convert against")
+        self.assertEqual(json.loads(terminal[0]["counters"])["input_tokens"], 4200)
+        # and no reconciliation side effects exist without reservations
+        reservations = self.db.execute(
+            "SELECT COUNT(*) FROM capacity_reservations WHERE attempt_id=?", (row["id"],)).fetchone()[0]
+        self.assertEqual(reservations, 0)
+
+    def test_partial_rollforward_updates_raw_counters_without_crashing(self):
+        """R2-F1: repeated partial applications must not crash on sqlite3.Row
+        access — counters roll forward for operator visibility, never normalize."""
+        tid, inv, row, evidence = self.start()
+        CAP.record_usage_observations(
+            self.db, row["id"], "antigravity", "Gemini Models", "conv-1",
+            partial_usage={"input_tokens": 300, "output_tokens": 40},
+            capacity_policy=self.pol["capacity"])
+        second = CAP.record_usage_observations(
+            self.db, row["id"], "antigravity", "Gemini Models", "conv-1",
+            partial_usage={"input_tokens": 500, "output_tokens": 60},
+            capacity_policy=self.pol["capacity"])
+        rows = self.usage_rows(row["id"])
+        partial = [r for r in rows if r["kind"] == "partial"]
+        self.assertEqual(len(partial), 1)
+        self.assertEqual(json.loads(partial[0]["counters"])["input_tokens"], 500,
+                         "counters must roll forward to the latest observation")
+        self.assertEqual(partial[0]["conversion"], "unconverted")
+        self.assertEqual(second["conversion"], "unconverted",
+                         "R2-F9: result reports durable state, never None")
+        self.assertIsNone(second["usage_fractions"])
+
+    def test_contradictory_terminal_stream_never_normalizes_usage(self):
+        """R2-F7: contradictory terminal events corrupt the evidence chain —
+        neither declaration's counters may replace the estimate, even when the
+        artifact close path performs the extraction."""
+        tid, inv, row, evidence = self.start()
+        events = [agy_init_event(self.checkout),
+                  {"event": "result", "result": {
+                      "conversation_id": "conv-test", "status": "SUCCESS", "response": "x",
+                      "num_turns": 1, "duration_seconds": 1.0,
+                      "usage": {"input_tokens": 10, "output_tokens": 5}}},
+                  {"event": "result", "result": {
+                      "conversation_id": "conv-test", "status": "ERROR",
+                      "usage": {"input_tokens": 10, "output_tokens": 5}}}]
+        self.write_stream(evidence, events)
+        # a valid result artifact forces the artifact close path — extraction
+        # runs and must distrust the contradictory stream. Without it the pass
+        # never closes and every assertion below passes vacuously.
+        artifact_path = evidence["artifact"]
+        os.makedirs(os.path.dirname(artifact_path), exist_ok=True)
+        full = self.db.execute("SELECT phase, role FROM attempts WHERE id=?", (row["id"],)).fetchone()
+        with open(artifact_path, "w") as f:
+            json.dump({"schema_version": 1, "task_id": tid, "attempt_id": row["id"],
+                       "phase": full["phase"], "role": full["role"], "status": "success",
+                       "summary": "ok"}, f)
+        before = self.db.execute("""SELECT window, reserved_fraction FROM capacity_reservations
+            WHERE attempt_id=? AND status='active'""", (row["id"],)).fetchall()
+        estimates = {r["window"]: r["reserved_fraction"] for r in before}
+        kwargs = dict(capacity_kwargs(), terminal_probe=probe_state("exited"))
+        action, detail = EX.resume(self.db, TS.get_task(self.db, tid), self.checkout, inv, self.pol,
+                  self.launcher, allow_supervised_read_only=True, **kwargs)
+        self.assertNotEqual(action, "waiting", detail)
+        attempt = self.db.execute("SELECT usage, evidence, ended_ts FROM attempts WHERE id=?",
+                                  (row["id"],)).fetchone()
+        self.assertIsNotNone(attempt["ended_ts"], "the artifact close must actually happen")
+        close_evidence = json.loads(attempt["evidence"] or "{}")
+        self.assertIn("contradictory", close_evidence.get("usage_extraction_error", ""),
+                      "extraction must record why the counters were distrusted")
+        self.assertIsNone(attempt["usage"])
+        self.assertEqual([r for r in self.usage_rows(row["id"])
+                          if r["kind"] == "terminal-cumulative"], [],
+                         "contradictory counters must never become durable terminal rows")
+        after = self.db.execute("""SELECT * FROM capacity_reservations
+            WHERE attempt_id=?""", (row["id"],)).fetchall()
+        for r in after:
+            rev = json.loads(r["evidence"])
+            self.assertIsNone(rev.get("terminal_usage_fraction"),
+                              "contradictory usage must never normalize into the ledger")
+            self.assertAlmostEqual(r["reserved_fraction"], estimates[r["window"]])
+
+    def test_double_close_is_once_only(self):
+        """R2-F4: a second terminal close for the same attempt raises rather
+        than overwriting the first close's evidence."""
+        tid, inv, row, evidence = self.start()
+        TS.finish_attempt(self.db, row["id"], "terminal-failure")
+        with self.assertRaises(EX.CAP.CapacityReservationError):
+            EX.finish_terminal_attempt(self.db, row["id"], "success")
+
+    def test_burn_projection_sweep_exports_for_committed_rows(self):
+        """R2-F6: burns are a replayable projection — the sweep exports exactly
+        once for any closed attempt with durable terminal usage."""
+        tid, inv, row, evidence = self.start()
+        CAP.record_usage_observations(
+            self.db, row["id"], "antigravity", "Gemini Models", "conv-test",
+            terminal_usage={"input_tokens": 900, "output_tokens": 100, "total_tokens": 1000},
+            capacity_policy=self.pol["capacity"])
+        TS.finish_attempt(self.db, row["id"], "success")
+        from subr import store
+        self.assertEqual([b for b in store.load_burns()
+                          if b.get("key") == "subr-attempt:" + row["id"]], [])
+        first = EX.export_missing_usage_burns(self.db)
+        self.assertEqual(first, 1)
+        second = EX.export_missing_usage_burns(self.db)
+        self.assertEqual(second, 0, "projection is idempotent across sweeps")
+        burns = [b for b in store.load_burns() if b.get("key") == "subr-attempt:" + row["id"]]
+        self.assertEqual(len(burns), 1)
+        self.assertEqual(burns[0]["tokens"], 1000)
+
+    def test_devin_acu_budget_never_receives_token_burns(self):
+        """R2-F2: devin's ACU-denominated budget must never receive token
+        exports — unit corruption would exhaust it instantly."""
+        self.assertFalse(EX.export_usage_burn("att-devin-1", "devin", "swe-2-1-high",
+                                              {"input_tokens": 4200, "total_tokens": 4500}))
+        from subr import store
+        self.assertEqual([b for b in store.load_burns() if b.get("key") == "subr-attempt:att-devin-1"], [])
+
+    def test_burn_fallback_sum_excludes_cache_reads(self):
+        """R2-F5: provider total semantics exclude cache reads — the fallback
+        sum mirrors input+output+thinking, never the cache-inflated total."""
+        usage = {"input_tokens": 100, "output_tokens": 50, "thinking_tokens": 10,
+                 "cache_read_tokens": 900000}
+        self.assertTrue(EX.export_usage_burn("att-cache-1", "antigravity", "m", usage))
+        from subr import store
+        burn = [b for b in store.load_burns() if b.get("key") == "subr-attempt:att-cache-1"][0]
+        self.assertEqual(burn["tokens"], 160)
+
+    def test_artifact_close_defers_while_process_alive_within_grace(self):
+        """R2-F3: a valid artifact plus a provably-running process defers the
+        close — terminal usage evidence is still arriving."""
+        tid, inv, row, evidence = self.start()
+        # stream has init only — terminal event not yet flushed
+        self.write_stream(evidence, [agy_init_event(self.checkout)])
+        artifact_path = evidence["artifact"]
+        os.makedirs(os.path.dirname(artifact_path), exist_ok=True)
+        full = self.db.execute("SELECT phase, role FROM attempts WHERE id=?", (row["id"],)).fetchone()
+        with open(artifact_path, "w") as f:
+            json.dump({"schema_version": 1, "task_id": tid, "attempt_id": row["id"],
+                       "phase": full["phase"], "role": full["role"], "status": "success",
+                       "summary": "ok"}, f)
+        # fresh artifact (age ~0) + running process → defer
+        kwargs = dict(capacity_kwargs(), terminal_probe=probe_state("running"))
+        action, detail = EX.resume(self.db, TS.get_task(self.db, tid), self.checkout, inv,
+                                   self.pol, self.launcher, allow_supervised_read_only=True, **kwargs)
+        self.assertEqual(action, "waiting", detail)
+        self.assertIn("terminal usage evidence", detail)
+        self.assertEqual(self.usage_rows(row["id"]), [],
+                         "a deferred close must not record partial-only accounting prematurely")
+        # the defer anchor is coordinator-owned and durable
+        anchored = json.loads(self.db.execute("SELECT evidence FROM attempts WHERE id=?",
+                                              (row["id"],)).fetchone()["evidence"] or "{}")
+        self.assertIsInstance(anchored.get("usage_settling_first_observed_ts"), (int, float),
+                              "first observation must persist in attempt evidence")
+        # part 2 (anti-wedge): a lingering worker keeps the artifact mtime fresh
+        # — but the coordinator anchor has aged past grace, so the close must
+        # proceed degraded rather than wait forever
+        os.utime(artifact_path, None)  # worker re-touches: mtime fresh again
+        TS.update_attempt_evidence(self.db, row["id"],
+                                   {"usage_settling_first_observed_ts": time.time() - 400})
+        kwargs2 = dict(capacity_kwargs(), terminal_probe=probe_state("running"))
+        action2, detail2 = EX.resume(self.db, TS.get_task(self.db, tid), self.checkout, inv,
+                                     self.pol, self.launcher, allow_supervised_read_only=True, **kwargs2)
+        self.assertNotEqual(action2, "waiting", detail2)
+        closed = json.loads(self.db.execute("SELECT evidence, ended_ts FROM attempts WHERE id=?",
+                                            (row["id"],)).fetchone()["evidence"] or "{}")
+        self.assertIn("settling grace expired", closed.get("usage_settling_note", ""),
+                      "the degraded close must record why measured usage is absent")
+
+    def test_burn_export_stamps_consumption_time_not_sweep_time(self):
+        """R3-F1: a delayed projection must charge the window the worker
+        actually burned — the stamp is the attempt end, never the sweep time,
+        or rolling windows re-charge expired consumption against fresh ones."""
+        tid, inv, row, evidence = self.start()
+        CAP.record_usage_observations(
+            self.db, row["id"], "antigravity", "Gemini Models", "conv-test",
+            terminal_usage={"input_tokens": 900, "output_tokens": 100, "total_tokens": 1000},
+            capacity_policy=self.pol["capacity"])
+        TS.finish_attempt(self.db, row["id"], "success")
+        old_end = time.time() - 8 * 86400  # closed eight days ago, sweep delayed
+        self.db.execute("UPDATE attempts SET ended_ts=? WHERE id=?", (old_end, row["id"]))
+        self.db.commit()
+        self.assertEqual(EX.export_missing_usage_burns(self.db, now=time.time()), 1)
+        from subr import store
+        burn = [b for b in store.load_burns() if b.get("key") == "subr-attempt:" + row["id"]][0]
+        self.assertAlmostEqual(burn["ts"], old_end, delta=2.0,
+                               msg="the burn must charge the consumption-time window")
+
+    def test_final_close_exports_burn_in_the_closing_pass_itself(self):
+        """R3-F1: the burn for a close must be projected by the end of the very
+        pass that closed it — once a task completes, the terminal-state early
+        return means no later pass can ever pick it up."""
+        tid, inv, row, evidence = self.start()
+        self.write_stream(evidence, [agy_init_event(self.checkout), agy_result_success()])
+        artifact_path = evidence["artifact"]
+        os.makedirs(os.path.dirname(artifact_path), exist_ok=True)
+        full = self.db.execute("SELECT phase, role FROM attempts WHERE id=?", (row["id"],)).fetchone()
+        with open(artifact_path, "w") as f:
+            json.dump({"schema_version": 1, "task_id": tid, "attempt_id": row["id"],
+                       "phase": full["phase"], "role": full["role"], "status": "success",
+                       "summary": "ok"}, f)
+        kwargs = dict(capacity_kwargs(), terminal_probe=probe_state("exited"))
+        action, detail = EX.resume(self.db, TS.get_task(self.db, tid), self.checkout, inv,
+                                   self.pol, self.launcher, allow_supervised_read_only=True, **kwargs)
+        self.assertNotEqual(action, "waiting", detail)
+        self.assertIsNotNone(self.db.execute("SELECT ended_ts FROM attempts WHERE id=?",
+                                             (row["id"],)).fetchone()["ended_ts"])
+        from subr import store
+        burns = [b for b in store.load_burns() if b.get("key") == "subr-attempt:" + row["id"]]
+        self.assertEqual(len(burns), 1,
+                         "the closing pass itself must project the burn — no later pass may be needed")
+        self.assertEqual(burns[0]["tokens"], 1000)
+
+    def test_artifactless_close_exports_burn_in_the_closing_pass_itself(self):
+        """R3-F1: the artifactless terminal close ends its pass with a return
+        and has no explicit post-close export — only the pass-end sweep can
+        project its burn, and it must do so in that very pass: once no
+        non-terminal task remains, no later pass exists to pick it up."""
+        tid, inv, row, evidence = self.start()
+        self.write_stream(evidence, [agy_init_event(self.checkout),
+                                     agy_result_error("provider exploded")])
+        # no result artifact: the close_terminal_outcome path closes the attempt
+        # and returns — the burn must still be projected before the pass ends
+        kwargs = dict(capacity_kwargs(), terminal_probe=probe_state("exited"))
+        action, detail = EX.resume(self.db, TS.get_task(self.db, tid), self.checkout, inv,
+                                   self.pol, self.launcher, allow_supervised_read_only=True, **kwargs)
+        self.assertIsNotNone(self.db.execute("SELECT ended_ts FROM attempts WHERE id=?",
+                                             (row["id"],)).fetchone()["ended_ts"],
+                             f"close must happen: {action} {detail}")
+        from subr import store
+        burns = [b for b in store.load_burns() if b.get("key") == "subr-attempt:" + row["id"]]
+        self.assertEqual(len(burns), 1,
+                         "the pass-end sweep must project closes that end their own pass")
+        self.assertEqual(burns[0]["tokens"], 510)
+
+    def test_pin_mismatch_not_masked_by_usage_settling_defer(self):
+        """R3-F3: integrity evidence dominates settling — a wrong-model worker
+        with a fresh artifact and a live process blocks on pin-mismatch
+        immediately rather than deferring for terminal usage evidence."""
+        tid, inv, row, evidence = self.start()
+        evidence["receipt"]["runtime_pin"] = dict(evidence["receipt"]["runtime_pin"])
+        evidence["receipt"]["runtime_pin"]["status"] = "pending"
+        self.db.execute("UPDATE attempts SET evidence=? WHERE id=?",
+                        (json.dumps(evidence), row["id"]))
+        self.db.commit()
+        self.write_stream(evidence, [agy_init_event(self.checkout, model="gemini-4-neon-low")])
+        artifact_path = evidence["artifact"]
+        os.makedirs(os.path.dirname(artifact_path), exist_ok=True)
+        full = self.db.execute("SELECT phase, role FROM attempts WHERE id=?", (row["id"],)).fetchone()
+        with open(artifact_path, "w") as f:
+            json.dump({"schema_version": 1, "task_id": tid, "attempt_id": row["id"],
+                       "phase": full["phase"], "role": full["role"], "status": "success",
+                       "summary": "ok"}, f)
+        # fresh artifact + provably live process: if the defer ran before the
+        # pin audit this pass would return 'waiting' instead of failing closed
+        kwargs = dict(capacity_kwargs(), terminal_probe=probe_state("running"))
+        action, detail = EX.resume(self.db, TS.get_task(self.db, tid), self.checkout, inv,
+                                   self.pol, self.launcher, allow_supervised_read_only=True, **kwargs)
+        self.assertEqual(action, "pin-mismatch", detail)
+
+    def test_burn_export_rejects_unrepresentable_timestamps(self):
+        """R4-F3: bool/NaN/non-positive caller timestamps never occupy the
+        dedupe key with a burn no window can ever charge."""
+        from subr import store
+        usage = {"input_tokens": 100, "total_tokens": 100}
+        # bool and NaN consumed_ts fall through to the wall clock, never to json NaN
+        self.assertTrue(EX.export_usage_burn("att-ts-1", "antigravity", "m", usage, consumed_ts=True))
+        self.assertTrue(EX.export_usage_burn("att-ts-2", "antigravity", "m", usage, consumed_ts=float("nan")))
+        for key in ("att-ts-1", "att-ts-2"):
+            burn = [b for b in store.load_burns() if b.get("key") == "subr-attempt:" + key][0]
+            self.assertIsInstance(burn["ts"], (int, float))
+            self.assertNotIsInstance(burn["ts"], bool)
+            self.assertTrue(math.isfinite(burn["ts"]) and burn["ts"] > 0)
+
+    def test_post_close_evidence_write_is_noop(self):
+        """R4-F4: a terminal close is immutable — evidence enrichment racing
+        the close from another pass must never mutate the closed record."""
+        tid, inv, row, evidence = self.start()
+        TS.finish_attempt(self.db, row["id"], "success")
+        before = self.db.execute("SELECT evidence FROM attempts WHERE id=?",
+                                 (row["id"],)).fetchone()["evidence"]
+        TS.update_attempt_evidence(self.db, row["id"], {"late_key": "late-value"})
+        after = self.db.execute("SELECT evidence FROM attempts WHERE id=?",
+                                (row["id"],)).fetchone()["evidence"]
+        self.assertEqual(before, after, "closed attempt evidence must be immutable")
+
+    def test_missing_stream_close_records_extraction_marker(self):
+        """R4-F6: a close whose stream log never existed must record why the
+        reservation reconciled on the estimate rather than measured actuals."""
+        tid, inv, row, evidence = self.start()
+        artifact_path = evidence["artifact"]
+        os.makedirs(os.path.dirname(artifact_path), exist_ok=True)
+        full = self.db.execute("SELECT phase, role FROM attempts WHERE id=?", (row["id"],)).fetchone()
+        with open(artifact_path, "w") as f:
+            json.dump({"schema_version": 1, "task_id": tid, "attempt_id": row["id"],
+                       "phase": full["phase"], "role": full["role"], "status": "success",
+                       "summary": "ok"}, f)
+        # no stream written at all — extraction must degrade with explicit evidence
+        kwargs = dict(capacity_kwargs(), terminal_probe=probe_state("exited"))
+        action, detail = EX.resume(self.db, TS.get_task(self.db, tid), self.checkout, inv,
+                                   self.pol, self.launcher, allow_supervised_read_only=True, **kwargs)
+        self.assertNotEqual(action, "waiting", detail)
+        closed = json.loads(self.db.execute("SELECT evidence FROM attempts WHERE id=?",
+                                            (row["id"],)).fetchone()["evidence"] or "{}")
+        self.assertIn("no stream log found", closed.get("usage_extraction_error", ""))
+
+    def test_cross_key_supersession_when_conversation_arrives_late(self):
+        """R2-F8: a partial keyed by the per-attempt fallback (scan before any
+        conversation evidence) is still superseded when the terminal arrives
+        keyed by the real conversation id — one attempt is one session."""
+        tid, inv, row, evidence = self.start()
+        CAP.record_usage_observations(
+            self.db, row["id"], "antigravity", "Gemini Models", None,
+            partial_usage={"input_tokens": 300, "output_tokens": 40},
+            capacity_policy=self.pol["capacity"])
+        rows = self.usage_rows(row["id"])
+        self.assertEqual(rows[0]["session_identity"], "attempt:" + row["id"])
+        CAP.record_usage_observations(
+            self.db, row["id"], "antigravity", "Gemini Models", "conv-real",
+            terminal_usage={"input_tokens": 1000, "output_tokens": 200},
+            capacity_policy=self.pol["capacity"])
+        rows = self.usage_rows(row["id"])
+        partial = [r for r in rows if r["kind"] == "partial"][0]
+        self.assertIsNotNone(partial["superseded_by"],
+                             "fallback-keyed partials supersede once the terminal exists")
+
+    def test_crash_sweep_reconciles_with_recorded_actuals_not_estimates(self):
+        """F1: a crash between usage recording and reconciliation must still
+        apply measured actuals — the restart sweep reads usage_observations."""
+        tid, inv, row, evidence = self.start()
+        # simulate the crash window: usage rows committed, attempt terminal,
+        # reservations still active
+        CAP.record_usage_observations(
+            self.db, row["id"], "antigravity", "Gemini Models", "conv-test",
+            terminal_usage={"input_tokens": 900, "output_tokens": 100,
+                            "total_tokens": 1000},
+            capacity_policy=self.pol["capacity"])
+        TS.finish_attempt(self.db, row["id"], "success")
+        before = self.db.execute("""SELECT window, reserved_fraction FROM capacity_reservations
+            WHERE attempt_id=? AND status='active'""", (row["id"],)).fetchall()
+        self.assertTrue(before, "reservations must still be active for the sweep to matter")
+        outcome = CAP.reconcile_crash_stale_reservations(self.db)
+        self.assertGreaterEqual(outcome["reconciled"], 1)
+        after = self.db.execute("""SELECT * FROM capacity_reservations
+            WHERE attempt_id=?""", (row["id"],)).fetchall()
+        for r in after:
+            rev = json.loads(r["evidence"])
+            expected = 1000 / (100000 if r["window"] == "5h" else 700000)
+            self.assertAlmostEqual(rev.get("terminal_usage_fraction"), expected, places=8,
+                                   msg="sweep must apply measured actuals, not the stale estimate")
+
+    def test_identical_reapplication_is_noop_even_under_config_change(self):
+        """F4/spec: reapplying identical terminal evidence is a true no-op —
+        conversion config changes never mutate the durable first application."""
+        tid, inv, row, evidence = self.start()
+        first = CAP.record_usage_observations(
+            self.db, row["id"], "antigravity", "Gemini Models", "conv-test",
+            terminal_usage={"input_tokens": 1000, "output_tokens": 200},
+            capacity_policy=self.pol["capacity"])
+        self.assertEqual(first["conversion"], "normalized")
+        rows_before = [(r["id"], r["conversion"], r["normalized"], r["counters"])
+                       for r in self.usage_rows(row["id"])]
+        # operator config change between applications: still a no-op
+        self.pol["capacity"]["quota_conversion_units_per_window"]["antigravity"]["Gemini Models"]["5h"] = 50000
+        second = CAP.record_usage_observations(
+            self.db, row["id"], "antigravity", "Gemini Models", "conv-test",
+            terminal_usage={"input_tokens": 1000, "output_tokens": 200},
+            capacity_policy=self.pol["capacity"])
+        rows_after = [(r["id"], r["conversion"], r["normalized"], r["counters"])
+                      for r in self.usage_rows(row["id"])]
+        self.assertEqual(rows_before, rows_after,
+                         "identical reapplication must not mutate durable evidence")
+        # but the durable fractions are returned so a crashed close can reconcile
+        self.assertIsNotNone(second["usage_fractions"])
+        self.assertAlmostEqual(second["usage_fractions"]["5h"], 1200 / 100000,
+                               "returned fractions are the first application's, not recomputed")
+
+    def test_invalid_artifact_close_records_usage(self):
+        """F5: malformed completion evidence closes must still account the
+        capacity the worker consumed before the evidence problem was seen."""
+        tid, inv, row, evidence = self.start()
+        success = {"event": "result", "result": {
+            "conversation_id": "conv-test", "status": "SUCCESS", "response": "done",
+            "num_turns": 1, "duration_seconds": 5.0,
+            "usage": {"input_tokens": 900, "output_tokens": 100, "total_tokens": 1000}}}
+        self.write_stream(evidence, [agy_init_event(self.checkout), success])
+        # malformed artifact: invalid JSON content
+        artifact_path = evidence["artifact"]
+        os.makedirs(os.path.dirname(artifact_path), exist_ok=True)
+        with open(artifact_path, "w") as f:
+            f.write("{not json")
+        # age the file past the malformed-settle grace
+        old = time.time() - 400
+        os.utime(artifact_path, (old, old))
+        self.resume(tid, inv)
+        rows = self.usage_rows(row["id"])
+        self.assertTrue(any(r["kind"] == "terminal-cumulative" for r in rows),
+                        "invalid-artifact close must record measured consumption")
+        task = TS.get_task(self.db, tid)
+        self.assertEqual(task["state"], "blocked")
+
+    def test_burn_export_dedupes_by_attempt_key(self):
+        """F8: measured terminal consumption lands in the manual-window burn
+        ledger exactly once — replay never double-counts."""
+        tid, inv, row, evidence = self.start()
+        usage = {"input_tokens": 900, "output_tokens": 100, "total_tokens": 1000}
+        self.assertTrue(EX.export_usage_burn(row["id"], "antigravity", "gemini-4-neon", usage))
+        self.assertFalse(EX.export_usage_burn(row["id"], "antigravity", "gemini-4-neon", usage),
+                         "identical re-export must dedupe")
+        from subr import store
+        keys = [b.get("key") for b in store.load_burns() if b.get("key") == "subr-attempt:" + row["id"]]
+        self.assertEqual(len(keys), 1)
+        burns = [b for b in store.load_burns() if b.get("key") == "subr-attempt:" + row["id"]]
+        self.assertEqual(burns[0]["tokens"], 1000)
+        self.assertEqual(burns[0]["sub"], "antigravity")
+
+    def test_partial_after_terminal_is_superseded_and_never_authoritative(self):
+        """OCR-Q2/F4: a partial arriving after the terminal row exists is
+        superseded on sight and never drives normalization."""
+        tid, inv, row, evidence = self.start()
+        CAP.record_usage_observations(
+            self.db, row["id"], "antigravity", "Gemini Models", "conv-test",
+            terminal_usage={"input_tokens": 1000, "output_tokens": 200},
+            capacity_policy=self.pol["capacity"])
+        replay = CAP.record_usage_observations(
+            self.db, row["id"], "antigravity", "Gemini Models", "conv-test",
+            partial_usage={"input_tokens": 500, "output_tokens": 90},
+            capacity_policy=self.pol["capacity"])
+        rows = self.usage_rows(row["id"])
+        partial = [r for r in rows if r["kind"] == "partial"]
+        self.assertEqual(len(partial), 1)
+        self.assertIsNotNone(partial[0]["superseded_by"])
+        terminal = [r for r in rows if r["kind"] == "terminal-cumulative"][0]
+        self.assertEqual(json.loads(terminal["normalized"])["weighted_units"], 1200,
+                         "normalization is terminal-only even after partial replay")
+
+    def test_partial_stream_usage_captured_for_artifactless_death(self):
+        """5.1: a worker dying without any terminal event still leaves partial
+        step counters as raw evidence — never normalized, since per-step deltas
+        cannot reconstruct session consumption — and the estimate stands."""
+        scan_events = [agy_init_event(self.checkout),
+                       {"event": "step_update", "step_update": {
+                           "conversation_id": "conv-test", "step_index": 1, "state": "DONE",
+                           "step_type": "agent_response",
+                           "usage": {"input_tokens": 300, "output_tokens": 40,
+                                     "total_tokens": 340}}}]
+        tid, inv, row, evidence = self.start()
+        self.write_stream(evidence, scan_events)
+        before = self.db.execute("""SELECT window, reserved_fraction FROM capacity_reservations
+            WHERE attempt_id=? AND status='active'""", (row["id"],)).fetchall()
+        estimates = {r["window"]: r["reserved_fraction"] for r in before}
+        kwargs = dict(capacity_kwargs(), terminal_probe=probe_state("exited"))
+        EX.resume(self.db, TS.get_task(self.db, tid), self.checkout, inv, self.pol,
+                  self.launcher, allow_supervised_read_only=True, **kwargs)
+        rows = self.usage_rows(row["id"])
+        partial = [r for r in rows if r["kind"] == "partial"]
+        self.assertEqual(len(partial), 1, "the close must persist partial raw evidence")
+        self.assertEqual(json.loads(partial[0]["counters"])["input_tokens"], 300)
+        self.assertEqual(partial[0]["conversion"], "unconverted",
+                         "per-step partials are never normalized into the ledger")
+        after = self.db.execute("""SELECT * FROM capacity_reservations
+            WHERE attempt_id=?""", (row["id"],)).fetchall()
+        for r in after:
+            rev = json.loads(r["evidence"])
+            self.assertIsNone(rev.get("terminal_usage_fraction"))
+            self.assertAlmostEqual(r["reserved_fraction"], estimates[r["window"]],
+                                   msg="partial-only evidence never replaces the estimate downward")
 

@@ -76,6 +76,15 @@ def classify_provider_error(text):
     }
 
 
+def _finite_counter(value):
+    """OverflowError-safe finite check: math.isfinite raises for ints too
+    large to convert to float, and such counters are corrupt evidence anyway."""
+    try:
+        return math.isfinite(value)
+    except (OverflowError, TypeError):
+        return False
+
+
 def _valid_usage(raw):
     if not isinstance(raw, dict):
         return None
@@ -83,7 +92,7 @@ def _valid_usage(raw):
     for key, value in raw.items():
         if isinstance(value, bool) or not isinstance(value, (int, float)):
             continue
-        if not math.isfinite(value) or value < 0:
+        if not _finite_counter(value) or value < 0:
             continue
         usage[str(key)] = value
     return usage or None
@@ -99,7 +108,7 @@ def scan_agy_stream(path):
     scan = {
         "path": path, "present": False, "malformed_events": 0,
         "init_seen": False, "terminal": None, "terminal_index": None,
-        "usage": None, "partial_usage_observed": False,
+        "usage": None, "partial_usage_observed": False, "partial_usage": None,
         "mutating_actions": [], "conversation_id": None,
         "contradictory_terminal": False, "scan_error": None,
         "_mutating_seen": set(),
@@ -137,8 +146,17 @@ def scan_agy_stream(path):
                             scan["conversation_id"] = event["conversation_id"]
                     elif kind == "step_update" and isinstance(event.get("step_update"), dict):
                         step = event["step_update"]
+                        if not scan["conversation_id"]:
+                            candidate = step.get("conversation_id") or event.get("conversation_id")
+                            if isinstance(candidate, str) and candidate:
+                                scan["conversation_id"] = candidate
                         if step.get("usage"):
                             scan["partial_usage_observed"] = True
+                            partial = _valid_usage(step.get("usage"))
+                            if partial:
+                                # rolling latest partial counters: for a crashed
+                                # worker these are the only consumption evidence
+                                scan["partial_usage"] = partial
                         # Any observed invocation of a non-readonly tool is mutating-action
                         # evidence, including ACTIVE steps that never reached DONE: a worker
                         # killed mid-write leaves partial effects, and failover safety must
@@ -175,10 +193,18 @@ def scan_agy_stream(path):
                             if (not scan["conversation_id"]
                                     and isinstance(event["result"].get("conversation_id"), str)):
                                 scan["conversation_id"] = event["result"]["conversation_id"]
-                        elif event["result"].get("status") != scan["terminal"].get("status"):
+                        elif (event["result"].get("status") != scan["terminal"].get("status")
+                                or _valid_usage(event["result"].get("usage")) != scan["usage"]
+                                or event["result"].get("error") != scan["terminal"].get("error")
+                                or event["result"].get("conversation_id") != scan["terminal"].get("conversation_id")):
                             # A real CLI emits exactly one terminal result and then ends.
-                            # Contradictory duplicates mean corrupted or tampered evidence:
-                            # distrust the terminal declaration entirely.
+                            # Duplicates that contradict the first declaration on anything
+                            # downstream evidence consumes — status, the usage counters
+                            # consumption accounting treats as authoritative, the error
+                            # text capacity classification parses, or the session identity
+                            # accounting keys by — mean corrupted or tampered evidence:
+                            # distrust the terminal declaration entirely. Duplicates
+                            # identical on every consumed field stay benign.
                             scan["contradictory_terminal"] = True
 
         except OSError as exc:
@@ -258,6 +284,7 @@ def normalize_agy_terminal(scan, process, now=None):
     base = {
         "method": "agy-stream-json",
         "usage": scan.get("usage"),
+        "partial_usage": scan.get("partial_usage"),
         "partial_usage_observed": scan.get("partial_usage_observed", False),
         "mutating_actions": scan.get("mutating_actions", []),
         "malformed_events": scan.get("malformed_events", 0),
@@ -347,6 +374,10 @@ def normalize_devin_terminal(process, session):
                     detail="worker process exited without producing completion evidence")
         if isinstance(session, dict):
             base["session"] = session
+            if isinstance(session.get("usage"), dict):
+                base["usage"] = session["usage"]
+            if isinstance(session.get("session_id"), str) and session["session_id"]:
+                base["conversation_id"] = session["session_id"]
         return base
     reason = process.get("reason") if isinstance(process, dict) else None
     base.update(outcome="ambiguous",
@@ -375,8 +406,17 @@ def devin_session_probe(receipt, evidence):
     try:
         db = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)
         try:
+            columns = {r[1] for r in db.execute("PRAGMA table_info(sessions)").fetchall()}
             row = db.execute(
                 "SELECT last_activity_at FROM sessions WHERE id=?", (session_id,)).fetchone()
+            # usage extraction is schema-detected, never invented: the verified
+            # local schema carries no counter columns, so absence is the norm —
+            # reservations then reconcile on their estimates (never zero cost).
+            usage = None
+            if "usage_json" in columns:
+                usage_row = db.execute(
+                    "SELECT usage_json FROM sessions WHERE id=?", (session_id,)).fetchone()
+                usage = _devin_usage_counters(usage_row[0] if usage_row else None)
         finally:
             db.close()
     except sqlite3.Error:
@@ -387,7 +427,29 @@ def devin_session_probe(receipt, evidence):
         activity = float(row[0])
     except (TypeError, ValueError):
         return None
-    return {"session_id": session_id, "last_activity_at": activity}
+    probe = {"session_id": session_id, "last_activity_at": activity}
+    if usage:
+        probe["usage"] = usage
+    return probe
+
+
+def _devin_usage_counters(usage_json):
+    """Raw counters from devin session usage evidence when the schema carries
+    them — preserved verbatim, never invented, so conversion configuration
+    decides what the units mean. Absent or malformed evidence yields nothing
+    rather than zero cost."""
+    if not isinstance(usage_json, str) or not usage_json.strip():
+        return None
+    try:
+        parsed = json.loads(usage_json)
+    except (TypeError, json.JSONDecodeError):
+        return None
+    if not isinstance(parsed, dict):
+        return None
+    counters = {key: value for key, value in parsed.items()
+                if isinstance(value, (int, float)) and not isinstance(value, bool)
+                and value >= 0 and _finite_counter(value)}
+    return counters or None
 
 
 def normalize_terminal_outcome(agent, row, evidence, checkout, *,

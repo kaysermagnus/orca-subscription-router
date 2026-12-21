@@ -28,8 +28,8 @@
 
 ## 5. Usage accounting
 
-- [ ] 5.1 Extract raw usage counters from Antigravity terminal streams and Devin session evidence for successful and failed attempts. Test init-then-error usage capture and artifactless failure capture.
-- [ ] 5.2 Persist usage idempotently keyed by attempt plus provider conversation/session identity, preserving raw counters separately from normalized estimates. Test repeated resume does not double-count, terminal cumulative counters supersede partial observations, understood units update the ledger used for window admission, and unknown quota conversion is labelled unconverted.
+- [x] 5.1 Extract raw usage counters from Antigravity terminal streams and Devin session evidence for successful and failed attempts. Test init-then-error usage capture and artifactless failure capture.
+- [x] 5.2 Persist usage idempotently keyed by attempt plus provider conversation/session identity, preserving raw counters separately from normalized estimates. Test repeated resume does not double-count, terminal cumulative counters supersede partial observations, understood units update the ledger used for window admission, and unknown quota conversion is labelled unconverted.
 
 ## 6. Frontier review conservation
 
