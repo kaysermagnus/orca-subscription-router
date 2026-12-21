@@ -203,17 +203,41 @@ def split_diff_sections(diff_text):
                 # a/ or b/ prefix — stripping one would corrupt files literally
                 # named b/x or a/x
                 return _unquote_git_path(candidate) if candidate.startswith('"') else candidate
-        # binary sections name both sides in the marker line; the b/ side is
-        # exact unless spaces make it ambiguous, in which case the fail-closed
-        # provisional key stands
+        # binary sections name both sides in the marker line:
+        #   'Binary files a/P and b/P differ'     — modified binary
+        #   'Binary files /dev/null and b/P differ' — added binary
+        #   'Binary files a/P and /dev/null differ' — deleted binary
+        # the modified shape is positional, not pattern-based: both sides are
+        # the same path, so len(P) solves exactly. Names containing the
+        # separator itself parse correctly, and non-conforming payloads cannot
+        # produce a key at all.
         for textline in text.splitlines()[:20]:
-            if textline.startswith("Binary files ") and " and b/" in textline:
-                b_side = textline.rsplit(" and b/", 1)[1].rstrip("\n")
-                if b_side.endswith(" differ"):
-                    b_side = b_side[:-len(" differ")]
-                if " " not in b_side:
-                    return b_side
-                break
+            if not textline.startswith("Binary files ") or not textline.endswith(" differ"):
+                continue
+            payload = textline[len("Binary files "):-len(" differ")]
+            sep = " and b/"
+            if payload.startswith("/dev/null" + sep):
+                post = payload[len("/dev/null" + sep):]
+                if post:
+                    return _unquote_git_path(post) if post.startswith('"') else post
+                continue
+            if payload.endswith(" and /dev/null"):
+                pre = payload[:-len(" and /dev/null")]
+                pre = pre[len("a/"):] if pre.startswith("a/") else pre
+                if pre:
+                    return _unquote_git_path(pre) if pre.startswith('"') else pre
+                continue
+            # modified: payload = 'a/' + P + sep + P — solve len(P) exactly
+            remainder = len(payload) - 2 - len(sep)
+            if remainder > 0 and remainder % 2 == 0:
+                plen = remainder // 2
+                pre_raw = payload[2:2 + plen]
+                sep_at = payload[2 + plen:2 + plen + len(sep)]
+                post_raw = payload[2 + plen + len(sep):]
+                if (payload.startswith("a/") and sep_at == sep
+                        and len(post_raw) == plen and pre_raw == post_raw and pre_raw):
+                    decoded = _unquote_git_path(post_raw) if post_raw.startswith('"') else post_raw
+                    return decoded
         return provisional
 
     sections = {}
@@ -223,10 +247,14 @@ def split_diff_sections(diff_text):
         b_token = match.group(2) if match else None
         if first_line.startswith("diff --git a/dev/null b/"):
             # normalized untracked-file sections carry the post-image path as
-            # the whole rest of the line — truncating at spaces would lose the
-            # file entirely
+            # the whole rest of the line, unquoted — truncating at spaces
+            # would lose the file entirely, and unquoting would corrupt names
+            # literally wrapped in double quotes
             rest = first_line[len("diff --git a/dev/null b/"):].rstrip("\n")
-            provisional = _unquote_git_path(rest) if rest.startswith('"') else rest
+            if rest:
+                provisional = rest
+            else:
+                provisional = "(unparseable:" + first_line.strip()[:60] + ")"
         elif b_token is not None and b_token.startswith('"'):
             unquoted = _unquote_git_path(b_token)
             provisional = unquoted[2:] if unquoted.startswith("b/") else unquoted
@@ -304,7 +332,11 @@ def classify_path(path):
     would skip required review — the fail-safe direction is production."""
     if not isinstance(path, str) or not path:
         return "production"
-    norm = path.replace("\\", "/").lstrip("./")
+    # strip only navigation './' prefixes — never bare leading dots, which are
+    # part of dotfile NAMES (.github/... must not become github/...)
+    norm = path.replace("\\", "/")
+    while norm.startswith("./"):
+        norm = norm[2:]
     base = norm.rsplit("/", 1)[-1].lower()
     parts = norm.lower().split("/")
     if parts[0] in ("tests", "test", "testing", "spec", "specs", "fixtures"):
@@ -489,9 +521,15 @@ def classify_review_scope(level_review_target, records, current_revision,
             # records store only blocking findings by construction — trusting
             # the record's own judgment is the design, and re-filtering would
             # silently drop obligations whose markers aged or vary in shape
-            if isinstance(finding, dict) and finding.get("summary"):
+            # a blocking obligation must never drop for malformed content: an
+            # empty summary carries as a placeholder, because weakening
+            # blocking rules is exactly what conservation exists to prevent
+            if isinstance(finding, dict):
+                summary = finding.get("summary")
+                if not (isinstance(summary, str) and summary.strip()):
+                    summary = "(blocking finding without a summary)"
                 open_findings.append({
-                    "summary": str(finding["summary"])[:300],
+                    "summary": str(summary)[:300],
                     "path": finding.get("path"),
                     "coverage_id": rec.get("id"),
                 })
@@ -621,7 +659,11 @@ def normalize_manifest_path(path):
     # preserves exactly-two leading slashes as implementation-defined, which
     # must not smuggle an absolute-looking spelling past the intersection
     normalized = normalized.lstrip("/")
-    if normalized in (".", ""):
+    # parent-escaping spellings and whitespace-only results cannot name a
+    # checkout file — treating them as bound would claim a verification target
+    # that does not exist, so they normalize to unbound
+    if (normalized in (".", "..", "") or normalized.startswith("../")
+            or not normalized.strip()):
         return ""
     return normalized
 
@@ -830,7 +872,12 @@ def coverage_record_for_close(artifact, attempt_evidence, decision_scope, now,
     blocking = [f for f in (artifact.get("findings") or []) if is_blocking_finding(f)]
     findings = [f for f in (artifact.get("findings") or []) if isinstance(f, dict)]
     coverage = artifact.get("coverage") if isinstance(artifact.get("coverage"), dict) else {}
-    files_reviewed = coverage.get("files") if isinstance(coverage.get("files"), list) else []
+    raw_files = coverage.get("files") if isinstance(coverage.get("files"), list) else []
+    # store canonical spellings: validation compares normalized sets, and a
+    # record carrying './x.py' would never chain against canonical revision
+    # keys — fail-closed in effect but inconsistent bookkeeping
+    files_reviewed = sorted({normalize_manifest_path(p) for p in raw_files
+                             if normalize_manifest_path(p)})
     scope = (decision_scope or {}).get("scope") or "full"
     carried = (decision_scope or {}).get("chain_carried_files") or []
     return {

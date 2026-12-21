@@ -468,7 +468,6 @@ class TestDegradationEvidence(ReviewConservationCase):
         import subr.execute as execmod
         import subr.reviewcons as reviewcons_mod
         write_file(self.checkout, "alpha.py", "alpha = 1\n")
-        real_classify = reviewcons_mod.classify_review_scope
 
         def broken_classify(*args, **kwargs):
             raise RuntimeError("simulated conservation breakage")
@@ -553,14 +552,17 @@ class TestRound2RegressionFixes(ReviewConservationCase):
         rubber_stamp(task)
         task = TS.get_task(self.db, tid)
         self.assertEqual(task["state"], "reviewing")
-        # inject a pre-launch capacity-superseded review row between the two
-        # insufficient closes — the wedge shape from production
+        # inject pre-launch non-evidence review rows between the two
+        # insufficient closes — the wedge shapes from production: a superseded
+        # row and a capacity-exhausted failover link (R3-4/R4-4)
         import time as _time
-        self.db.execute(
-            "INSERT INTO attempts (id, task_id, phase, role, agent, model, started_ts, ended_ts, status) "
-            "VALUES (?,?,?,?,?,?,?,?,?)",
-            ("att-injected", tid, "review", "review", "antigravity", "claude-opus-5-5",
-             _time.time(), _time.time(), "capacity-superseded"))
+        for injected_id, injected_status in (("att-injected", "capacity-superseded"),
+                                             ("att-injected2", "capacity-exhausted")):
+            self.db.execute(
+                "INSERT INTO attempts (id, task_id, phase, role, agent, model, started_ts, ended_ts, status) "
+                "VALUES (?,?,?,?,?,?,?,?,?)",
+                (injected_id, tid, "review", "review", "antigravity", "claude-opus-5-5",
+                 _time.time(), _time.time(), injected_status))
         self.db.commit()
         # round 2: rubber stamp again — the cap must engage despite the
         # injected superseded row sitting between the two insufficient closes

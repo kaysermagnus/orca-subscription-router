@@ -321,6 +321,76 @@ class TestNormalizeManifestPath(unittest.TestCase):
                          "a whitespace-only finding path is unbound and must escalate")
 
 
+class TestParserRound4(unittest.TestCase):
+    """R4-1/R4-3 regression: binary midpoint parsing and untracked edge shapes."""
+
+    def test_binary_separator_in_name_parses_exactly(self):
+        evil = "x and b/y.png"
+        diff = (f"diff --git a/{evil} b/{evil}\nindex 1..2 100644\n"
+                f"Binary files a/{evil} and b/{evil} differ\n")
+        self.assertEqual(list(reviewcons.split_diff_sections(diff)), [evil])
+
+    def test_binary_spaced_name_parses(self):
+        diff = ("diff --git a/my logo.png b/my logo.png\nindex 1..2 100644\n"
+                "Binary files a/my logo.png and b/my logo.png differ\n")
+        self.assertEqual(list(reviewcons.split_diff_sections(diff)), ["my logo.png"])
+
+    def test_binary_new_and_deleted_shapes(self):
+        added = ("diff --git a/new.bin b/new.bin\nnew file mode 100644\nindex 0..1\n"
+                 "Binary files /dev/null and b/new.bin differ\n")
+        self.assertEqual(list(reviewcons.split_diff_sections(added)), ["new.bin"])
+        deleted = ("diff --git a/old.bin b/old.bin\ndeleted file mode 100644\nindex 1..0\n"
+                   "Binary files a/old.bin and /dev/null differ\n")
+        self.assertEqual(list(reviewcons.split_diff_sections(deleted)), ["old.bin"])
+
+    def test_quote_wrapped_untracked_name_survives(self):
+        # checkout_diff emits raw unquoted paths — a name literally wrapped in
+        # double quotes must not be unquoted away
+        diff = 'diff --git a/dev/null b/"quoted.py"\nnew file\ncontent\n'
+        self.assertEqual(list(reviewcons.split_diff_sections(diff)), ['"quoted.py"'])
+
+    def test_empty_untracked_path_fails_closed(self):
+        diff = "diff --git a/dev/null b/\nnew file\n"
+        keys = list(reviewcons.split_diff_sections(diff))
+        self.assertTrue(keys[0].startswith("(unparseable:"), keys)
+
+
+class TestNormalizeRejections(unittest.TestCase):
+    def test_parent_escaping_is_unbound(self):
+        for p in ("..", "../..", "../tests/test_x.py", "../../etc/passwd"):
+            self.assertEqual(reviewcons.normalize_manifest_path(p), "", p)
+
+    def test_whitespace_only_is_unbound(self):
+        self.assertEqual(reviewcons.normalize_manifest_path("./   "), "")
+
+    def test_parent_path_finding_escalates_full(self):
+        base = record("r1", {"diff_sha256": "x", "files": {"alpha.py": {"sha256": "a"}}},
+                      "full", ["alpha.py"], matrix_target="swe:max",
+                      blocking=[{"blocking": True, "summary": "vague", "path": "../x.py"}])
+        revision = {"diff_sha256": "y", "files": {"alpha.py": {"sha256": "a"},
+                                                  "tests/test_alpha.py": {"sha256": "t"}}}
+        decision = reviewcons.classify_review_scope(
+            "swe:max", [base], revision, True,
+            {"allow_focused_delta": True, "allow_lower_cost_independent": True})
+        self.assertEqual(decision["scope"], "full")
+
+
+class TestEmptySummaryFindings(unittest.TestCase):
+    def test_empty_summary_blocking_finding_carries_forward(self):
+        base = record("r1", {"diff_sha256": "x", "files": {"alpha.py": {"sha256": "a"}}},
+                      "full", ["alpha.py"], matrix_target="swe:max",
+                      blocking=[{"blocking": True, "summary": "", "path": "alpha.py"}])
+        revision = {"diff_sha256": "y", "files": {"alpha.py": {"sha256": "a"},
+                                                  "tests/test_alpha.py": {"sha256": "t"}}}
+        decision = reviewcons.classify_review_scope(
+            "swe:max", [base], revision, True,
+            {"allow_focused_delta": True, "allow_lower_cost_independent": True})
+        self.assertTrue(decision["open_findings"],
+                        "an empty-summary blocking finding must never vanish")
+        self.assertNotIn("alpha.py", decision["chain_carried_files"],
+                         "the target file must re-enter scope, not chain-carry")
+
+
 class TestUnboundFindings(unittest.TestCase):
     """R2-3: unbound blocking findings escalate to full scope."""
 
@@ -492,6 +562,39 @@ class TestClassification(unittest.TestCase):
 
 
 class TestCoverageValidation(unittest.TestCase):
+    def test_contradictory_files_and_excluded_voids(self):
+        artifact = {"coverage": {"files": ["tests/x.py"],
+                                 "excluded": [{"path": "tests/x.py", "reason": "generated"}]},
+                    "findings": []}
+        ok, problems = reviewcons.validate_review_coverage(artifact, ["tests/x.py"])
+        self.assertFalse(ok)
+        self.assertTrue(any("contradictory" in p for p in problems))
+
+    def test_contradiction_voids_even_with_findings(self):
+        # a NON-production contradictory entry: production-exclusion voiding
+        # cannot fire, so only the contradiction logic discriminates here
+        artifact = {"coverage": {"files": ["alpha.py", "tests/x.py"],
+                                 "excluded": [{"path": "tests/x.py", "reason": "generated"}]},
+                    "findings": [{"blocking": True, "summary": "x", "path": "alpha.py"}]}
+        ok, problems = reviewcons.validate_review_coverage(artifact, ["alpha.py", "tests/x.py"])
+        self.assertFalse(ok)
+        self.assertTrue(any("contradictory" in p for p in problems), problems)
+        # and the same shape WITHOUT the contradiction must pass, proving the
+        # test isolates contradiction rather than some unrelated floor
+        clean = {"coverage": {"files": ["alpha.py", "tests/x.py"], "excluded": []},
+                 "findings": [{"blocking": True, "summary": "x", "path": "alpha.py"}]}
+        ok2, problems2 = reviewcons.validate_review_coverage(clean, ["alpha.py", "tests/x.py"])
+        self.assertTrue(ok2, problems2)
+
+    def test_redundant_segment_exclusion_smuggling_fails(self):
+        # 'subr//x.py' normalizes to 'subr/x.py' — the smuggle must register
+        artifact = {"coverage": {"files": [],
+                                 "excluded": [{"path": "subr//x.py", "reason": "no rationale needed?"}]},
+                    "findings": []}
+        ok, problems = reviewcons.validate_review_coverage(artifact, ["subr/x.py"])
+        self.assertFalse(ok)
+        self.assertTrue(any("excluded" in p for p in problems))
+
     def test_missing_or_malformed(self):
         self.assertTrue(reviewcons.coverage_problems(None))
         self.assertTrue(reviewcons.coverage_problems({"files": "x.py"}))
