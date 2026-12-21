@@ -30,7 +30,15 @@ workspaces by default, or depend on any external service for correctness.
 4. **Recall is verification-first.** Hindsight (or FTS5) returns candidate
    IDs; each is resolved against the local row and excluded when withdrawn,
    superseded, stale-versioned, scope-mismatched or missing evidence.
-   Generated reflections are never promoted to verified facts.
+   Generated reflections are never promoted to verified facts. When the
+   adapter is enabled the local chain still always runs and the remote index
+   augments it rather than replacing it: task-scope lessons are never
+   published by design, and the mirror is eventually consistent, so a
+   replacement architecture would make enablement silently reduce recall
+   coverage. Candidates merge by lesson id with rank position as the
+   relevance currency — ordinal and directionally coherent across sources
+   where raw scores are not — and degradation is all-or-nothing within the
+   remote augmentation, which never affects the local baseline.
 5. **Fail closed on secrets.** Detection refuses retention and reports.
    No silent redaction: partial retention of secret-bearing content is worse
    than losing the lesson.

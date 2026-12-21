@@ -218,6 +218,9 @@ def load_policy(cfg):
         },
         "brief_budget_tokens": int(pol.get("brief_budget_tokens") or 14000),
         "history_budget_tokens": int(pol.get("history_budget_tokens") or 2000),
+        # the opt-in Hindsight declaration, carried raw — validation is a data-
+        # boundary decision made at the adapter boundary, not a routing concern
+        "hindsight": pol.get("hindsight"),
         "family_priors": {"planning": "anthropic", "review": "openai",
                          "long-context": "google", "vision": "google",
                          **(pol.get("family_priors") or {})},

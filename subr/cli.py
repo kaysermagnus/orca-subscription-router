@@ -18,6 +18,7 @@ import sys
 import time
 
 from . import capacity as capmod
+from . import hindsight as hsmod
 from . import memory as memmod
 from . import execute as execmod
 from . import integrations
@@ -365,6 +366,24 @@ def _task_action(args, verb):
             cons = memmod.consolidate_best_effort(db, args.id, actor="coordinator")
             if cons.get("error"):
                 print(f"memory consolidation: {cons['detail']}", file=sys.stderr)
+            # consolidation can promote verified task lessons to repository
+            # scope — the mirror follows the local commit here exactly as at
+            # completion, best-effort and never blocking the abandon
+            try:
+                ab_cfg = store.load_config()
+            except (OSError, ValueError, KeyError):
+                ab_cfg = None
+            if ab_cfg is not None:
+                try:
+                    ab_adapter = hsmod.HindsightAdapter.from_config(ab_cfg)
+                except (OSError, ValueError, KeyError):
+                    ab_adapter = None
+                if ab_adapter is not None:
+                    rep = hsmod.reconcile_best_effort(db, ab_adapter)
+                    if rep.get("failed") or rep.get("skipped"):
+                        detail = rep.get("detail") or (f"{len(rep['failed'])} publication(s) failed — "
+                                                       "retry with 'subr memory hindsight publish'")
+                        print(f"hindsight mirror: {detail}", file=sys.stderr)
         elif verb == "answer":
             taskstore.answer(db, args.id, args.text)
             print(f"{args.id}: answer recorded; resume to continue")
@@ -536,12 +555,36 @@ def cmd_limit(args):
     return 2
 
 
+def _memory_reconcile_line(report):
+    # one honest line about a reconciliation pass, or None when nothing
+    # happened — publication is a mirror, so its outcomes are reported as
+    # mirror outcomes, never dressed up as memory work
+    if report is None:
+        return None
+    parts = []
+    n_pub = len(report["published"]) + len(report["republished"])
+    if n_pub:
+        parts.append(f"{n_pub} lesson(s) mirrored")
+    if report["cleaned"]:
+        parts.append(f"{len(report['cleaned'])} withdrawn lesson(s) cleaned remotely")
+    if report["failed"]:
+        parts.append(f"{len(report['failed'])} publication(s) failed — retry with "
+                     "'subr memory hindsight publish'")
+    if report.get("skipped") and report.get("detail"):
+        parts.append(report["detail"])
+    return ("hindsight: " + "; ".join(parts)) if parts else None
+
+
 def cmd_memory(args):
     db = _open_store()
     if db is None:
         return 1
     actor = getattr(args, "actor", None) or os.environ.get("USER") or "operator"
     rationale = getattr(args, "note", None)
+    try:
+        adapter = hsmod.HindsightAdapter.from_config(store.load_config())
+    except (OSError, ValueError, KeyError):
+        adapter = None  # unreadable config never blocks local memory work
     try:
         if args.memory_cmd == "identity":
             path = args.path or os.getcwd()
@@ -591,11 +634,21 @@ def cmd_memory(args):
                 evidence_ref=args.evidence_ref, actor=actor, rationale=rationale)
             row = db.execute("SELECT status FROM lessons WHERE id=?", (lid,)).fetchone()
             print(f"lesson {lid} recorded as {row['status']} in {args.scope} scope")
+            if adapter is not None:
+                # the mirror follows the local commit — never inside it, never
+                # blocking it; failures reconcile later with the same lesson id
+                line = _memory_reconcile_line(hsmod.reconcile_best_effort(db, adapter))
+                if line:
+                    print(line)
             return 0
         if args.memory_cmd == "consolidate":
             outcome = memmod.consolidate_task(db, args.task_id, actor=actor)
             print(f"{outcome['detail']} — {outcome['archived']} transient artifact(s) archived, "
                   f"{len(outcome['promoted'])} lesson(s) promoted, {len(outcome['skipped'])} skipped")
+            if adapter is not None:
+                line = _memory_reconcile_line(hsmod.reconcile_best_effort(db, adapter))
+                if line:
+                    print(line)
             return 0
         if args.memory_cmd == "propose":
             outcome = memmod.propose_promotion(db, args.lesson_id, args.to_scope,
@@ -606,10 +659,22 @@ def cmd_memory(args):
             outcome = memmod.decide_promotion(db, args.promotion_id, args.approve,
                                               actor=actor, rationale=rationale)
             print(outcome["detail"])
+            if adapter is not None:
+                # the mirror follows the local commit — never inside it, never
+                # blocking it; failures reconcile later with the same lesson id
+                line = _memory_reconcile_line(hsmod.reconcile_best_effort(db, adapter))
+                if line:
+                    print(line)
             return 0
         if args.memory_cmd == "withdraw":
             outcome = memmod.withdraw_lesson(db, args.lesson_id, actor=actor, rationale=rationale)
             print(outcome["detail"])
+            if adapter is not None:
+                # the mirror follows the local commit — never inside it, never
+                # blocking it; failures reconcile later with the same lesson id
+                line = _memory_reconcile_line(hsmod.reconcile_best_effort(db, adapter))
+                if line:
+                    print(line)
             return 0
         if args.memory_cmd == "sweep":
             outcome = memmod.sweep_expired(db, actor=actor, dry_run=args.dry_run)
@@ -647,7 +712,8 @@ def cmd_memory(args):
             # an unregistered checkout simply recalls global scope only
             repo_id = taskstore.resolve_repo(db, os.getcwd(), register=False)
             recall = memmod.recall_lessons(
-                db, repo_id, args.query, phase=args.phase, budget_tokens=args.budget)
+                db, repo_id, args.query, phase=args.phase, budget_tokens=args.budget,
+                hindsight=adapter)
             if args.json:
                 print(json.dumps({k: v for k, v in recall.items() if k != "selected"}
                                  | {"selected": [{kk: vv for kk, vv in s.items() if kk != "text"}
@@ -656,6 +722,8 @@ def cmd_memory(args):
                 return 0
             print(f"source: {recall['source']} — {recall['token_estimate']} token(s) "
                   f"of {recall['budget']} budget, terms: {', '.join(recall['terms']) or '(none)'}")
+            if recall.get("degraded"):
+                print(f"degraded: {recall['degraded']['detail']} ({recall['degraded']['error']})")
             if not recall["selected"]:
                 print(recall.get("detail", "no verified applicable lesson matched"))
             for entry in recall["selected"]:
@@ -663,6 +731,37 @@ def cmd_memory(args):
             if recall["omitted"]:
                 print(f"\nomitted (budget): {', '.join(o['id'] for o in recall['omitted'])}")
             return 0
+        if args.memory_cmd == "hindsight":
+            if args.hindsight_cmd == "status":
+                try:
+                    status_cfg = store.load_config()
+                except (OSError, ValueError, KeyError) as exc:
+                    # unreadable config must never traceback a memory command —
+                    # the report shape handles a failed declaration honestly
+                    report = {"ok": False, "checks": [{"name": "configured", "ok": False,
+                                                       "detail": f"config unreadable: {exc}"}]}
+                else:
+                    report = hsmod.verification_report(status_cfg)
+                if args.json:
+                    print(json.dumps(report, indent=1, sort_keys=True))
+                    return 0 if report["ok"] else 1
+                print(f"hindsight integration: {'verified' if report['ok'] else 'NOT verified'}")
+                for chk in report["checks"]:
+                    print(f"  [{'ok' if chk['ok'] else 'FAIL'}] {chk['name']}: {chk['detail']}")
+                return 0 if report["ok"] else 1
+            if args.hindsight_cmd == "publish":
+                if adapter is None:
+                    print("hindsight is not enabled or its declaration is invalid — "
+                          "nothing to publish; 'subr memory hindsight status' reports why",
+                          file=sys.stderr)
+                    return 2
+                report = hsmod.reconcile_publications(db, adapter)
+                if args.json:
+                    print(json.dumps(report, indent=1, sort_keys=True))
+                else:
+                    line = _memory_reconcile_line(report)
+                    print(line or "hindsight: mirror already in sync — nothing owed")
+                return 1 if (report["failed"] or report.get("skipped")) else 0
         if args.memory_cmd == "rebuild-index":
             outcome = memmod.rebuild_recall_index(db)
             print(outcome["detail"])
@@ -936,6 +1035,13 @@ def main(argv=None):
     mp.add_argument("--phase", help="phase context for relevance ranking")
     mp.add_argument("--budget", type=int, default=memmod.RECALL_BUDGET_TOKENS)
     mp.add_argument("--json", action="store_true")
+    mp = memsub.add_parser("hindsight",
+                           help="optional Hindsight integration: verification status and publication")
+    hssub = mp.add_subparsers(dest="hindsight_cmd", required=True)
+    hs = hssub.add_parser("status", help="verify the data boundary, local-inference attestation and service reachability")
+    hs.add_argument("--json", action="store_true")
+    hs = hssub.add_parser("publish", help="reconcile the remote mirror — publish owed lessons, clean withdrawn ones")
+    hs.add_argument("--json", action="store_true")
     mp = memsub.add_parser("rebuild-index",
                            help="rebuild the derived FTS5 recall index from canonical rows")
     mp = memsub.add_parser("exclude-secret",

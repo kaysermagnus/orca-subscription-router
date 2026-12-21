@@ -1,5 +1,5 @@
 {
-  "_comment": "EDIT limits to match YOUR plans. Tokens are approximate; subr limit set <sub>.<window> <tokens> overrides without editing this file. Windows: h5 = rolling 5-hour block, weekly = rolling 7 days, monthly = calendar month. No API keys, no purchases \u2014 only windows you already pay for.",
+  "_comment": "EDIT limits to match YOUR plans. Tokens are approximate; subr limit set <sub>.<window> <tokens> overrides without editing this file. Windows: h5 = rolling 5-hour block, weekly = rolling 7 days, monthly = calendar month. No API keys, no purchases — only windows you already pay for.",
   "local": {
     "enabled": true,
     "base_url": "http://127.0.0.1:18200/v1",
@@ -310,6 +310,14 @@
       "medium": "high",
       "high": "max",
       "critical": "max"
+    },
+    "hindsight": {
+      "enabled": false,
+      "_comment": "OPT-IN Hindsight memory mirror — disabled by default. Before enabling: run a local Hindsight service with LOCAL inference only (e.g. HINDSIGHT_API_LLM_PROVIDER=ollama), set llm_provider below to match, then verify with 'subr memory hindsight status'. Memory content never leaves local infrastructure: non-local base_url or providers are refused at runtime no matter what this flag says.",
+      "base_url": "http://127.0.0.1:8888",
+      "timeout_seconds": 5,
+      "llm_provider": "ollama",
+      "embeddings_provider": "local"
     }
   }
 }

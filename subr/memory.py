@@ -24,6 +24,7 @@ import time
 import uuid
 
 from .contexts import estimate_tokens
+from . import hindsight as hsmod
 from .taskstore import git_common_dir, resolve_repo, write_transaction
 
 SCOPES = ("task", "repository", "workspace", "global")
@@ -767,6 +768,7 @@ def withdraw_lesson(db, lesson_id, actor=None, rationale=None, now=None):
 
 RECALL_BUDGET_TOKENS = 2000  # spec default: history gets at most 2,000 tokens within the brief budget
 RECALL_CANDIDATE_LIMIT = 40  # verified applicable candidates resolved before packing; the budget binds first
+RECALL_HINDSIGHT_RETRIEVAL_CAP = 200  # hard work bound on remote candidates; the verified window is 40
 
 # the advisory framing is part of the history section the brief carries, so it
 # is part of the budgeted content — packing accounts for it exactly rather
@@ -973,7 +975,7 @@ def _scope_filter_sql(applicable):
 
 
 def recall_lessons(db, repo_id, query_text, phase=None, task_id=None,
-                   budget_tokens=RECALL_BUDGET_TOKENS):
+                   budget_tokens=RECALL_BUDGET_TOKENS, hindsight=None):
     """Ranked, bounded recall over the applicable scopes.
 
     Returns a dict with selected entries, omissions, the retrieval source and
@@ -993,17 +995,29 @@ def recall_lessons(db, repo_id, query_text, phase=None, task_id=None,
                             "padded with phase-only or weak matches")
         return result
 
-    source = "fts5" if _fts_table_present(db) else "scoped-records"
     excluded = []
     ordered = []
+    # union architecture: the local chain ALWAYS runs — it never depends on
+    # the network, and it is the only channel that can carry task-scope and
+    # not-yet-mirrored lessons, since task lessons are never published by
+    # design and the remote mirror is eventually consistent. the opt-in remote
+    # index AUGMENTS it with semantic hits keyword matching misses; it never
+    # replaces it. a lesson's relevance currency is its rank position within
+    # whichever source surfaced it — positions are ordinal and directionally
+    # coherent across sources where raw scores (bm25 negatives versus the
+    # service's normalized [0,1] scale) are not; this is the service's own
+    # rank-fusion philosophy applied to the merge. doubly-found lessons keep
+    # their best position: independent corroboration is genuine signal
+    local_source = "fts5" if _fts_table_present(db) else "scoped-records"
+    local_rows = []
 
-    if source == "fts5":
+    if local_source == "fts5":
         scope_sql, scope_params = _scope_filter_sql(applicable)
         # NULL never compares equal, so a missing query phase simply never
         # boosts — exactly _phase_matches' empty-guard, expressed in SQL.
         # the ordering mirrors _recall_sort_key exactly, so streaming rows in
         # this order and keeping the first RECALL_CANDIDATE_LIMIT DISTINCT
-        # VERIFIED lessons yields a true top-N prefix of the final ranking —
+        # VERIFIED lessons yields a true top-N prefix of the local ranking —
         # a bm25-only window would let a dense corpus evict the spec's primary
         # axis, and duplicates or corrupt rows must never consume the window
         # either. bm25 cannot aggregate inside GROUP BY (fts5 auxiliary
@@ -1045,15 +1059,15 @@ def recall_lessons(db, repo_id, query_text, phase=None, task_id=None,
             # narrowed to database errors deliberately: a programming error in
             # recall itself is a bug that must surface, not degradation noise
             rows = None
-            source = "scoped-records"
+            local_source = "scoped-records"
         if rows is not None:
             # rows arrive deduplicated, verified and already in exact ranking
             # order from the stream — the sort is a cheap deterministic
             # guarantee against sql/python ordering drift, not a necessity
             rows.sort(key=lambda row: _recall_sort_key(row, row["score"], phase))
-            ordered = rows
+            local_rows = rows
 
-    if source == "scoped-records":
+    if local_source == "scoped-records":
         # fallback without FTS5: scoped local records, boolean term overlap —
         # never padding: zero overlap means zero recall
         rows = db.execute(
@@ -1079,7 +1093,55 @@ def recall_lessons(db, repo_id, query_text, phase=None, task_id=None,
             # negative hits so the shared sort key treats it like bm25: lower is better
             matched.append((row, -hits))
         matched.sort(key=lambda pair: _recall_sort_key(pair[0], pair[1], phase))
-        ordered = [row for row, _ in matched]
+        local_rows = [row for row, _ in matched]
+
+    # merge: lesson id -> (row, best rank position across sources)
+    merged = {}
+    for position, row in enumerate(local_rows):
+        merged[row["id"]] = (row, position)
+    source = local_source
+
+    if hindsight is not None:
+        # the opt-in remote index augments the local picture with semantic
+        # retrieval hits — candidate ids resolved through the exact
+        # verification gate every other source passes. degradation is
+        # all-or-nothing WITHIN the augmentation: any failure means no remote
+        # contribution at all, because a partial remote picture is incoherent
+        # evidence about what memory holds — and the local baseline is
+        # unaffected either way, since it never depended on the network
+        remote_candidates, hs_error = hsmod.recall_candidates(hindsight, applicable, query_text)
+        if hs_error is None:
+            source = f"{local_source}+hindsight"
+            # the retrieval is bounded hard regardless of what the service
+            # returns; verification runs over everything retrieved
+            for docid, remote_position in remote_candidates[:RECALL_HINDSIGHT_RETRIEVAL_CAP]:
+                if docid in merged:
+                    # doubly-found: independent corroboration — the lesson keeps
+                    # the better of its two rank positions
+                    row, best = merged[docid]
+                    merged[docid] = (row, min(best, remote_position))
+                    continue
+                row = db.execute("SELECT * FROM lessons WHERE id=?", (docid,)).fetchone()
+                if row is None:
+                    excluded.append({"id": docid, "reason": "foreign result: no canonical "
+                                     "row — remote index content is never trusted"})
+                    continue
+                reason = _verify_candidate(row, applicable, repo_id=repo_id)
+                if reason is not None:
+                    excluded.append({"id": docid, "reason": reason})
+                    continue
+                merged[docid] = (row, remote_position)
+        else:
+            result["degraded"] = {
+                "from": "hindsight", "error": str(hs_error),
+                "detail": "remote retrieval failed — recall is the local chain alone; "
+                          "the brief is built locally and execution continues"}
+
+    ranked = sorted(merged.values(), key=lambda pair: _recall_sort_key(pair[0], pair[1], phase))
+    ordered = [row for row, _ in ranked[:RECALL_CANDIDATE_LIMIT]]
+    for row, _ in ranked[RECALL_CANDIDATE_LIMIT:]:
+        excluded.append({"id": row["id"], "reason": "beyond the bounded candidate "
+                         "window — lower-ranked than verified peers"})
 
     # bounded packing: the highest-ranked lessons that fit are selected;
     # everything else is a recorded omission, never silent loss. accounting
