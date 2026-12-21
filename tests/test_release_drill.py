@@ -10,7 +10,7 @@ worker. Honesty properties, verified empirically during development:
   close-time audit genuinely parses the drill-written stream — a wrong-model
   init produces pin-mismatch, not a pass (see the discrimination test);
 - the drill capacity probe maps every inventory model with correct production
-  topology (gemini group vs claude+GPT group), so act 5's deferral is driven
+  topology (gemini group vs claude+GPT group), so act 4's deferral is driven
   by quarantine, not by unmapped-model exclusion;
 - the dedupe act replays record_usage_observations directly — identical
   reapplication must no-op and conflicting counters must flag corruption;
@@ -137,8 +137,6 @@ class TestReleaseDrill(ExecCase):
             (tid,)).fetchone()
 
     def test_init_exhaustion_failover_dedupe_serialization_deferral(self):
-        inv = drill_inventory()
-
         # ── Act 0: concurrent same-group admissions serialize exactly once ──
         # before the protagonist starts, two admissions race for the gemini
         # group — concurrent load in the drill world. Exactly one may charge
@@ -270,43 +268,60 @@ class TestReleaseDrill(ExecCase):
         self.assertNotEqual(repl_admission["quota_group"], admission["quota_group"])
 
         # ── Act 3: usage dedupe — identical replay no-ops, conflict is corruption ──
-        # replay the exact counter shape the close path extracted from the
-        # stream — a hand-shaped subset would be a conflicting rewrite, not a
+        # the exhaustion close already persisted exactly one usage row keyed
+        # (attempt, conv-test, terminal-cumulative) with the stream-extracted
+        # counters — the dedupe act replays against that durable row
+        rows_before = self.db.execute(
+            "SELECT COUNT(*) c FROM usage_observations WHERE attempt_id=?",
+            (first_attempt,)).fetchone()["c"]
+        self.assertEqual(rows_before, 1,
+                         "the exhaustion close persists exactly one terminal-cumulative row")
+        close_row = self.db.execute(
+            "SELECT id FROM usage_observations WHERE attempt_id=? AND kind='terminal-cumulative'",
+            (first_attempt,)).fetchone()
+        # identical reapplication is a true no-op — same row, no duplicates,
+        # no conflict. the replayed counters must be the exact close-extracted
+        # shape: a hand-shaped subset would be a conflicting rewrite, not a
         # reapplication, since the durable row carries every usage key
         terminal_counters = usage
         first_pass = CAP.record_usage_observations(
             self.db, first_attempt, "antigravity", admission["quota_group"],
             "conv-test", terminal_usage=terminal_counters)
-        rows_after_first = self.db.execute(
-            "SELECT COUNT(*) c FROM usage_observations WHERE attempt_id=?",
-            (first_attempt,)).fetchone()["c"]
-        # identical reapplication is a true no-op — same row, no duplicates
+        self.assertEqual(first_pass.get("terminal_id"), close_row["id"],
+                         "reapplication binds the close-written durable row, not a new one")
+        self.assertFalse(first_pass.get("conflict"), "identical replay is not a conflict")
         second_pass = CAP.record_usage_observations(
             self.db, first_attempt, "antigravity", admission["quota_group"],
             "conv-test", terminal_usage=terminal_counters)
         rows_after_second = self.db.execute(
             "SELECT COUNT(*) c FROM usage_observations WHERE attempt_id=?",
             (first_attempt,)).fetchone()["c"]
-        self.assertEqual(rows_after_second, rows_after_first,
+        self.assertEqual(rows_after_second, 1,
                          "identical reapplication must never duplicate ledger rows")
-        self.assertEqual(second_pass.get("terminal_id"), first_pass.get("terminal_id"),
-                         "reapplication binds the durable row, not a new one")
+        self.assertEqual(second_pass.get("terminal_id"), close_row["id"])
         self.assertFalse(second_pass.get("conflict"), "identical replay is not a conflict")
         # conflicting counters for the same key are evidence corruption —
-        # durable counters are never silently rewritten
+        # flagged as such, no fractions produced, durable counters never
+        # silently rewritten, and no shadow rows created
         conflict_pass = CAP.record_usage_observations(
             self.db, first_attempt, "antigravity", admission["quota_group"],
             "conv-test", terminal_usage={"input_tokens": 99999, "output_tokens": 0})
+        self.assertTrue(conflict_pass.get("conflict"),
+                        "a conflicting terminal rewrite must flag evidence corruption")
+        self.assertIsNone(conflict_pass.get("usage_fractions"),
+                          "corruption never yields consumption fractions")
         rows_after_conflict = self.db.execute(
             "SELECT COUNT(*) c FROM usage_observations WHERE attempt_id=?",
             (first_attempt,)).fetchone()["c"]
-        self.assertEqual(rows_after_conflict, rows_after_first,
+        self.assertEqual(rows_after_conflict, 1,
                          "conflicting rewrites never create shadow rows")
         durable = self.db.execute(
             "SELECT counters FROM usage_observations WHERE id=?",
-            (first_pass["terminal_id"],)).fetchone()
+            (close_row["id"],)).fetchone()
         self.assertIn("500", durable["counters"],
                       "durable counters survive the conflicting rewrite")
+        self.assertNotIn("99999", durable["counters"],
+                         "the conflicting rewrite is never silently applied")
         # burn-export dedupe: measured consumption reaches the manual-window
         # ledger at most once per attempt key across repeated resume passes
         from subr import store as burnstore
@@ -328,13 +343,28 @@ class TestReleaseDrill(ExecCase):
         self.assertEqual(action, "capacity-exhausted", detail)
         # failover index 2 is within the configured bound of 2, so the failover
         # decision is taken — but gemini-4-flash shares the quarantined gemini
-        # group and gpt-5.5 shares the now-quarantined claude+GPT group. The
-        # drill probe maps every model, so exclusion is genuinely
-        # quarantine-driven, never unmapped-model absence.
+        # group and the remaining claude+GPT-group sibling shares the
+        # now-quarantined replacement group. The drill probe maps every model,
+        # so exclusion is genuinely quarantine-driven, never unmapped-model
+        # absence.
         action, detail = self.resume_drill(tid, terminal_probe=probe_state("running"))
         self.assertNotEqual(action, "dispatched", detail)
         self.assertIn("quarantined", detail,
                       "the deferral must be quarantine-driven: " + detail)
+        # every single alternative must be quarantine-rejected — a substring
+        # match on the joined detail would still pass if one model were
+        # excluded as unmapped while the others stayed quarantined
+        deferred_event = self.db.execute(
+            "SELECT data FROM events WHERE task_id=? AND kind='capacity-deferred' "
+            "ORDER BY ts DESC LIMIT 1", (tid,)).fetchone()
+        alternatives = (json.loads(deferred_event["data"]) or {}).get("alternatives", [])
+        self.assertEqual({a["model"] for a in alternatives},
+                         {"gemini-4-neon", "gemini-4-flash", "claude-opus-5-5", "gpt-5.5"},
+                         "every inventory model is evaluated — dead models included: "
+                         + json.dumps(alternatives)[:300])
+        for alt in alternatives:
+            self.assertIn("quarantined", alt.get("rejected_reason", ""),
+                          f"every alternative's exclusion is quarantine-driven: {alt}")
         task = TS.get_task(self.db, tid)
         self.assertEqual(task["state"], "deferred",
                          "same-group-only alternatives must defer: " + task["next_action"])

@@ -13,8 +13,11 @@ subr status                            # quota windows across all providers
 subr route --task "fix the flaky test" # single-model pick, advisory
 subr plan  --task "migrate the auth"   # read-only multi-phase preview
 subr run   --task "..."                # supervised multi-agent execution
-subr resolve-exhaustion <group>        # lift quarantine with recovery evidence
-subr resolve-reservation <attempt>     # reconcile a stranded reservation
+subr resolve-exhaustion <group> --windows <w1,w2> --note "<evidence>"
+                                       # lift quarantine; only windows without
+                                       # reset evidence are liftable this way
+subr resolve-reservation <attempt> --resolution <release-zero-usage|supersede-consumption|dismiss-inconsistent> --note "<evidence>"
+                                       # reconcile a stranded reservation
 subr approve <task-id>                 # plan approval; exact capacity cost too
 ```
 
@@ -60,8 +63,10 @@ silently burns the fleet.
 
 Worker endings classify into distinct terminal outcomes rather than one
 failure bucket: `success`, `terminal-failure`, `capacity-exhausted`,
-`integrity-violation`, post-launch pin outcomes (`pin-unverified`,
-`pin-mismatch` — the worker ran but its model evidence is unproven or wrong),
+`integrity-violation`, pin outcomes (`pin-mismatch` — the worker ran on
+the wrong model; `pin-unverified` — either a pre-launch catalog refusal that
+never ran anything and releases its reservation as proven zero usage, or a
+post-launch worker whose runtime model evidence could not be proven),
 `launch-ambiguous` (the receipt is lost and the worker's fate cannot be
 proven), and pre-launch dispositions (`capacity-deferred`,
 `capacity-superseded`, `launch-failed`, `launch-unsupported`). The

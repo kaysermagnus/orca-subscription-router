@@ -40,8 +40,10 @@ subr burn devin --acus 0.25 --session <id>
 subr limit set claude.h5 44000
 subr models                   # configured models with family/tier/context metadata
 subr doctor
-subr resolve-exhaustion <group> --note "<evidence>"   # lift quarantine, evidence required
-subr resolve-reservation <attempt-id>                  # reconcile a stranded reservation
+subr resolve-exhaustion <group> --windows <w1,w2> --note "<evidence>"
+    # lift quarantine — only windows without reset evidence are liftable
+subr resolve-reservation <attempt-id> --resolution <release-zero-usage|supersede-consumption|dismiss-inconsistent> --note "<evidence>"
+    # reconcile a stranded reservation
 ```
 
 ## Orchestrated execution
@@ -54,6 +56,7 @@ subr run --task "..."         # create task + dispatch first phase (async)
 subr tasks status [--all]     # progress, owners, blockers — never launches
 subr resume <task-id>         # reconcile artifacts, advance or dispatch next
 subr approve <task-id>        # approve current plan revision (critical gate)
+                              # or the exact opt-in capacity cost awaiting approval
 subr answer <task-id> --text "..."   # answer a waiting prompt
 subr abandon <task-id>        # end task, release ownership
 subr review <task-id> [--frontier]   # independent review of current diff
