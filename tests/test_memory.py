@@ -21,7 +21,10 @@ def git_repo(path):
     that could drift from git's actual worktree behavior."""
     os.makedirs(path, exist_ok=True)
     subprocess.run(["git", "init", "-q"], cwd=path, check=True, capture_output=True)
-    subprocess.run(["git", "commit", "-q", "--allow-empty", "-m", "init"],
+    # explicit per-command identity: test fixtures must be hermetic — CI
+    # runners carry no host git config and exit 128 without it
+    subprocess.run(["git", "-c", "user.name=test", "-c", "user.email=test@test",
+                    "commit", "-q", "--allow-empty", "-m", "init"],
                    cwd=path, check=True, capture_output=True)
     return path
 
