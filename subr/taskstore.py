@@ -486,11 +486,19 @@ def resolve_repo(db, path, register=True):
             return row["id"]
         if not register:
             return None
-        rid = uuid.uuid4().hex[:12]
         with write_transaction(db):
+            # re-check under the write lock: the outer SELECT raced any
+            # concurrent registration of this same checkout, and duplicate
+            # rows would split tasks and lessons across unstable identities —
+            # the corruption class insert-only identity exists to prevent
+            row = db.execute("SELECT id FROM repositories WHERE host=? AND common_dir=?",
+                             (host, common)).fetchone()
+            if row:
+                return row["id"]
+            rid = uuid.uuid4().hex[:12]
             db.execute("INSERT INTO repositories VALUES (?,?,?,?)",
                        (rid, host, common, time.time()))
-        return rid
+            return rid
     # outside git: key by absolute path
     key = os.path.realpath(path)
     row = db.execute("SELECT id FROM repositories WHERE host=? AND common_dir=?",
@@ -499,11 +507,16 @@ def resolve_repo(db, path, register=True):
         return row["id"]
     if not register:
         return None
-    rid = uuid.uuid4().hex[:12]
     with write_transaction(db):
+        # same serialized re-check as the git branch above
+        row = db.execute("SELECT id FROM repositories WHERE host=? AND common_dir=?",
+                         (host, "path:" + key)).fetchone()
+        if row:
+            return row["id"]
+        rid = uuid.uuid4().hex[:12]
         db.execute("INSERT INTO repositories VALUES (?,?,?,?)",
                    (rid, host, "path:" + key, time.time()))
-    return rid
+        return rid
 
 
 # --- tasks --------------------------------------------------------------------

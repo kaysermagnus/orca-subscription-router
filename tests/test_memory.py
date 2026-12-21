@@ -172,6 +172,33 @@ class TestInputValidation(MemoryCase):
         with self.assertRaises(MEM.MemoryError):
             MEM.identity_report(self.db, "/tmp/\x00embedded")
 
+    def test_concurrent_registration_converges_on_one_identity(self):
+        """The serialized re-check inside the write lock: concurrent resolvers
+        of the same unregistered checkout must converge on one row and one
+        identity — duplicates would split tasks and lessons across unstable
+        identities, the corruption class insert-only identity exists to prevent."""
+        import threading
+        checkout = tempfile.mkdtemp()
+        results, errors = [], []
+
+        def racer():
+            try:
+                db = TS.connect()
+                results.append(TS.resolve_repo(db, checkout))
+                db.close()
+            except Exception as exc:
+                errors.append(exc)
+
+        threads = [threading.Thread(target=racer) for _ in range(8)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertFalse(errors, f"racer errors: {errors[:1]}")
+        rows = self.db.execute("SELECT COUNT(*) c FROM repositories").fetchone()["c"]
+        self.assertEqual(rows, 1, f"concurrent registration duplicated identity rows: {rows}")
+        self.assertEqual(len(set(results)), 1, "all racers must converge on the same identity")
+
     def test_resolve_repo_store_boundary_guard(self):
         """resolve_repo is called directly across the codebase, outside
         memory.py's validated entry points — the guard lives at the store
