@@ -1711,8 +1711,11 @@ def capacity_deferral_evidence(db, task_id):
                           if isinstance(v, int) and not isinstance(v, bool)]
     # the live durable metric is always at least as current as any recorded
     # evidence: closures only accumulate, and a thin retry episode may slide
-    # the close event carrying the count past the merge window entirely
-    phase = data.get("phase")
+    # the close event carrying the count past the merge window entirely.
+    # The metric keys on attempts.phase, and phase==role by construction
+    # (every record_attempt call passes role for both) — the capacity events
+    # carry "role", never "phase".
+    phase = data.get("role")
     if isinstance(phase, str) and phase:
         closure_candidates.append(capacity_exhausted_closures(db, task_id, phase))
     if closure_candidates:

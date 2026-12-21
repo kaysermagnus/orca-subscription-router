@@ -1190,9 +1190,9 @@ def record_exhaustion_human_resolution(db, integration, quota_group, windows,
     problems = []
     for label, value in (("integration", integration), ("quota_group", quota_group),
                          ("actor", actor)):
-        if not isinstance(value, str) or not value.strip():
+        if not _nonempty_str(value):
             problems.append(f"{label} must be a non-empty string")
-    if not isinstance(note, str) or not note.strip():
+    if not _nonempty_str(note):
         problems.append("a recorded human resolution requires evidence notes; "
                         "an empty resolution would lift quarantine on nothing")
     if problems:

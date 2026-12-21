@@ -2929,6 +2929,31 @@ class TestCapacityFailover(ExecCase):
         self.assertNotIn("correction", task["next_action"])
         self.assertIn("capacity", task["next_action"])
 
+    def test_live_closure_count_reaches_surface_through_role_only_events(self):
+        """R6 regression: capacity events carry 'role', never 'phase' — the
+        live closure lookup keyed on 'phase' was dead code. A thin deferral
+        episode with no count evidence in any event must still surface the
+        durable count from the attempts table."""
+        tid, inv, row, evidence = self.start_agy_multi()
+        # two capacity-exhausted closures for this task+phase in the durable table
+        self.close_first_exhaustion(tid, inv, row, evidence)
+        self.resume(tid, inv, terminal_probe=probe_state("running"))
+        repl_row = self.attempt_row(tid)
+        self.close_first_exhaustion(tid, inv, repl_row, json.loads(repl_row["evidence"]))
+        # overwrite the event log with a THIN deferral carrying only role —
+        # no gate evidence, no closures keys anywhere
+        self.db.execute("DELETE FROM events WHERE task_id=?", (tid,))
+        phase = self.db.execute("SELECT phase FROM attempts WHERE id=?",
+                                (row["id"],)).fetchone()["phase"]
+        self.db.execute("INSERT INTO events (task_id, ts, kind, actor, data) VALUES (?,?,?,?,?)",
+                        (tid, 9999999999.0, "capacity-deferred", "coordinator",
+                         json.dumps({"role": phase, "detail": "thin retry deferral"})))
+        self.db.commit()
+        surface = EX.capacity_deferral_evidence(self.db, tid)
+        self.assertIsNotNone(surface)
+        self.assertEqual(surface.get("failover_closures_used"), 2,
+                         "thin episodes must surface the live durable closure count")
+
     def test_operator_surface_includes_human_resolution_identity(self):
         """4.5: recorded human resolution identifies actor and evidence."""
         tid, inv, row, evidence = self.start_agy_multi()
