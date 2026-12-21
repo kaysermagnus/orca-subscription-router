@@ -675,6 +675,22 @@ class TestRound2PolishRegression(unittest.TestCase):
                                        "embeddings_provider": "local", "timeout_seconds": 5})
         self.assertTrue(any("not loopback or private" in p for p in problems))
 
+    def test_hostless_urls_never_validate_clean(self):
+        # regression: the malformed-host guard once skipped the locality check
+        # for absent hosts too — 'http://' parses cleanly with hostname None
+        # and validated with zero problems, a boundary hole the hardening
+        # itself introduced. malformed, absent, and public hosts are three
+        # distinct cases and each must surface its own problem.
+        for hostless in ("http://", "http:///path", "http://:8888"):
+            problems = HS.validate_config({"base_url": hostless, "llm_provider": "ollama",
+                                           "embeddings_provider": "local", "timeout_seconds": 5})
+            self.assertTrue(any("no host" in p for p in problems),
+                            f"{hostless!r} carries no host and must never validate clean: {problems}")
+        # control: a real loopback declaration still validates clean
+        self.assertFalse(HS.validate_config({"base_url": "http://127.0.0.1:8888",
+                                             "llm_provider": "ollama", "embeddings_provider": "local",
+                                             "timeout_seconds": 5}))
+
     def test_null_orchestration_section_never_crashes(self):
         report = HS.verification_report({"orchestration": None})
         self.assertFalse(report["ok"], "hand-edited null sections degrade to a report, not a traceback")
