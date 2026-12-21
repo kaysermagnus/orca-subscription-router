@@ -1588,72 +1588,6 @@ def abandon_open_failover_lineage(db, task_id, now=None):
 
 
 
-def _attribute_exhaustion_windows(error_text, candidate_windows):
-    """Attribute an exhaustion to the windows its error evidence actually names.
-
-    Attribution is sentence-scoped because window identity never crosses
-    sentence boundaries: '5-hour third-party usage limit reached' identifies
-    the 5-hour window, while 'Resets in 5 hours' — even in the same error —
-    is reset prose and identifies nothing. A sentence carrying deferral
-    language (reset/wait/retry/try again/refreshes) is never window identity:
-    providers use those sentences for recovery guidance, and treating them as
-    identity under-quarantines the genuinely exhausted windows. Anything
-    ambiguous keeps the conservative all-windows attribution — narrowing is
-    an operational refinement and must never drop a window that did exhaust."""
-    candidates = sorted(set(candidate_windows or []))
-    if not error_text or len(candidates) <= 1:
-        return candidates
-    text = error_text.lower()
-    hours_identities = set()
-    word_identities = set()
-    deferral_words = ("reset", "wait", "retry", "try again", "refresh", "returns")
-    # extraction is not limited to limit-phrase sentences: window vocabulary
-    # anywhere outside deferral guidance must widen attribution — narrowing
-    # past an exhaustion the error mentioned in other words is the unsafe
-    # direction, over-attribution is the safe one
-    # sentence splitting must not fracture decimal numbers ('2.5-hour' is not
-    # window identity at all) — split only at sentence-final punctuation
-    for sentence in re.split(r"(?:(?<!\d)[.\n;!]|[.\n;!](?!\d))+", text):
-        if any(word in sentence for word in deferral_words):
-            continue
-        for match in re.finditer(
-                r"(?<![\d.\w-])(\d+)\s*-?\s*(hours?|hrs?|h\b|days?|d\b|weeks?|wks?|w\b|months?)\b", sentence):
-            value = int(match.group(1))
-            unit = match.group(2)
-            hours_identities.add(value * {"hour": 1, "hr": 1, "h": 1, "day": 24, "d": 24,
-                                          "week": 168, "wk": 168, "w": 168,
-                                          "month": 720}[unit.rstrip("s")])
-        for match in re.finditer(r"\b(weekly|daily|monthly|hourly)\b", sentence):
-            word_identities.add(match.group(1))
-    if not hours_identities and not word_identities:
-        return candidates
-    word_hours = {"hourly": 1, "daily": 24, "weekly": 168, "monthly": 720}
-    for word in word_identities:
-        hours_identities.add(word_hours[word])
-
-    def window_hours(name):
-        hour_match = re.match(r"^(\d+)\s*[- ]?h(?:our)?s?\b", name)
-        if hour_match:
-            return int(hour_match.group(1))
-        day_match = re.match(r"^(\d+)\s*[- ]?d(?:ay)?s?\b", name)
-        if day_match:
-            return int(day_match.group(1)) * 24
-        week_match = re.match(r"^(\d+)\s*[- ]?w(?:eek)?s?\b", name)
-        if week_match:
-            return int(week_match.group(1)) * 168
-        if "week" in name:
-            return 168
-        if "month" in name:
-            return 720
-        if "day" in name or "daily" in name:
-            return 24
-        return None
-
-    matched = [window for window in candidates
-               if window_hours(window.lower()) is not None
-               and window_hours(window.lower()) in hours_identities]
-    return sorted(set(matched)) if matched else candidates
-
 def evaluate_failover_gates(db, task, row, outcome, checkout, pol, now=None):
     """Effect-aware failover decision for a proven-terminal capacity exhaustion.
 
@@ -1769,13 +1703,19 @@ def capacity_deferral_evidence(db, task_id):
     quota_group = gate.get("quota_group") or data.get("quota_group")
     surface["failover_decision"] = data.get("failover_decision")
     # closure evidence lives in gate_evidence for close-time deferrals but at
-    # the top level for dispatch-time backstop deferrals; both are the same
-    # metric and operators need whichever the episode carries
-    closures_used = gate.get("failover_closures_used", data.get("failover_closures_used"))
-    count_bound = gate.get("failover_count_bound", data.get("failover_count_bound"))
-    if closures_used is not None:
-        surface["failover_closures_used"] = closures_used
-    if count_bound is not None:
+    # the top level for dispatch-time backstop deferrals. An episode can carry
+    # both at different ages — a newer thin backstop deferral atop an older
+    # close's gate evidence — and closures are monotonic per task/phase, so
+    # the maximum is always the true count regardless of which is newer.
+    closure_candidates = [v for v in (gate.get("failover_closures_used"),
+                                      data.get("failover_closures_used"))
+                          if isinstance(v, int) and not isinstance(v, bool)]
+    if closure_candidates:
+        surface["failover_closures_used"] = max(closure_candidates)
+    count_bound = gate.get("failover_count_bound")
+    if not isinstance(count_bound, int) or isinstance(count_bound, bool):
+        count_bound = data.get("failover_count_bound")
+    if isinstance(count_bound, int) and not isinstance(count_bound, bool):
         surface["failover_count_bound"] = count_bound
     if data.get("cost_class"):
         surface["cost_class"] = data.get("cost_class")
@@ -1905,9 +1845,14 @@ def close_terminal_outcome(db, task_id, row, outcome, pin, grace, probe_cache=No
             reservation_windows = [r["window"] for r in db.execute(
                 "SELECT DISTINCT window FROM capacity_reservations WHERE attempt_id=?",
                 (row["id"],)).fetchall()]
-            quarantine_windows = _attribute_exhaustion_windows(
-                outcome.get("error_text"),
-                reservation_windows or sorted(admission_windows.keys()))
+            # attribution is always conservative: every reserved/admitted window.
+            # Narrowing by provider error prose was removed after four adversarial
+            # review rounds each found new under-quarantine paths — the failure
+            # direction of a wrong narrow is workers launched into genuinely
+            # exhausted capacity. The wedge cost of over-attribution is bounded
+            # by window reset times and mitigated by cross-family failover.
+            quarantine_windows = sorted(set(
+                reservation_windows or sorted(admission_windows.keys())))
             # Machine reset evidence comes only from structured provider probe
             # data captured in the admission windows — never parsed from prose.
             reset_map = {}

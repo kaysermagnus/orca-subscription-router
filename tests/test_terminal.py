@@ -85,7 +85,6 @@ class TestErrorClassification(TerminalCase):
         result = TM.classify_provider_error(REAL_EXHAUSTION_ERROR)
         self.assertEqual(result["class"], "usage-limit")
         self.assertEqual(result["reset_evidence"], "Resets in 4h47m24s")
-        self.assertIn("5-hour", result["window_evidence"])
 
     def test_bare_429_is_generic_not_exhaustion(self):
         for text in ("HTTP 429 from provider", "429 too many requests",
@@ -204,7 +203,6 @@ class TestAgyTerminalOutcome(TerminalCase):
         self.assertEqual(outcome["outcome"], "capacity-exhausted")
         self.assertEqual(outcome["error_class"], "usage-limit")
         self.assertEqual(outcome["reset_evidence"], "Resets in 4h47m24s")
-        self.assertIn("5-hour", outcome["window_evidence"])
         self.assertEqual(outcome["usage"]["input_tokens"], 500)
 
     def test_bare_429_error_is_failed_not_exhausted(self):

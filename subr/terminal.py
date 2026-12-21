@@ -65,18 +65,15 @@ def classify_provider_error(text):
     exhausted = "RESOURCE_EXHAUSTED" in text or any(
         p.search(text) for p in _USAGE_LIMIT_PATTERNS)
     reset = _RESET_PATTERN.search(text)
-    window = _WINDOW_PATTERN.search(text)
     if exhausted:
         return {
             "class": "usage-limit",
             "reset_evidence": reset.group(0).rstrip() if reset else None,
-            "window_evidence": window.group(0) if window else None,
         }
     return {
         "class": "generic",
         "rate_limited": bool(_RATE_LIMIT_PATTERN.search(text)),
         "reset_evidence": None,
-        "window_evidence": None,
     }
 
 
@@ -286,15 +283,11 @@ def normalize_agy_terminal(scan, process, now=None):
             return base
         error = terminal.get("error") or terminal.get("status") or "terminal result"
         classification = classify_provider_error(str(error))
-        # the slice must be wide enough that attribution evidence in long
-        # multi-window errors survives; narrower truncation can drop a second
-        # exhausted window's identity and under-quarantine
         base["error_text"] = str(error)[:10000]
         base["finished_reason"] = terminal.get("finished_reason")
         if classification and classification["class"] == "usage-limit":
             base.update(outcome="capacity-exhausted", error_class="usage-limit",
                         reset_evidence=classification.get("reset_evidence"),
-                        window_evidence=classification.get("window_evidence"),
                         detail=f"stream-json terminal result is high-confidence exhaustion: {error}")
         else:
             base.update(outcome="failed", error_class="generic",

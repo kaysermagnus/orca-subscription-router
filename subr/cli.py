@@ -534,7 +534,7 @@ def cmd_resolve_exhaustion(args):
     db = _open_store()
     if db is None:
         return 1
-    if not args.note:
+    if not args.note or not args.note.strip():
         print("error: --note carrying the resolution evidence is required; a recorded "
               "human resolution without evidence is not a lifting path", file=sys.stderr)
         return 2
@@ -543,9 +543,13 @@ def cmd_resolve_exhaustion(args):
         print("error: at least one --windows entry is required (comma-separated)",
               file=sys.stderr)
         return 2
-    written = capmod.record_exhaustion_human_resolution(
-        db, args.integration, args.group, windows,
-        actor=args.actor or "operator", note=args.note)
+    try:
+        written = capmod.record_exhaustion_human_resolution(
+            db, args.integration, args.group, windows,
+            actor=args.actor or "operator", note=args.note)
+    except capmod.CapacityValidationError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
     print(f"recorded human exhaustion resolution for {args.integration}/{args.group} "
           f"windows {','.join(windows)} ({len(written)} observations); "
           "windows without reset evidence lift on the next admission evaluation")

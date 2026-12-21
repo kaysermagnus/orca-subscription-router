@@ -2709,18 +2709,20 @@ class TestCapacityFailover(ExecCase):
         self.assertNotEqual(attempt["status"], "dispatched")
         self.assertIsNotNone(attempt["ended_ts"])
 
-    def test_window_evidence_attributes_exhaustion_to_named_window_only(self):
-        """F1: '5-hour' exhaustion evidence quarantines the 5h window only;
-        over-attributing to weekly would wedge the group for days."""
+    def test_exhaustion_quarantines_every_reserved_window_conservatively(self):
+        """Attribution is always conservative: even when the error prose names
+        a single window, every reserved window is quarantined. Prose-based
+        narrowing was removed after four adversarial review rounds each found
+        new under-quarantine paths — incorrect narrowing fails unsafe."""
         tid, inv, row, evidence = self.start_agy_multi()
         self.close_first_exhaustion(tid, inv, row, evidence)
         rows = self.db.execute("""SELECT DISTINCT window FROM quota_observations
             WHERE kind='exhaustion'""").fetchall()
-        self.assertEqual(sorted(r["window"] for r in rows), ["5h"])
+        self.assertEqual(sorted(r["window"] for r in rows), ["5h", "weekly"])
 
-    def test_missing_window_evidence_quarantines_all_reserved_windows(self):
-        """F1: without discriminating window evidence the conservative
-        attribution covers every reserved window."""
+    def test_exhaustion_without_window_prose_still_quarantines_all(self):
+        """Error text naming no window at all quarantines every reserved
+        window — the same conservative outcome as precise-looking prose."""
         tid, inv, row, evidence = self.start_agy_multi()
         error = "usage limit reached for Claude models. Resets in 4h47m24s."
         self.close_first_exhaustion(
@@ -2730,10 +2732,11 @@ class TestCapacityFailover(ExecCase):
             WHERE kind='exhaustion'""").fetchall()
         self.assertEqual(sorted(r["window"] for r in rows), ["5h", "weekly"])
 
-    def test_weekly_exhaustion_with_hour_reset_prose_never_narrows_to_5h(self):
-        """DF2: reset-duration prose is not window identity — a weekly
-        exhaustion whose text mentions hour-scale reset durations must still
-        quarantine the weekly window; dropping it is under-quarantine."""
+    def test_narrowing_prose_never_reduces_quarantine(self):
+        """Regression invariant: no error text — however precisely it appears
+        to identify one window — may reduce the quarantine below every
+        reserved window. This is the safety invariant the deleted attribution
+        heuristic kept violating."""
         tid, inv, row, evidence = self.start_agy_multi()
         error = "weekly usage limit reached for Claude models. Resets in 5 hours."
         self.close_first_exhaustion(
@@ -2741,18 +2744,7 @@ class TestCapacityFailover(ExecCase):
             events=[agy_init_event(self.checkout), agy_result_error(error)])
         rows = self.db.execute("""SELECT DISTINCT window FROM quota_observations
             WHERE kind='exhaustion'""").fetchall()
-        self.assertEqual(sorted(r["window"] for r in rows), ["weekly"])
-
-    def test_deferral_prose_never_narrows_attribution(self):
-        """R3-F5 discrimination: a sentence with limit language AND deferral
-        words AND a duration is recovery guidance, not window identity —
-        deleting the deferral guard must fail this test."""
-        text = "usage limit reached for Claude models. The 5-hour limit refreshes at noon."
-        self.assertEqual(sorted(EX._attribute_exhaustion_windows(text, ["5h", "weekly"])),
-                         ["5h", "weekly"])
-        # control: genuine window identity in the limit sentence narrows
-        identity = "5-hour third-party usage limit reached. Resets in 4h47m24s."
-        self.assertEqual(EX._attribute_exhaustion_windows(identity, ["5h", "weekly"]), ["5h"])
+        self.assertEqual(sorted(r["window"] for r in rows), ["5h", "weekly"])
 
     def test_malformed_stream_lines_block_failover(self):
         """F3: unparseable stream lines may hide a mutating step — zero effect
