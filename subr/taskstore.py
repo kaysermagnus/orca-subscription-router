@@ -444,10 +444,14 @@ def migrate(db):
 
 def git_common_dir(path):
     """The shared git common directory for a checkout, or None outside git."""
+    if not isinstance(path, str) or "\x00" in path:
+        # embedded NUL is never a valid path — fail soft rather than leak the
+        # subprocess layer's raw ValueError to callers expecting a checkout-or-None
+        return None
     try:
         out = subprocess.run(["git", "-C", path, "rev-parse", "--git-common-dir"],
                              capture_output=True, timeout=8)
-    except (OSError, subprocess.SubprocessError):
+    except (OSError, ValueError, subprocess.SubprocessError):
         return None
     if out.returncode != 0:
         return None
@@ -476,7 +480,7 @@ def resolve_repo(db, path, register=True):
         if not register:
             return None
         rid = uuid.uuid4().hex[:12]
-        with db:
+        with write_transaction(db):
             db.execute("INSERT INTO repositories VALUES (?,?,?,?)",
                        (rid, host, common, time.time()))
         return rid
@@ -489,7 +493,7 @@ def resolve_repo(db, path, register=True):
     if not register:
         return None
     rid = uuid.uuid4().hex[:12]
-    with db:
+    with write_transaction(db):
         db.execute("INSERT INTO repositories VALUES (?,?,?,?)",
                    (rid, host, "path:" + key, time.time()))
     return rid

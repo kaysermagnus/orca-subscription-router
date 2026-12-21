@@ -32,6 +32,16 @@ def _nonempty_str(value):
     return isinstance(value, str) and bool(value.strip())
 
 
+def _check_path(path):
+    """Path entry-point validation: embedded NUL is never valid in any path
+    and the os/subprocess layers leak raw ValueError for it — fail closed with
+    MemoryError before any of that machinery engages."""
+    if not _nonempty_str(path):
+        raise MemoryError("path must be a non-empty string")
+    if "\x00" in path:
+        raise MemoryError("path contains an embedded NUL byte — never valid in any filesystem path")
+
+
 def new_lesson_id():
     """Stable lesson ids are minted once and never reused — re-retention after
     withdrawal mints a fresh id rather than resurrecting the old one."""
@@ -124,7 +134,8 @@ def associate_clone(db, path, repo_id, actor=None, rationale=None, now=None):
         raise MemoryError(
             f"repository {repo_id!r} is not git-backed — binding a git clone to a non-git "
             "identity is meaningless, and the insert-only alias could never be undone")
-    common = git_common_dir(path) if isinstance(path, str) and os.path.isdir(path) else None
+    _check_path(path)
+    common = git_common_dir(path) if os.path.isdir(path) else None
     if not common:
         raise MemoryError(f"{path!r} is not a git checkout; clone association needs the shared "
                           "git common directory")
@@ -204,8 +215,7 @@ def identity_report(db, path):
     """How a checkout resolves through the memory identity chain: repository
     identity (direct or through a recorded alias), workspace membership, and
     lesson counts per scope. Purely advisory — reads never mutate."""
-    if not _nonempty_str(path):
-        raise MemoryError("identity resolution needs a checkout path")
+    _check_path(path)
     repo_id = resolve_repo(db, path, register=False)
     report = {"path": os.path.realpath(path),
               "common_dir": git_common_dir(path),
@@ -235,7 +245,7 @@ def identity_report(db, path):
            OR (scope='workspace' AND scope_key=?)
            OR scope='global'
         GROUP BY scope, status""",
-        (repo_id, workspace["id"] if workspace else "")).fetchall()
+        (repo_id, workspace["id"] if workspace else None)).fetchall()
     for row in rows:
         report["lessons"][f"{row['scope']}:{row['status']}"] = row["c"]
     return report

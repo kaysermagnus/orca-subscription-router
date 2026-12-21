@@ -556,21 +556,28 @@ def cmd_memory(args):
                     print(f"lessons {key}: {count}")
             return 0
         if args.memory_cmd == "associate-workspace":
-            repo_id = taskstore.resolve_repo(db, os.getcwd(), register=True)
-            outcome = memmod.associate_workspace(
-                db, repo_id, args.name, actor=actor, rationale=rationale)
+            # one transaction: validation failure rolls the registration back
+            # with it — a failed command leaves zero permanent trace
+            with taskstore.write_transaction(db):
+                repo_id = taskstore.resolve_repo(db, os.getcwd(), register=True)
+                outcome = memmod.associate_workspace(
+                    db, repo_id, args.name, actor=actor, rationale=rationale)
             print(outcome["detail"])
             return 0
         if args.memory_cmd == "associate-clone":
             if not taskstore.git_common_dir(os.getcwd()):
                 print("error: associate-clone must run inside the canonical git checkout; "
-                      "the target identity is registered before any validation, so running "
-                      "from a non-git directory would permanently bind the clone to a "
-                      "meaningless path-keyed identity", file=sys.stderr)
+                      "from a non-git directory there is no git-backed target identity "
+                      "to bind the clone to", file=sys.stderr)
                 return 2
-            repo_id = taskstore.resolve_repo(db, os.getcwd(), register=True)
-            outcome = memmod.associate_clone(
-                db, args.path, repo_id, actor=actor, rationale=rationale)
+            # one transaction: if the association refuses (non-git clone
+            # path, already-registered conflict, ...), the registration rolls
+            # back with it. insert-only state offers no recovery from the
+            # poison a half-committed command would leave behind
+            with taskstore.write_transaction(db):
+                repo_id = taskstore.resolve_repo(db, os.getcwd(), register=True)
+                outcome = memmod.associate_clone(
+                    db, args.path, repo_id, actor=actor, rationale=rationale)
             print(outcome["detail"])
             return 0
         print(f"error: unknown memory command {args.memory_cmd!r}", file=sys.stderr)

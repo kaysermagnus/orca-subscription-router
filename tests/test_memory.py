@@ -9,7 +9,8 @@ import tempfile
 import time
 import unittest
 
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, REPO_ROOT)
 
 from subr import memory as MEM
 from subr import taskstore as TS
@@ -76,6 +77,100 @@ class TestMemorySchema(MemoryCase):
         MEM.validate_scope_key(self.db, "repository", repo)
         with self.assertRaises(MEM.MemoryError):
             MEM.validate_scope_key(self.db, "global", "anything-else")
+
+
+class TestSchemaConstraints(MemoryCase):
+    """The round-1 hardening constraints must actually fire — a CHECK that
+    never rejects is documentation, not enforcement."""
+
+    def test_promotion_scope_domains_enforced(self):
+        import sqlite3
+        insert = ("INSERT INTO promotions "
+                  "(id, lesson_id, from_scope, to_scope, status, actor, rationale, created_ts) "
+                  "VALUES (?,?,?,?, 'proposed', 'a', 'r', 1.0)")
+        # seeded lesson so the FK never masks the scope-CHECK discrimination
+        self.db.execute(
+            """INSERT INTO lessons
+                (id, scope, scope_key, kind, content, status, created_ts)
+                VALUES ('les-seed', 'global', 'global', 'k', 'c', 'active', 1.0)""")
+        self.db.commit()
+        for i, (from_scope, to_scope) in enumerate([("bogus", "repository"), ("task", "bogus")]):
+            with self.assertRaises(sqlite3.IntegrityError,
+                                   msg=f"({from_scope},{to_scope}) must violate the domain CHECK") as ctx:
+                self.db.execute(insert, (f"pro-{i}", "les-seed", from_scope, to_scope))
+            self.db.rollback()
+            self.assertIn("CHECK", str(ctx.exception).upper(),
+                          "the rejection must be the scope CHECK, not some other constraint")
+        # control: valid scope domains insert cleanly — over-rejection is also a defect
+        self.db.execute(insert, ("pro-ok", "les-seed", "task", "repository"))
+        self.db.commit()
+        row = self.db.execute("SELECT * FROM promotions WHERE id='pro-ok'").fetchone()
+        self.assertIsNotNone(row)
+
+    def test_supersedes_self_reference_rejected(self):
+        import sqlite3
+        now = time.time()
+        with self.assertRaises(sqlite3.IntegrityError) as ctx:
+            self.db.execute(
+                """INSERT INTO lessons
+                    (id, scope, scope_key, kind, content, status, supersedes, created_ts)
+                    VALUES ('les-self', 'global', 'global', 'k', 'c', 'active', 'les-self', ?)""",
+                (now,))
+        self.db.rollback()
+        self.assertIn("CHECK", str(ctx.exception).upper(),
+                      "the self-reference guard must fire, not some incidental constraint")
+
+    def test_supersedes_foreign_key_enforced(self):
+        import sqlite3
+        now = time.time()
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.db.execute(
+                """INSERT INTO lessons
+                    (id, scope, scope_key, kind, content, status, supersedes, created_ts)
+                    VALUES ('les-x', 'global', 'global', 'k', 'c', 'active', 'les-nonexistent', ?)""",
+                (now,))
+        self.db.rollback()
+
+    def test_negative_retention_days_rejected(self):
+        import sqlite3
+        with self.assertRaises(sqlite3.IntegrityError) as ctx:
+            self.db.execute(
+                "INSERT INTO retention_config VALUES ('repository', 'transient', -1, 0)")
+        self.db.rollback()
+        self.assertIn("CHECK", str(ctx.exception).upper())
+
+    def test_null_retention_days_accepted(self):
+        """NULL means never expires — the constraint must not over-reject."""
+        self.db.execute(
+            "INSERT INTO retention_config VALUES ('repository', 'persistent', NULL, 0)")
+        self.db.commit()
+        row = self.db.execute(
+            "SELECT * FROM retention_config WHERE scope='repository'").fetchone()
+        self.assertIsNone(row["retention_days"])
+
+
+class TestInputValidation(MemoryCase):
+    """Non-string and empty inputs fail closed with MemoryError, never leak
+    raw TypeError/ProgrammingError from the sqlite layer."""
+
+    def test_scope_rank_rejects_non_string(self):
+        for bad in [None, 42, b"task"]:
+            with self.assertRaises(MEM.MemoryError):
+                MEM.scope_rank(bad)
+
+    def test_validate_scope_key_rejects_empty_and_nonstring(self):
+        for bad in [None, "", "   ", 42]:
+            with self.assertRaises(MEM.MemoryError):
+                MEM.validate_scope_key(self.db, "workspace", bad)
+
+    def test_identity_report_rejects_empty_path(self):
+        for bad in [None, "", 42]:
+            with self.assertRaises(MEM.MemoryError):
+                MEM.identity_report(self.db, bad)
+
+    def test_nul_byte_path_fails_closed(self):
+        with self.assertRaises(MEM.MemoryError):
+            MEM.identity_report(self.db, "/tmp/\x00embedded")
 
 
 class TestMemoryMigration(MemoryCase):
@@ -276,6 +371,53 @@ class TestSchemaV6Repair(MemoryCase):
         self.assertEqual(TS.schema_version(self.db), TS.SCHEMA_VERSION)
 
 
+class TestCliAtomicity(MemoryCase):
+    """Failed memory commands leave zero permanent trace — insert-only state
+    offers no recovery from the poison a half-committed command writes."""
+
+    def _cli(self, args, cwd):
+        env = dict(os.environ)
+        env["PYTHONPATH"] = REPO_ROOT + os.pathsep + env.get("PYTHONPATH", "")
+        return subprocess.run(["python3", "-m", "subr.cli", "memory"] + args,
+                              cwd=cwd, env=env, capture_output=True, text=True)
+
+    def test_non_git_cwd_refused_with_zero_trace(self):
+        checkout = git_repo(os.path.join(self.tmp, "proj"))
+        plain = os.path.join(self.tmp, "plain")
+        os.makedirs(plain, exist_ok=True)
+        r = self._cli(["associate-clone", checkout], cwd=plain)
+        self.assertEqual(r.returncode, 2)
+        db = TS.connect()
+        repos = db.execute("SELECT COUNT(*) c FROM repositories").fetchone()["c"]
+        aliases = db.execute("SELECT COUNT(*) c FROM repo_aliases").fetchone()["c"]
+        db.close()
+        self.assertEqual((repos, aliases), (0, 0),
+                         "the refusal must precede any registration — zero trace")
+
+    def test_swapped_argument_failure_leaves_zero_trace(self):
+        """The round-2 bricking scenario: origin registered, user stands in the
+        unregistered clone and passes the origin. The association refuses — and
+        if the clone registration commits anyway, the correct command can never
+        succeed again because the clone's common dir is already a primary."""
+        base = os.path.join(self.tmp, "sw")
+        origin = git_repo(os.path.join(base, "origin"))
+        clone = os.path.join(base, "clone")
+        subprocess.run(["git", "clone", "-q", origin, clone], check=True, capture_output=True)
+        r = self._cli(["associate-workspace", "mainproj"], cwd=origin)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        r = self._cli(["associate-clone", origin], cwd=clone)
+        self.assertEqual(r.returncode, 2, "the swapped call must refuse")
+        db = TS.connect()
+        repos = db.execute("SELECT COUNT(*) c FROM repositories").fetchone()["c"]
+        db.close()
+        self.assertEqual(repos, 1, f"failed command poisoned the registry ({repos} rows)")
+        # the recovery path exists precisely because nothing poisoned:
+        # the correct command — from the origin, passing the clone — succeeds
+        r = self._cli(["associate-clone", clone], cwd=origin)
+        self.assertEqual(r.returncode, 0, f"recovery bricked: {r.stderr}")
+        self.assertIn("bound", r.stdout)
+
+
 class TestWorkspaceIsolation(MemoryCase):
     def test_same_name_repositories_resolve_distinctly(self):
         """Spec scenario: two unrelated repositories share a directory name —
@@ -302,8 +444,14 @@ class TestWorkspaceIsolation(MemoryCase):
         now = time.time()
         seeds = [
             ("les-a-repo", "repository", repo_a), ("les-b-repo", "repository", repo_b),
-            ("les-a-ws", "workspace", ws_a), ("les-b-ws", "workspace", ws_b),
+            # asymmetric: two workspace-a lessons against one in workspace-b —
+            # a filter leak or miscount shows in the arithmetic, not just presence
+            ("les-a-ws", "workspace", ws_a), ("les-a-ws2", "workspace", ws_a),
+            ("les-b-ws", "workspace", ws_b),
             ("les-global", "global", "global"),
+            # task scope is narrower than repository and never surfaces in a
+            # repository-level report — a widened query would leak it
+            ("les-task", "task", "task-x"),
         ]
         for lid, scope, key in seeds:
             self.db.execute(
@@ -314,15 +462,15 @@ class TestWorkspaceIsolation(MemoryCase):
         self.db.commit()
         counts_a = MEM.identity_report(self.db, first)["lessons"]
         counts_b = MEM.identity_report(self.db, second)["lessons"]
-        # repository+workspace+global: three visible active lessons each —
-        # the foreign repo and workspace rows are structurally invisible
         self.assertEqual(counts_a.get("repository:active"), 1)
-        self.assertEqual(counts_a.get("workspace:active"), 1)
+        self.assertEqual(counts_a.get("workspace:active"), 2, "both own-workspace lessons visible")
         self.assertEqual(counts_a.get("global:active"), 1)
-        self.assertEqual(sum(counts_a.values()), 3,
-                         f"foreign lessons must not leak: {counts_a}")
+        self.assertEqual(sum(counts_a.values()), 4,
+                         f"foreign and task-scoped lessons must not leak: {counts_a}")
+        self.assertEqual(counts_b.get("workspace:active"), 1)
         self.assertEqual(sum(counts_b.values()), 3,
-                         f"foreign lessons must not leak: {counts_b}")
+                         f"foreign and task-scoped lessons must not leak: {counts_b}")
+        self.assertNotIn("task:active", counts_a, "task scope never widens into repository reports")
 
     def test_unassociated_repository_has_no_workspace(self):
         repo = TS.resolve_repo(self.db, self.tmp)
