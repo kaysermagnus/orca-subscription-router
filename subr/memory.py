@@ -12,8 +12,12 @@ so a repository and its worktrees share tasks and lessons automatically;
 separate clones bind to one identity only through an explicit recorded alias.
 """
 
+import hashlib
+import json
+import math
 import os
 import platform
+import re
 import time
 import uuid
 
@@ -249,3 +253,566 @@ def identity_report(db, path):
     for row in rows:
         report["lessons"][f"{row['scope']}:{row['status']}"] = row["c"]
     return report
+
+
+# --- secret scanning (fail closed, never redact) ------------------------------
+
+# each class is a named tuple of compiled patterns; the class name is what
+# findings and exclusions key on. patterns target credential structure, not
+# entropy guesses — a scan that false-fires on ordinary prose trains users
+# to exclude reflexively, which is redaction by habit
+SECRET_PATTERNS = {
+    "aws-access-key": [re.compile(r"\bAKIA[0-9A-Z]{16}\b")],
+    "private-key-block": [re.compile(r"(?i)-----BEGIN (?:RSA |EC |OPENSSH |PGP |DSA |ENCRYPTED )?PRIVATE KEY")],
+    "github-token": [re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{30,}\b"),
+                     re.compile(r"\bgithub_pat_[A-Za-z0-9_]{30,}\b")],
+    "slack-token": [re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b")],
+    "bearer-credential": [
+        # assignment-shaped: password=…, FOO_TOKEN=…, "api_key": "…" — the keyword
+        # may be underscore-prefixed (word chars defeat \b) or quote-closed
+        re.compile(r"(?i)(?:\b|_)(?:password|passwd|secret|api[_-]?key|token)['\"]?\s*[:=]=?\s*['\"]?[A-Za-z0-9/+_.~\-]{16,}"),
+        # header-shaped: Authorization: Bearer <token> — space-separated, no assignment
+        re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._~+/=-]{16,}"),
+    ],
+}
+
+
+def scan_for_secrets(content):
+    """Scan content for credential patterns. Returns findings as
+    (pattern_class, position) tuples — never the matched text itself: the
+    report must not become a second copy of the secret it detected."""
+    if not isinstance(content, str) or not content:
+        return []
+    findings = []
+    for cls, patterns in SECRET_PATTERNS.items():
+        for pat in patterns:
+            for m in pat.finditer(content):
+                findings.append((cls, m.start()))
+                break  # one finding per class per pattern is enough to refuse
+    return sorted(set(findings))
+
+
+def content_digest(content):
+    return hashlib.sha256(content.encode("utf-8")).hexdigest()
+
+
+class SecretDetectionError(MemoryError):
+    """Retention refused: content carries credential patterns. The report
+    names classes and positions, never the matched text."""
+
+    def __init__(self, findings):
+        self.findings = findings
+        positions = sorted({f"{cls}@{pos}" for cls, pos in findings})
+        super().__init__(
+            "secret detection refused retention — findings: "
+            + ", ".join(positions)
+            + " (class@character-offset; matched text is never reported). "
+              "content is never silently redacted; review and either remove the "
+              "credential material yourself or record an explicit per-case exclusion")
+
+
+def check_secrets_or_raise(db, content):
+    """Fail-closed gate before any retention. Findings suppress only when an
+    exclusion row matches this exact content hash AND pattern class — the
+    per-case recorded decision. Anything else refuses."""
+    findings = scan_for_secrets(content)
+    if not findings:
+        return
+    digest = content_digest(content)
+    unsuppressed = []
+    for cls, pos in findings:
+        row = db.execute(
+            "SELECT 1 FROM secret_exclusions WHERE content_hash=? AND pattern_class=?",
+            (digest, cls)).fetchone()
+        if row is None:
+            unsuppressed.append((cls, pos))
+    if unsuppressed:
+        raise SecretDetectionError(unsuppressed)
+
+
+def record_secret_exclusion(db, content, pattern_class, actor=None, rationale=None, now=None):
+    """Record a per-case false-positive exclusion: exact content, exact class,
+    with actor and rationale. The scan must actually fire on this content for
+    this class — excluding a non-finding is not a review decision, it is noise."""
+    now = time.time() if now is None else now
+    if not _nonempty_str(rationale):
+        raise MemoryError("secret exclusions require rationale — the review decision is the record")
+    if pattern_class not in SECRET_PATTERNS:
+        raise MemoryError(f"unknown pattern class {pattern_class!r}")
+    if not isinstance(content, str) or not content:
+        raise MemoryError("exclusion content must be a non-empty string — "
+                          "the exclusion keys on exact content")
+    digest = content_digest(content)
+    fired = any(cls == pattern_class for cls, _ in scan_for_secrets(content))
+    if not fired:
+        raise MemoryError(
+            f"pattern class {pattern_class!r} does not fire on this content — "
+            "an exclusion for a non-finding is not a review decision")
+    with write_transaction(db):
+        db.execute(
+            "INSERT OR IGNORE INTO secret_exclusions VALUES (?,?,?,?,?)",
+            (digest, pattern_class, actor, rationale, now))
+    return {"content_hash": digest, "pattern_class": pattern_class}
+
+
+# --- lesson recording and consolidation ---------------------------------------
+
+def record_lesson(db, scope, scope_key, kind, content, repo_id=None, task_id=None,
+                  phase=None, revision=None, evidence_ref=None, actor=None,
+                  rationale=None, now=None):
+    """Write a canonical lesson row: scope-validated, secret-scanned, content-hashed.
+
+    The scan runs before anything persists — detection refuses the write entirely;
+    there is no partial or redacted retention path by design.
+
+    Lifecycle: evidence is the verification, uniformly. A lesson carrying its
+    evidence reference is born active; without evidence it is born a candidate.
+    Candidates are drafts — no path mutates a row to attach evidence later,
+    because lesson rows are immutable history. Verifying a draft means recording
+    a new evidence-backed lesson; the draft id never becomes canonical, so the
+    re-record costs nothing."""
+    now = time.time() if now is None else now
+    scope_rank(scope)  # raises on unknown scope
+    validate_scope_key(db, scope, scope_key)
+    if not isinstance(content, str) or not content.strip():
+        raise MemoryError("lesson content must be a non-empty string")
+    if not _nonempty_str(kind):
+        raise MemoryError("lesson kind must be a non-empty string")
+    # scope identity binding must be coherent: repository lessons key ON the
+    # repository, task lessons key on the task and inherit its repository.
+    # a row whose key and linkage disagree is corruption recall cannot repair
+    if scope == "repository":
+        if repo_id is not None and repo_id != scope_key:
+            raise MemoryError(
+                f"repo_id {repo_id!r} contradicts the repository scope key {scope_key!r}")
+        repo_id = scope_key
+    elif scope == "task":
+        if task_id is not None and task_id != scope_key:
+            raise MemoryError(
+                f"task_id {task_id!r} contradicts the task scope key {scope_key!r}")
+        task_id = scope_key
+        task_row = db.execute("SELECT repo_id FROM tasks WHERE id=?", (task_id,)).fetchone()
+        if task_row is not None:
+            if repo_id is not None and repo_id != task_row["repo_id"]:
+                raise MemoryError(
+                    f"repo_id {repo_id!r} contradicts the task's repository {task_row['repo_id']!r}")
+            repo_id = task_row["repo_id"]
+    check_secrets_or_raise(db, content)
+    lid = new_lesson_id()
+    with write_transaction(db):
+        db.execute(
+            """INSERT INTO lessons
+                (id, scope, scope_key, repo_id, task_id, phase, revision, kind, content,
+                 evidence_ref, status, created_ts, content_hash, actor, rationale)
+                VALUES (?,?,?,?,?,?,?,?,?,?, ?, ?, ?, ?, ?)""",
+            (lid, scope, scope_key, repo_id, task_id, phase, revision, kind, content,
+             evidence_ref,
+             # evidence is the verification, uniformly: a lesson carrying its
+             # evidence reference is born active whether the operator or the
+             # consolidating coordinator recorded it; without evidence it is a
+             # candidate draft — verification means re-recording with evidence,
+             # never mutating this row
+             "active" if _nonempty_str(evidence_ref) else "candidate",
+             now, content_digest(content), actor, rationale))
+    return lid
+
+
+def _retention_days_for(db, scope, artifact_type):
+    """Configured retention for (scope, type) with the wildcard fallback row."""
+    row = db.execute(
+        "SELECT retention_days FROM retention_config WHERE scope=? AND artifact_type=?",
+        (scope, artifact_type)).fetchone()
+    if row is not None:
+        return row["retention_days"]
+    row = db.execute(
+        "SELECT retention_days FROM retention_config WHERE scope='*' AND artifact_type=?",
+        (artifact_type,)).fetchone()
+    return row["retention_days"] if row is not None else None
+
+
+def consolidate_task(db, task_id, actor=None, now=None):
+    """Completion-time consolidation: archive the task's artifacts with immutable
+    expiry stamps, promote verified task-scoped lessons to repository scope with
+    provenance, and record the consolidation marker — all in one transaction, so
+    any retry after a crash is a clean no-op.
+
+    Idempotent by the consolidations primary key: a second invocation returns
+    the recorded outcome without duplicating any work. Abandoned tasks consolidate
+    the same way — partial history is still knowledge, and their transient
+    artifacts deserve expiry just the same."""
+    now = time.time() if now is None else now
+    detail = {"archived": 0, "promoted": [], "skipped": []}
+
+    def work():
+        task = db.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
+        if task is None:
+            raise MemoryError(f"unknown task {task_id!r}")
+        if task["state"] not in ("complete", "abandoned"):
+            raise MemoryError(
+                f"task {task_id!r} is {task['state']!r}, not terminal — consolidation "
+                "archives finished history, not live work")
+        existing = db.execute(
+            "SELECT * FROM consolidations WHERE task_id=?", (task_id,)).fetchone()
+        if existing is not None:
+            # the marker persists the original consolidation's detail — a retry
+            # reports what the recorded consolidation actually did, never a
+            # fabricated empty work report nor a pretend fresh one
+            try:
+                recorded = json.loads(existing["detail"]) if existing["detail"] else {}
+            except (ValueError, TypeError):
+                recorded = {}
+            return {"changed": False, "detail": "already consolidated; idempotent retry",
+                    "consolidated_ts": existing["consolidated_ts"],
+                    "archived": recorded.get("archived", 0),
+                    "promoted": recorded.get("promoted", []),
+                    "skipped": recorded.get("skipped", [])}
+
+        # archive execution records: attempts are evidence (never expire);
+        # their intermediate artifacts are transient and expire per policy.
+        # evidence references must resolve — an artifact row whose ref does
+        # not exist in the attempts record is corruption, not knowledge
+        attempts = db.execute(
+            "SELECT * FROM attempts WHERE task_id=? ORDER BY started_ts", (task_id,)).fetchall()
+        transient_days = _retention_days_for(db, "task", "transient")
+        for att in attempts:
+            evidence_ref = f"attempt:{att['id']}"
+            db.execute(
+                """INSERT INTO artifacts
+                    (id, task_id, repo_id, artifact_type, ref, scope, expires_at,
+                     archived_ts, actor, created_ts)
+                    VALUES (?,?,?,?,?,?,?,?,?,?)""",
+                ("art-" + uuid.uuid4().hex[:12], task_id, task["repo_id"], "evidence",
+                 evidence_ref, "task", None, now, actor, now))
+            if att["evidence"] and att["evidence"] != "{}":
+                expires = now + transient_days * 86400 if transient_days is not None else None
+                db.execute(
+                    """INSERT INTO artifacts
+                        (id, task_id, repo_id, artifact_type, ref, scope, expires_at,
+                         archived_ts, actor, created_ts)
+                        VALUES (?,?,?,?,?,?,?,?,?,?)""",
+                    ("art-" + uuid.uuid4().hex[:12], task_id, task["repo_id"], "transient",
+                     f"attempt-evidence:{att['id']}", "task", expires, now, actor, now))
+                detail["archived"] += 1
+
+        # outcome: the completion record itself never expires
+        outcome_event = db.execute(
+            """SELECT 1 FROM events WHERE task_id=? AND kind IN ('task-complete','abandoned')
+                LIMIT 1""", (task_id,)).fetchone()
+        if outcome_event is not None:
+            db.execute(
+                """INSERT INTO artifacts
+                    (id, task_id, repo_id, artifact_type, ref, scope, expires_at,
+                     archived_ts, actor, created_ts)
+                    VALUES (?,?,?,?,?,?,?,?,?,?)""",
+                ("art-" + uuid.uuid4().hex[:12], task_id, task["repo_id"], "outcome",
+                 f"task-outcome:{task_id}", "repository", None, now, actor, now))
+        # recorded approval decisions are permanent memory too — plan approvals
+        # and capacity cost approvals are the decisions future recall explains
+        for ev in db.execute(
+                """SELECT id, kind FROM events
+                    WHERE task_id=? AND kind IN ('plan-approved','capacity-approved')""",
+                (task_id,)).fetchall():
+            db.execute(
+                """INSERT INTO artifacts
+                    (id, task_id, repo_id, artifact_type, ref, scope, expires_at,
+                     archived_ts, actor, created_ts)
+                    VALUES (?,?,?,?,?,?,?,?,?,?)""",
+                ("art-" + uuid.uuid4().hex[:12], task_id, task["repo_id"], "decision",
+                 f"task-decision:{task_id}:{ev['kind']}:{ev['id']}", "repository", None, now, actor, now))
+
+        # promote verified task-scoped lessons to repository scope: evidence is
+        # what separates a verified finding from a speculative note. the scan
+        # already ran at record time; promotion re-checks because content is
+        # immutable but exclusion state is not proof of safety
+        lessons = db.execute(
+            # candidates AND active-born task lessons both face the same gate:
+            # evidence-backed passes, evidenceless stays. status at birth is
+            # not the verification — this evidence check is
+            """SELECT * FROM lessons WHERE task_id=? AND scope='task'
+                AND status IN ('candidate','active')""",
+            (task_id,)).fetchall()
+        for les in lessons:
+            if not _nonempty_str(les["evidence_ref"]):
+                detail["skipped"].append({"lesson": les["id"], "reason": "no evidence reference — unverified"})
+                continue
+            try:
+                check_secrets_or_raise(db, les["content"])
+            except SecretDetectionError as exc:
+                # detection refuses THIS lesson's promotion — never the whole
+                # consolidation: one secret-bearing lesson must not block the
+                # archival and expiry of unrelated execution history
+                detail["skipped"].append({"lesson": les["id"],
+                                          "reason": "secret detection refused promotion: "
+                                          + ", ".join(sorted({c for c, _ in exc.findings}))})
+                continue
+            db.execute(
+                """UPDATE lessons SET scope='repository', scope_key=?, repo_id=?,
+                    status='active', version=version+1
+                    WHERE id=?""",
+                (task["repo_id"], task["repo_id"], les["id"]))
+            db.execute(
+                """INSERT INTO promotions
+                    (id, lesson_id, from_scope, to_scope, status, actor, rationale, created_ts, decided_ts, target_key)
+                    VALUES (?,?,?,?, 'approved', ?, ?, ?, ?, ?)""",
+                (new_promotion_id(), les["id"], "task", "repository",
+                 actor, "consolidation auto-promotion: verified task evidence",
+                 now, now, task["repo_id"]))
+            detail["promoted"].append(les["id"])
+
+        db.execute("INSERT INTO consolidations VALUES (?,?,?,?)",
+                   (task_id, now, actor, json.dumps(detail, sort_keys=True)))
+        return {"changed": True, "detail": "consolidated", "consolidated_ts": now, **detail}
+
+    with write_transaction(db):
+        return work()
+
+
+# --- promotion workflow: explicit upward, rejection memory, withdrawal ---------
+
+SCOPE_UP = {"task": "repository", "repository": "workspace", "workspace": "global"}
+
+
+def propose_promotion(db, lesson_id, to_scope, actor=None, rationale=None, now=None):
+    """Propose a lesson for promotion beyond repository scope. Repository-scope
+    promotion is consolidation's automatic path; anything higher is a recorded
+    user decision, proposed here and approved explicitly. Rejection memory keys
+    on (target, content): re-retention mints a new lesson id by design, so row
+    identity cannot carry the user's 'do not propose this again' — and one
+    workspace's rejection never binds an unrelated workspace."""
+    now = time.time() if now is None else now
+    scope_rank(to_scope)
+    if to_scope not in ("workspace", "global"):
+        raise MemoryError(
+            f"manual proposals target workspace or global scope, not {to_scope!r} — "
+            "repository promotion is consolidation's automatic path")
+    with write_transaction(db):
+        # everything inside the lock: the lesson's state at decision time is
+        # the state that matters, not whatever it was when the call began
+        les = db.execute("SELECT * FROM lessons WHERE id=?", (lesson_id,)).fetchone()
+        if les is None:
+            raise MemoryError(f"unknown lesson {lesson_id!r}")
+        if les["status"] == "withdrawn":
+            raise MemoryError(f"lesson {lesson_id!r} is withdrawn — re-retention mints a new id")
+        if les["status"] != "active":
+            raise MemoryError(
+                f"lesson {lesson_id!r} is {les['status']!r}, not active — promotion spreads "
+                "verified knowledge, and a candidate is not yet verified")
+        if SCOPE_UP.get(les["scope"]) != to_scope:
+            raise MemoryError(
+                f"promotion is one scope upward: {les['scope']!r} promotes to "
+                f"{SCOPE_UP.get(les['scope'])!r}, not {to_scope!r}")
+        target_key = _scope_key_for(db, to_scope, les)
+        digest = les["content_hash"] or content_digest(les["content"])
+        # rejection memory for this exact target: any prior rejected proposal
+        # whose lesson content matches — by stored hash, falling back to a
+        # live digest for rows written before the hash column existed
+        prior = db.execute(
+            """SELECT l.content_hash, l.content FROM promotions p
+                JOIN lessons l ON l.id = p.lesson_id
+                WHERE p.to_scope=? AND p.target_key=? AND p.status='rejected'""",
+            (to_scope, target_key)).fetchall()
+        if any((r["content_hash"] or content_digest(r["content"])) == digest for r in prior):
+            return {"changed": False, "detail": "rejection memory: this content was "
+                    "rejected for this target before; not re-proposing"}
+        open_row = db.execute(
+            "SELECT id FROM promotions WHERE lesson_id=? AND to_scope=? AND status='proposed'",
+            (lesson_id, to_scope)).fetchone()
+        if open_row is not None:
+            return {"changed": False, "detail": "already proposed; idempotent"}
+        pid = new_promotion_id()
+        db.execute(
+            """INSERT INTO promotions
+                (id, lesson_id, from_scope, to_scope, status, actor, rationale, created_ts, target_key)
+                VALUES (?,?,?,?, 'proposed', ?, ?, ?, ?)""",
+            (pid, lesson_id, les["scope"], to_scope, actor, rationale, now, target_key))
+        return {"changed": True, "promotion_id": pid,
+                "detail": f"promotion to {to_scope} proposed; awaits explicit approval"}
+
+
+def decide_promotion(db, promotion_id, approve, actor=None, rationale=None, now=None):
+    """Approve or reject a proposed promotion — the recorded user decision.
+    Approval moves the lesson upward after re-verifying it: state and scope
+    are re-checked inside the lock, and content is re-scanned because pattern
+    classes evolve — a lesson recorded before a pattern existed is not safe
+    by seniority. Rejection is memory against re-proposal for this target."""
+    now = time.time() if now is None else now
+    if not _nonempty_str(rationale):
+        raise MemoryError("promotion decisions require rationale — the decision is the record")
+    with write_transaction(db):
+        pro = db.execute("SELECT * FROM promotions WHERE id=?", (promotion_id,)).fetchone()
+        if pro is None:
+            raise MemoryError(f"unknown promotion {promotion_id!r}")
+        if pro["status"] != "proposed":
+            return {"changed": False,
+                    "detail": f"already {pro['status']}; decisions are not reopened"}
+        les = db.execute("SELECT * FROM lessons WHERE id=?", (pro["lesson_id"],)).fetchone()
+        if les["status"] in ("withdrawn", "superseded"):
+            raise MemoryError(
+                f"lesson is {les['status']!r} — deciding a dead lesson's promotion "
+                "would resurrect what withdrawal or supersession buried")
+        if approve and les["status"] != "active":
+            raise MemoryError(
+                f"lesson is {les['status']!r}, not active — approval spreads verified "
+                "knowledge only; a candidate is not yet verified")
+        if approve and not _nonempty_str(les["evidence_ref"]):
+            raise MemoryError(
+                "approval requires the lesson's evidence reference — evidence is the "
+                "verification, and approval without it is promotion of an unverified claim")
+        if les["scope"] != pro["from_scope"]:
+            raise MemoryError(
+                f"lesson moved to {les['scope']!r} since proposal — the decision "
+                "must be re-proposed against current state, never replayed")
+        if approve:
+            check_secrets_or_raise(db, les["content"])
+            scope_key = pro["target_key"] or _scope_key_for(db, pro["to_scope"], les)
+            db.execute(
+                """UPDATE lessons SET scope=?, scope_key=?, status='active',
+                    version=version+1 WHERE id=?""",
+                (pro["to_scope"], scope_key, les["id"]))
+            # the resolved target is part of the decision record — rows proposed
+            # before target_key existed otherwise propagate NULL targets forever
+            db.execute("UPDATE promotions SET status='approved', decided_ts=?, actor=?, rationale=?,"
+                       " target_key=COALESCE(target_key, ?) WHERE id=?",
+                       (now, actor, rationale, scope_key, promotion_id))
+            status = "approved"
+        else:
+            resolved = pro["target_key"]
+            if resolved is None:
+                try:
+                    resolved = _scope_key_for(db, pro["to_scope"], les)
+                except MemoryError:
+                    resolved = None  # unresolvable target never blocks the decision itself
+            if resolved is not None:
+                db.execute("UPDATE promotions SET status='rejected', decided_ts=?, actor=?, rationale=?,"
+                           " target_key=COALESCE(target_key, ?) WHERE id=?",
+                           (now, actor, rationale, resolved, promotion_id))
+            else:
+                db.execute("UPDATE promotions SET status='rejected', decided_ts=?, actor=?, rationale=? WHERE id=?",
+                           (now, actor, rationale, promotion_id))
+            status = "rejected"
+        return {"changed": True, "status": status,
+                "detail": f"promotion {status} with recorded rationale"}
+
+
+def _scope_key_for(db, scope, les):
+    """The scope key a lesson carries at its target scope: repositories key by
+    repo id, workspaces by the repository's membership, global by the literal."""
+    if scope == "repository":
+        return les["repo_id"] or les["scope_key"]
+    if scope == "workspace":
+        ws = resolve_workspace(db, les["repo_id"]) if les["repo_id"] else None
+        if ws is None:
+            raise MemoryError(
+                "workspace promotion requires the repository's workspace membership — "
+                "there is no workspace boundary to promote into otherwise")
+        return ws["id"]
+    if scope == "global":
+        return "global"
+    if scope == "task":
+        return les["task_id"] or les["scope_key"]
+    raise MemoryError(f"unknown scope {scope!r}")
+
+
+def withdraw_lesson(db, lesson_id, actor=None, rationale=None, now=None):
+    """Withdraw a lesson everywhere it reached. Withdrawal is terminal for the
+    row: re-retention of the same content mints a new lesson id rather than
+    resurrecting this one, so history never rewrites what was known when."""
+    now = time.time() if now is None else now
+    if not _nonempty_str(rationale):
+        raise MemoryError("withdrawal requires rationale — a lesson never disappears silently")
+    with write_transaction(db):
+        les = db.execute("SELECT * FROM lessons WHERE id=?", (lesson_id,)).fetchone()
+        if les is None:
+            raise MemoryError(f"unknown lesson {lesson_id!r}")
+        if les["status"] == "withdrawn":
+            return {"changed": False, "detail": "already withdrawn; idempotent"}
+        db.execute(
+            """UPDATE lessons SET status='withdrawn', withdrawn_ts=?,
+                withdrawn_actor=?, withdrawn_rationale=?, version=version+1 WHERE id=?""",
+            (now, actor, rationale, lesson_id))
+        # propagation: the original decision rows are immutable history — an
+        # approval timestamped then is what the decider knew then. withdrawal
+        # appends a new row per reached scope carrying its own actor, rationale
+        # and timestamp; retrieval exclusion keys on the lesson status itself
+        reached = db.execute(
+            """SELECT DISTINCT from_scope, to_scope, target_key FROM promotions
+                WHERE lesson_id=? AND status='approved'""",
+            (lesson_id,)).fetchall()
+        for row in reached:
+            # per-hop provenance: the hop that reached each scope is recorded
+            # on the original approval row — the lesson's CURRENT scope is the
+            # wrong answer for every earlier hop, and target_key carries which
+            # workspace/global the withdrawal propagates to
+            db.execute(
+                """INSERT INTO promotions
+                    (id, lesson_id, from_scope, to_scope, status, actor, rationale, created_ts, decided_ts, target_key)
+                    VALUES (?,?,?,?, 'withdrawn', ?, ?, ?, ?, ?)""",
+                (new_promotion_id(), lesson_id, row["from_scope"], row["to_scope"],
+                 actor, rationale, now, now, row["target_key"]))
+        return {"changed": True, "detail": "withdrawn in every scope it reached; "
+                "excluded from retrieval from the commit of this transaction"}
+
+
+# --- retention evaluation and cleanup ------------------------------------------
+
+def sweep_expired(db, actor=None, now=None, dry_run=False):
+    """Cleanup pass over expired transient artifacts. Outcomes, decisions,
+    evidence references and promoted lessons never expire — the sweep only
+    touches transient rows whose immutable stamp has passed, because the stamp
+    was minted at archival time and policy rewrites never reach backwards."""
+    now = time.time() if now is None else now
+    if dry_run:
+        expired = db.execute(
+            """SELECT * FROM artifacts
+                WHERE artifact_type='transient' AND expires_at IS NOT NULL AND expires_at <= ?""",
+            (now,)).fetchall()
+        return {"expired": len(expired), "changed": False,
+                "refs": [r["ref"] for r in expired]}
+    with write_transaction(db):
+        # re-evaluate inside the lock and count actual deletions — a concurrent
+        # sweep between read and delete must never inflate the report
+        cur = db.execute(
+            """DELETE FROM artifacts
+                WHERE artifact_type='transient' AND expires_at IS NOT NULL AND expires_at <= ?""",
+            (now,))
+        swept = cur.rowcount
+    return {"expired": swept, "changed": bool(swept),
+            "detail": f"swept {swept} expired transient artifact(s); "
+                      "outcomes, decisions and evidence references survive"}
+
+
+def retention_for(db, scope, artifact_type, retention_days, actor=None, now=None):
+    """Set retention policy for a scope/type pair. Immutable-expiry semantics:
+    this changes what FUTURE archives stamp; existing rows keep their stamps."""
+    now = time.time() if now is None else now
+    if artifact_type not in ("transient", "outcome", "decision", "evidence"):
+        raise MemoryError(f"unknown artifact type {artifact_type!r}")
+    if artifact_type != "transient" and retention_days is not None:
+        raise MemoryError(
+            f"{artifact_type} artifacts never expire — a finite retention policy for them "
+            "contradicts the spec and would lie about what the sweep can touch")
+    if retention_days is not None:
+        if isinstance(retention_days, bool) or not isinstance(retention_days, (int, float)):
+            raise MemoryError("retention_days must be numeric or None")
+        if not math.isfinite(retention_days) or retention_days < 0:
+            raise MemoryError("retention_days must be finite, non-negative, or NULL (never expires)")
+    scope_rank(scope) if scope != "*" else None
+    with write_transaction(db):
+        db.execute(
+            """INSERT INTO retention_config VALUES (?,?,?,?)
+                ON CONFLICT(scope, artifact_type) DO UPDATE SET
+                retention_days=excluded.retention_days, updated_ts=excluded.updated_ts""",
+            (scope, artifact_type, retention_days, now))
+    return {"scope": scope, "artifact_type": artifact_type, "retention_days": retention_days,
+            "detail": "applies to artifacts archived from now on; existing stamps unchanged"}
+
+
+def consolidate_best_effort(db, task_id, actor=None):
+    """Completion-time consolidation must never block or fail execution — memory
+    is advisory and authorizes nothing. A failure surfaces with the retry path;
+    the consolidation marker's absence makes the retry do the full work."""
+    try:
+        return consolidate_task(db, task_id, actor=actor)
+    except Exception as exc:  # deliberately broad: the failure IS the report
+        return {"changed": False, "detail": f"consolidation failed (retry: subr memory consolidate "
+                f"{task_id}): {exc}", "error": str(exc)}

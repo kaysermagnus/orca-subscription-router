@@ -15,7 +15,7 @@ import time
 import uuid
 from contextlib import closing
 
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
 
 ACTIVE_STATES = {"planned", "researching", "planning", "implementing", "validating",
                  "reviewing", "correcting", "diagnosing"}
@@ -376,12 +376,115 @@ def migrate_5_to_6(db):
         db.execute("ALTER TABLE repo_aliases ADD COLUMN rationale TEXT")
 
 
+def migrate_6_to_7(db):
+    """Consolidation and retention machinery.
+
+    artifacts: execution artifacts classified at archival time — transient
+    intermediate output expires per retention policy; outcomes, decisions and
+    evidence references never do. expires_at is stamped once at archival and
+    never rewritten: retention policy changes apply only to future archives,
+    so there is no update path for it anywhere in the write surface.
+
+    consolidations: one row per task — the idempotency key. consolidation
+    retried after a crash or invoked twice is a no-op success, because the
+    marker row and all the work commit in the same transaction or not at all.
+
+    Intermediate-state note: column additions introspect because v7 was amended
+    during pre-merge review; table creations deliberately do not — an artifacts
+    table stamped by an intermediate build could lack the final CHECK constraint,
+    and IF NOT EXISTS would keep the wrong shape silently. a crash there is loud
+    and correct: no such database is known to exist, and any that surfaces needs
+    operator-attended repair, not silent shape drift.
+
+    lessons.content_hash: rejection memory must survive re-retention, which
+    mints a new lesson id by design — identity for "do not propose this again"
+    is the content, not the row."""
+    db.execute("""CREATE TABLE artifacts (
+        id TEXT PRIMARY KEY,
+        task_id TEXT NOT NULL,
+        repo_id TEXT NOT NULL,
+        artifact_type TEXT NOT NULL CHECK (artifact_type IN ('transient','outcome','decision','evidence')),
+        ref TEXT NOT NULL,
+        scope TEXT NOT NULL CHECK (scope IN ('task','repository','workspace','global')),
+        expires_at REAL CHECK (artifact_type = 'transient' OR expires_at IS NULL),
+        archived_ts REAL NOT NULL,
+        actor TEXT,
+        created_ts REAL NOT NULL,
+        FOREIGN KEY (task_id) REFERENCES tasks(id),
+        FOREIGN KEY (repo_id) REFERENCES repositories(id))""")
+    db.execute("""CREATE INDEX idx_artifacts_expiry
+        ON artifacts(expires_at) WHERE expires_at IS NOT NULL""")
+    db.execute("""CREATE INDEX idx_artifacts_task
+        ON artifacts(task_id, created_ts)""")
+    db.execute("""CREATE TABLE consolidations (
+        task_id TEXT PRIMARY KEY,
+        consolidated_ts REAL NOT NULL,
+        actor TEXT,
+        detail TEXT,
+        FOREIGN KEY (task_id) REFERENCES tasks(id))""")
+    # v7 was amended repeatedly during pre-merge review — introspect every
+    # column addition rather than assume, so a database stamped v7 by ANY
+    # intermediate build still receives what the final shape requires
+    lesson_cols = {r["name"] for r in db.execute("PRAGMA table_info(lessons)").fetchall()}
+    if "content_hash" not in lesson_cols:
+        db.execute("ALTER TABLE lessons ADD COLUMN content_hash TEXT")
+    # rows written before the column existed must not key rejection-memory joins
+    # as NULL — NULL never equals NULL in SQL, so memory would silently fail open
+    import hashlib as _hl  # local import: migrations stay dependency-free at module load
+    for row in db.execute("SELECT id, content FROM lessons WHERE content_hash IS NULL").fetchall():
+        db.execute("UPDATE lessons SET content_hash=? WHERE id=?",
+                   (_hl.sha256(row["content"].encode("utf-8")).hexdigest(), row["id"]))
+    if "withdrawn_actor" not in lesson_cols:
+        db.execute("ALTER TABLE lessons ADD COLUMN withdrawn_actor TEXT")
+    if "withdrawn_rationale" not in lesson_cols:
+        db.execute("ALTER TABLE lessons ADD COLUMN withdrawn_rationale TEXT")
+    # which target a promotion decision applied to — the workspace id or the
+    # global literal. without it rejection memory cannot tell one workspace's
+    # decision from another's, and isolation leaks across unrelated workspaces
+    promo_cols = {r["name"] for r in db.execute("PRAGMA table_info(promotions)").fetchall()}
+    if "target_key" not in promo_cols:
+        db.execute("ALTER TABLE promotions ADD COLUMN target_key TEXT")
+    if "actor" not in lesson_cols:
+        db.execute("ALTER TABLE lessons ADD COLUMN actor TEXT")
+    if "rationale" not in lesson_cols:
+        db.execute("ALTER TABLE lessons ADD COLUMN rationale TEXT")
+    # backfill target_key for rows written before the column existed: the
+    # workspace a rejection targeted is derivable through the lesson's repo
+    # membership in almost every real case, and an approximate target is
+    # strictly better than NULL — NULL never matches the memory query, so
+    # unkeyed rows fail open and forget the user's rejection entirely
+    db.execute("""UPDATE promotions SET target_key = (
+        SELECT CASE promotions.to_scope
+            WHEN 'global' THEN 'global'
+            WHEN 'repository' THEN COALESCE(lessons.repo_id,
+                CASE WHEN lessons.scope='repository' THEN lessons.scope_key END)
+            WHEN 'workspace' THEN (SELECT wm.workspace_id FROM workspace_members wm
+                WHERE wm.repo_id = COALESCE(lessons.repo_id,
+                    CASE WHEN lessons.scope='repository' THEN lessons.scope_key END) LIMIT 1)
+            ELSE NULL END
+        FROM lessons WHERE lessons.id = promotions.lesson_id)
+        WHERE target_key IS NULL""")
+    # false-positive exclusions are per-case recorded decisions: exact content
+    # hash plus the exact pattern class that false-fired, with actor and
+    # rationale. a matching row suppresses that finding for that content only —
+    # never the pattern class broadly, never other content
+    db.execute("""CREATE TABLE secret_exclusions (
+        content_hash TEXT NOT NULL,
+        pattern_class TEXT NOT NULL,
+        actor TEXT,
+        rationale TEXT,
+        created_ts REAL NOT NULL,
+        PRIMARY KEY (content_hash, pattern_class))""")
+
+
+
 MIGRATIONS = {
     2: migrate_1_to_2,
     3: migrate_2_to_3,
     4: migrate_3_to_4,
     5: migrate_4_to_5,
     6: migrate_5_to_6,
+    7: migrate_6_to_7,
 }
 
 

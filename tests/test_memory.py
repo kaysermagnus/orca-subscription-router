@@ -371,37 +371,146 @@ class TestSchemaV6Repair(MemoryCase):
     before the hardening batch (verified in the wild) lack the audit columns
     and the version short-circuit never repairs them. v6 must."""
 
-    def _stamp_broken_intermediate_v5(self):
-        """Reproduce the intermediate state: v5 schema present, repo_aliases
-        in its original four-column shape, version stamped 5."""
-        TS.migrate(self.db)
-        self.db.execute("ALTER TABLE repo_aliases RENAME TO repo_aliases_rebuilt")
-        self.db.execute("""CREATE TABLE repo_aliases (
-            host TEXT, common_dir TEXT, repo_id TEXT, created_ts REAL,
-            PRIMARY KEY (host, common_dir))""")
-        self.db.execute("UPDATE meta SET value='5' WHERE key='schema_version'")
-        self.db.commit()
+    def _scratch_db(self):
+        """A raw connection connect() never touched — the fixture controls the
+        migration chain exactly; the suite connection auto-migrated at open."""
+        import sqlite3 as _sq
+        path = os.path.join(self.tmp, "scratch.sqlite3")
+        db = _sq.connect(path)
+        db.row_factory = _sq.Row
+        return db
+
+    def _stamp_broken_intermediate_v5(self, db):
+        """Reproduce the intermediate state authentically by limiting the
+        migration chain to v5: the database then carries exactly what a real
+        v5 database carries — including the four-column repo_aliases the v6
+        repair exists for — no matter what later versions add. walk-back
+        fixtures go stale with every column-level addition; chain-limiting
+        cannot, because it never creates the future in the first place."""
+        real = dict(TS.MIGRATIONS)
+        TS.MIGRATIONS.clear()
+        TS.MIGRATIONS.update({k: v for k, v in real.items() if k <= 5})
+        try:
+            try:
+                TS.migrate(db)
+            except RuntimeError as exc:
+                # reaching v5 with no v6 in the limited chain raises after the
+                # v5 step commits — the authentic end state of the era
+                if "migration chain missing" not in str(exc):
+                    raise
+        finally:
+            TS.MIGRATIONS.clear()
+            TS.MIGRATIONS.update(real)
+        version = db.execute(
+            "SELECT value FROM meta WHERE key='schema_version'").fetchone()["value"]
+        assert version == "5", f"fixture must produce authentic v5, got v{version}"
 
     def test_broken_intermediate_v5_is_repaired(self):
-        self._stamp_broken_intermediate_v5()
-        TS.migrate(self.db)
-        cols = [r[1] for r in self.db.execute("PRAGMA table_info(repo_aliases)").fetchall()]
+        db = self._scratch_db()
+        self._stamp_broken_intermediate_v5(db)
+        TS.migrate(db)
+        cols = [r[1] for r in db.execute("PRAGMA table_info(repo_aliases)").fetchall()]
         self.assertIn("actor", cols)
         self.assertIn("rationale", cols)
-        self.assertEqual(TS.schema_version(self.db), TS.SCHEMA_VERSION)
+        self.assertEqual(TS.schema_version(db), TS.SCHEMA_VERSION)
+        db.close()
+
+    def test_content_hash_backfilled_on_migrating_rows(self):
+        """round-2: rows written before content_hash existed must not key
+        rejection-memory joins as NULL — NULL never equals NULL and memory
+        would silently fail open. the backfill derives the digest from content."""
+        db = self._scratch_db()
+        real = dict(TS.MIGRATIONS)
+        TS.MIGRATIONS.clear()
+        TS.MIGRATIONS.update({k: v for k, v in real.items() if k <= 6})
+        try:
+            try:
+                TS.migrate(db)
+            except RuntimeError as exc:
+                if "migration chain missing" not in str(exc):
+                    raise
+        finally:
+            TS.MIGRATIONS.clear()
+            TS.MIGRATIONS.update(real)
+        # write a lesson row the v6 way — no content_hash column exists yet
+        db.execute("INSERT INTO repositories VALUES ('repo-bf', 'h', '/c', 1.0)")
+        db.execute(
+            """INSERT INTO lessons
+                (id, scope, scope_key, repo_id, kind, content, status, created_ts, version)
+                VALUES ('les-bf', 'repository', 'repo-bf', 'repo-bf', 'fix', 'hashless content',
+                        'active', 1.0, 1)""")
+        db.commit()
+        TS.migrate(db)
+        row = db.execute("SELECT content_hash FROM lessons WHERE id='les-bf'").fetchone()
+        import hashlib
+        self.assertEqual(row["content_hash"],
+                         hashlib.sha256("hashless content".encode()).hexdigest(),
+                         "migrating rows receive their content digest — memory never keys on NULL")
+        db.close()
+
+    def test_target_key_backfilled_on_legacy_rejections(self):
+        """round-2: the schema permitted rejected promotions before target_key
+        existed; the backfill derives the target from data — the global literal,
+        workspace membership through the lesson's repo, or the repo itself —
+        because unkeyed rows fail open and forget the user's rejection."""
+        db = self._scratch_db()
+        real = dict(TS.MIGRATIONS)
+        TS.MIGRATIONS.clear()
+        TS.MIGRATIONS.update({k: v for k, v in real.items() if k <= 6})
+        try:
+            try:
+                TS.migrate(db)
+            except RuntimeError as exc:
+                if "migration chain missing" not in str(exc):
+                    raise
+        finally:
+            TS.MIGRATIONS.clear()
+            TS.MIGRATIONS.update(real)
+        db.execute("INSERT INTO repositories VALUES ('repo-tk', 'h', '/c', 1.0)")
+        db.execute(
+            """INSERT INTO lessons
+                (id, scope, scope_key, repo_id, kind, content, status, created_ts, version)
+                VALUES ('les-tk', 'repository', 'repo-tk', 'repo-tk', 'fix', 'rejected content',
+                        'active', 1.0, 1)""")
+        db.execute(
+            """INSERT INTO promotions
+                (id, lesson_id, from_scope, to_scope, status, created_ts)
+                VALUES ('pro-tk', 'les-tk', 'repository', 'global', 'rejected', 1.0)""")
+        db.commit()
+        # a workspace rejection in the same fixture exercises the membership derivation
+        db.execute("INSERT INTO workspaces VALUES ('ws-tk', 'ws', 1.0)")
+        db.execute(
+            """INSERT INTO workspace_members (workspace_id, repo_id, actor, rationale, created_ts)
+                VALUES ('ws-tk', 'repo-tk', 'test', 'setup', 1.0)""")
+        db.execute(
+            """INSERT INTO promotions
+                (id, lesson_id, from_scope, to_scope, status, created_ts)
+                VALUES ('pro-tk-ws', 'les-tk', 'repository', 'workspace', 'rejected', 1.0)""")
+        db.commit()
+        TS.migrate(db)
+        row = db.execute("SELECT target_key FROM promotions WHERE id='pro-tk'").fetchone()
+        self.assertEqual(row["target_key"], "global",
+                         "global rejections key on the global literal — never NULL")
+        row = db.execute("SELECT target_key FROM promotions WHERE id='pro-tk-ws'").fetchone()
+        self.assertEqual(row["target_key"], "ws-tk",
+                         "workspace rejections derive their target through the lesson's "
+                         "repo membership — the memory of which workspace said no survives")
+        db.close()
 
     def test_repair_preserves_existing_alias_rows(self):
-        self._stamp_broken_intermediate_v5()
-        self.db.execute(
+        db = self._scratch_db()
+        self._stamp_broken_intermediate_v5(db)
+        db.execute(
             "INSERT INTO repositories VALUES ('repo-x', 'h', '/common', 1.0)")
-        self.db.execute(
+        db.execute(
             "INSERT INTO repo_aliases VALUES ('h', '/clone-common', 'repo-x', 2.0)")
-        self.db.commit()
-        TS.migrate(self.db)
-        row = self.db.execute("SELECT * FROM repo_aliases WHERE repo_id='repo-x'").fetchone()
+        db.commit()
+        TS.migrate(db)
+        row = db.execute("SELECT * FROM repo_aliases WHERE repo_id='repo-x'").fetchone()
         self.assertIsNotNone(row, "pre-existing alias rows survive the repair")
         self.assertIsNone(row["actor"],
                           "rows recorded before the audit surface keep NULL provenance")
+        db.close()
 
     def test_fresh_path_is_consistent(self):
         TS.migrate(self.db)

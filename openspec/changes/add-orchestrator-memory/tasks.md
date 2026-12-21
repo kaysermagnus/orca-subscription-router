@@ -5,10 +5,10 @@
 
 ## 2. Consolidation and retention
 
-- [ ] 2.1 Implement completion-time consolidation: archive, immutable expiry stamps, repository-scope promotion with provenance. Test idempotent retries and abandoned tasks.
-- [ ] 2.2 Implement promotion approval, rejection memory and withdrawal propagation. Test cross-scope withdrawal and re-retention minting a new ID.
-- [ ] 2.3 Implement fail-closed secret scanning before retention. Test detection refusal, false-positive exclusion and no silent redaction.
-- [ ] 2.4 Implement retention evaluation and cleanup. Test policy changes affecting only new archives and non-expiry of outcomes and decisions.
+- [x] 2.1 Implement completion-time consolidation: archive, immutable expiry stamps, repository-scope promotion with provenance. Test idempotent retries and abandoned tasks.
+- [x] 2.2 Implement promotion approval, rejection memory and withdrawal propagation. Test cross-scope withdrawal and re-retention minting a new ID.
+- [x] 2.3 Implement fail-closed secret scanning before retention. Test detection refusal, false-positive exclusion and no silent redaction.
+- [x] 2.4 Implement retention evaluation and cleanup. Test policy changes affecting only new archives and non-expiry of outcomes and decisions.
 
 ## 3. Recall integration
 

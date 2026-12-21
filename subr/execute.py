@@ -24,6 +24,7 @@ from . import contexts, integrations, launch as launchmod, plan as planmod
 from . import terminal as terminalmod
 from . import policy as P
 from . import reviewcons
+from . import memory as memmod
 from . import taskstore as TS
 
 RESULT_NAME = "result.json"
@@ -1450,9 +1451,16 @@ def reconcile(db, task, artifact, pol, now=None):
         # corrections go back to validation: whatever follows implement
         nxt = seq[seq.index("implement") + 1] if "implement" in seq else None
     if nxt is None or role == "review":
-        return _transition_detail(db, task, "complete", "task-complete",
-                                  {"summary": artifact.get("summary", "")},
-                                  phase=None, owner=None, next_action="none")
+        outcome = _transition_detail(db, task, "complete", "task-complete",
+                                     {"summary": artifact.get("summary", "")},
+                                     phase=None, owner=None, next_action="none")
+        # completion-time consolidation is part of the lifecycle per spec —
+        # best-effort here because memory is advisory and never blocks
+        # execution; failure names the retry path
+        cons = memmod.consolidate_best_effort(db, task["id"], actor="coordinator")
+        if cons.get("error"):
+            print(f"memory consolidation: {cons['detail']}", file=sys.stderr)
+        return outcome
     state = {"research": "researching", "plan": "planning", "implement": "implementing",
              "checks": "validating", "review": "reviewing"}.get(nxt, "planned")
     extra = {}
