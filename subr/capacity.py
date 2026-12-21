@@ -505,6 +505,8 @@ QUARANTINE_KINDS = ("exhaustion", "recovery", "lift", "human-resolution")
 
 def _insert_observation(db, integration, quota_group, window, kind, observed_ts,
                         reset_ts, evidence, created_ts=None):
+    if kind not in QUARANTINE_KINDS:
+        raise CapacityValidationError([f"unknown quarantine observation kind {kind!r}"])
     db.execute("""INSERT INTO quota_observations
         (id, integration, quota_group, window, kind, observed_ts, reset_ts,
          evidence, created_ts)
@@ -595,7 +597,7 @@ def evaluate_quarantine(db, integration, quota_group, windows, probe_ts, now=Non
     blocked = []
     cleared = []
 
-    def analyze(window, rows):
+    def analyze(rows):
         latest_exhaustion = None
         lift_ts = None
         human_ts = None
@@ -640,7 +642,7 @@ def evaluate_quarantine(db, integration, quota_group, windows, probe_ts, now=Non
 
     writes = []
     for window, rows in sorted(observations.items()):
-        state = analyze(window, rows)
+        state = analyze(rows)
         exhaustion = state["exhaustion"]
         if exhaustion is None:
             continue
@@ -714,8 +716,6 @@ def evaluate_quarantine(db, integration, quota_group, windows, probe_ts, now=Non
                                     reset_ts, evidence, created_ts=now)
         if writes:
             _write_transaction(db, work)
-    if cleared and not blocked:
-        return None
     if not blocked:
         return None
     return {
@@ -1187,6 +1187,16 @@ def record_exhaustion_human_resolution(db, integration, quota_group, windows,
     per-attempt reservation bookkeeping resolutions never do. Windows with
     reset evidence still require reset passage plus a post-reset probe."""
     now = time.time() if now is None else now
+    if not isinstance(note, str) or not note.strip():
+        raise CapacityValidationError(
+            ["a recorded human resolution requires evidence notes; "
+             "an empty resolution would lift quarantine on nothing"])
+    if isinstance(windows, str) or not windows:
+        raise CapacityValidationError(
+            ["windows must be a non-empty sequence of window names"])
+    if not all(isinstance(w, str) and w.strip() for w in windows):
+        raise CapacityValidationError(
+            ["at least one non-empty window name is required"])
 
     def work():
         written = []

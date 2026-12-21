@@ -3,6 +3,7 @@ these tests never launch a real agent."""
 import hashlib
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -2708,14 +2709,152 @@ class TestCapacityFailover(ExecCase):
         self.assertNotEqual(attempt["status"], "dispatched")
         self.assertIsNotNone(attempt["ended_ts"])
 
+    def test_window_evidence_attributes_exhaustion_to_named_window_only(self):
+        """F1: '5-hour' exhaustion evidence quarantines the 5h window only;
+        over-attributing to weekly would wedge the group for days."""
+        tid, inv, row, evidence = self.start_agy_multi()
+        self.close_first_exhaustion(tid, inv, row, evidence)
+        rows = self.db.execute("""SELECT DISTINCT window FROM quota_observations
+            WHERE kind='exhaustion'""").fetchall()
+        self.assertEqual(sorted(r["window"] for r in rows), ["5h"])
+
+    def test_missing_window_evidence_quarantines_all_reserved_windows(self):
+        """F1: without discriminating window evidence the conservative
+        attribution covers every reserved window."""
+        tid, inv, row, evidence = self.start_agy_multi()
+        error = "usage limit reached for Claude models. Resets in 4h47m24s."
+        self.close_first_exhaustion(
+            tid, inv, row, evidence,
+            events=[agy_init_event(self.checkout), agy_result_error(error)])
+        rows = self.db.execute("""SELECT DISTINCT window FROM quota_observations
+            WHERE kind='exhaustion'""").fetchall()
+        self.assertEqual(sorted(r["window"] for r in rows), ["5h", "weekly"])
+
+    def test_weekly_exhaustion_with_hour_reset_prose_never_narrows_to_5h(self):
+        """DF2: reset-duration prose is not window identity — a weekly
+        exhaustion whose text mentions hour-scale reset durations must still
+        quarantine the weekly window; dropping it is under-quarantine."""
+        tid, inv, row, evidence = self.start_agy_multi()
+        error = "weekly usage limit reached for Claude models. Resets in 5 hours."
+        self.close_first_exhaustion(
+            tid, inv, row, evidence,
+            events=[agy_init_event(self.checkout), agy_result_error(error)])
+        rows = self.db.execute("""SELECT DISTINCT window FROM quota_observations
+            WHERE kind='exhaustion'""").fetchall()
+        self.assertEqual(sorted(r["window"] for r in rows), ["weekly"])
+
+    def test_malformed_stream_lines_block_failover(self):
+        """F3: unparseable stream lines may hide a mutating step — zero effect
+        is unprovable, so the outcome blocks instead of failing over."""
+        tid, inv, row, evidence = self.start_agy_multi()
+        stream_path = evidence["receipt"]["runtime_pin"]["stream_log"]
+        os.makedirs(os.path.dirname(stream_path), exist_ok=True)
+        with open(stream_path, "w") as f:
+            f.write(json.dumps(agy_init_event(self.checkout)) + "\n")
+            f.write("{this is not json — possibly a truncated mutating step\n")
+            f.write(json.dumps(agy_result_error(REAL_EXHAUSTION_ERROR)) + "\n")
+        action, detail = self.resume(tid, inv, terminal_probe=probe_state("running"))
+        self.assertEqual(action, "capacity-exhausted", detail)
+        task = TS.get_task(self.db, tid)
+        self.assertEqual(task["state"], "blocked", detail)
+        self.assertIn("unparseable", detail)
+        self.assertEqual(self.lineage_rows(tid), [])
+
+    def test_failover_gates_reject_missing_mutation_evidence_methods(self):
+        """F3: evidence methods without mutation scanning can never prove zero
+        externally visible effect."""
+        tid, inv, row, evidence = self.start_agy_multi()
+        task = TS.get_task(self.db, tid)
+        outcome = {"method": "devin-process-session", "mutating_actions": [],
+                   "outcome": "capacity-exhausted"}
+        decision, gate = EX.evaluate_failover_gates(
+            self.db, task, self.attempt_row(tid), outcome, self.checkout, self.pol)
+        self.assertEqual(decision, "block")
+        self.assertIn("mutation evidence is unavailable", gate["reason"])
+
+    def test_failover_gates_reject_scan_error_outcomes(self):
+        tid, inv, row, evidence = self.start_agy_multi()
+        task = TS.get_task(self.db, tid)
+        outcome = {"method": "agy-stream-json", "mutating_actions": [],
+                   "malformed_events": 0, "scan_error": "stream read truncated: x",
+                   "outcome": "capacity-exhausted"}
+        decision, gate = EX.evaluate_failover_gates(
+            self.db, task, self.attempt_row(tid), outcome, self.checkout, self.pol)
+        self.assertEqual(decision, "block")
+        self.assertIn("scan incomplete", gate["reason"])
+
+    def test_launch_failure_returns_lineage_to_pending_for_rebind(self):
+        """F5: a replacement whose launch verifiably fails pre-effect must not
+        wedge the failover chain — the retry rebinds the same lineage row."""
+        tid, inv, row, evidence = self.start_agy_multi()
+        self.close_first_exhaustion(tid, inv, row, evidence)
+        # make the next launch fail pre-effect exactly once
+        original = self.launcher
+        calls = {"n": 0}
+        def fail_once(*a, **k):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                from subr import launch as launchmod
+                raise launchmod.LaunchError("terminal registration failed")
+            return original(*a, **k)
+        self.launcher = fail_once
+        self.resume(tid, inv, terminal_probe=probe_state("running"))
+        rows = self.lineage_rows(tid)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["status"], "pending")
+        self.assertIsNone(rows[0]["replacement_attempt_id"])
+        # committed-state proof: a second connection must see the unbind and
+        # the task transition — same-connection reads cannot distinguish
+        # committed writes from a poisoned never-committing transaction chain
+        verify = sqlite3.connect(TS.db_path())
+        verify.row_factory = sqlite3.Row
+        try:
+            committed = verify.execute(
+                "SELECT status, replacement_attempt_id FROM failover_lineage WHERE task_id=?",
+                (tid,)).fetchone()
+            self.assertEqual(committed["status"], "pending")
+            self.assertIsNone(committed["replacement_attempt_id"])
+            committed_task = verify.execute(
+                "SELECT state FROM tasks WHERE id=?", (tid,)).fetchone()
+            self.assertEqual(committed_task["state"], "deferred")
+        finally:
+            verify.close()
+        # retry binds the same row to the attempt that actually launches
+        self.resume(tid, inv, terminal_probe=probe_state("running"))
+        rows = self.lineage_rows(tid)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["status"], "dispatched")
+        self.assertIsNotNone(rows[0]["replacement_attempt_id"])
+
+    def test_capacity_exhausted_closures_count_dead_workers_not_decisions(self):
+        """F7: the failover budget metric counts every capacity-exhausted
+        closure — including ones that blocked — so the close-time gate and the
+        dispatch-time backstop can never diverge."""
+        tid, inv, row, evidence = self.start_agy_multi()
+        # simulate a prior blocked exhaustion in this phase: one closure, no lineage
+        self.db.execute("""INSERT INTO attempts
+            (id, task_id, phase, role, agent, model, started_ts, ended_ts, status, evidence)
+            VALUES ('att-prior-blocked', ?, 'research', 'research', 'antigravity',
+                    'claude-opus-5-5', 1.0, 2.0, 'capacity-exhausted', '{}')""", (tid,))
+        self.db.commit()
+        self.assertEqual(EX.capacity_exhausted_closures(self.db, tid, "research"), 1)
+        # with the default bound of 1, one prior closure plus the current close
+        # must defer immediately — even though zero failover lineage rows exist
+        self.assertEqual(EX.failover_replacements_used(self.db, tid, "research"), 0)
+        detail = self.close_first_exhaustion(tid, inv, row, evidence)
+        task = TS.get_task(self.db, tid)
+        self.assertEqual(task["state"], "deferred", detail)
+        self.assertEqual(self.lineage_rows(tid), [])
+
     def test_abandonment_marks_lineage_without_releasing_reservations(self):
         """Spec 4.5/11: task abandonment ends dispatch without releasing active
         or ambiguous reservations; open lineage rows become visibly abandoned."""
         tid, inv, row, evidence = self.start_agy_multi()
         self.close_first_exhaustion(tid, inv, row, evidence)
         self.assertTrue(self.lineage_rows(tid))
+        # F11: the taskstore-level abandon ends open chain links itself — no
+        # caller-side helper wiring required
         TS.abandon(self.db, tid, reason="operator gave up")
-        EX.abandon_open_failover_lineage(self.db, tid)
         rows = self.lineage_rows(tid)
         self.assertEqual(rows[0]["status"], "abandoned")
         reservations = self.db.execute(

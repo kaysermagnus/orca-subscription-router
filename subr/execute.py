@@ -842,7 +842,7 @@ def dispatch(db, task, checkout, inventory, pol, launcher, root=None, now=None,
                 attempt_id,
                 f"bounded failover count exhausted ({closures - 1}/{failover_bound} replacements); "
                 "automatic replacement stopped",
-                {"role": role, "failover_closures": closures,
+                {"role": role, "failover_closures_used": closures,
                  "failover_count_bound": failover_bound})
 
         candidates = capacity_candidates(db, task, role, assignment, execution_inventory, pol)
@@ -1526,10 +1526,14 @@ def unbind_dispatched_lineage(db, task_id, phase, attempt_id, now=None):
     open: the retry that actually launches rebinds the chain instead of
     spawning an uncounted replacement outside the lineage."""
     now = time.time() if now is None else now
-    db.execute("""UPDATE failover_lineage
-        SET status='pending', replacement_attempt_id=NULL, updated_ts=?
-        WHERE task_id=? AND phase=? AND replacement_attempt_id=? AND status='dispatched'""",
-        (now, task_id, phase, attempt_id))
+    # never a bare execute: outside an outer transaction sqlite3 opens an
+    # implicit transaction on the connection, silently degrading every
+    # following write_transaction to a never-committing savepoint
+    with TS.write_transaction(db):
+        db.execute("""UPDATE failover_lineage
+            SET status='pending', replacement_attempt_id=NULL, updated_ts=?
+            WHERE task_id=? AND phase=? AND replacement_attempt_id=? AND status='dispatched'""",
+            (now, task_id, phase, attempt_id))
 
 
 def finalize_pending_lineage(db, task_id, phase, replacement_attempt_id, now=None):
@@ -1584,31 +1588,60 @@ def abandon_open_failover_lineage(db, task_id, now=None):
 
 
 
-def _attribute_exhaustion_windows(window_evidence_text, candidate_windows):
-    """Attribute an exhaustion to the windows its evidence actually names.
+def _attribute_exhaustion_windows(error_text, candidate_windows):
+    """Attribute an exhaustion to the windows its error evidence actually names.
 
     Recording an exhaustion against every reserved window when the provider
     error names only the 5-hour window would wedge the shared group until the
-    weekly window resets — over-quarantine that hides genuine capacity. When
-    the window evidence prose unambiguously identifies a subset, only that
-    subset is quarantined; ambiguity keeps the conservative all-windows
-    attribution. Window names are matched by duration tokens: 'weekly' matches
-    week evidence, '5h'-style names match hour-count evidence."""
+    weekly window resets — over-quarantine that hides genuine capacity. But
+    narrowing must never drop a window that did exhaust: only duration words
+    anchored to the limit phrase itself ('5-hour third-party usage limit',
+    'weekly usage limit') identify windows; duration prose in reset clauses
+    ('Resets in 5 hours') is not window identity and never narrows
+    attribution. Anything ambiguous keeps the conservative all-windows
+    attribution."""
     candidates = sorted(set(candidate_windows or []))
-    if not window_evidence_text or len(candidates) <= 1:
+    if not error_text or len(candidates) <= 1:
         return candidates
-    text = window_evidence_text.lower()
-    hour_match = re.search(r"(\d+)\s*-?\s*(?:h\b|hour)", text)
-    weekish = bool(re.search(r"\bweek|\bweekly\b|7\s*-?\s*day", text))
+    text = error_text.lower()
+    hours_identities = set()
+    for match in re.finditer(
+            r"(\d+)\s*-?\s*(hour|day|week)s?(?:ly)?\b(?=\W+(?:[\w-]+\W+){0,3}?limit\b)", text):
+        # duration prose inside a reset clause is never window identity, even
+        # when the sentence later mentions the limit
+        prefix = text[max(0, match.start() - 30):match.start()]
+        if "reset" in prefix:
+            continue
+        value = int(match.group(1))
+        unit = match.group(2)
+        hours_identities.add(value * {"hour": 1, "day": 24, "week": 168}[unit])
+    word_identities = set(re.findall(
+        r"\b(weekly|daily|monthly)\b(?=\W+(?:[\w-]+\W+){0,3}?limit\b)", text))
+    if not hours_identities and not word_identities:
+        return candidates
+
+    def window_hours(name):
+        hour_match = re.match(r"^(\d+)\s*h", name)
+        if hour_match:
+            return int(hour_match.group(1))
+        day_match = re.match(r"^(\d+)\s*d", name)
+        if day_match:
+            return int(day_match.group(1)) * 24
+        if "week" in name:
+            return 168
+        if "day" in name or "daily" in name:
+            return 24
+        return None
+
     matched = []
     for window in candidates:
         name = window.lower()
-        name_hours = re.match(r"^(\d+)\s*h", name)
-        if weekish and ("week" in name or name.startswith("7")):
+        canonical = window_hours(name)
+        if canonical is not None and canonical in hours_identities:
             matched.append(window)
-        elif hour_match and name_hours and int(name_hours.group(1)) == int(hour_match.group(1)):
+        elif "week" in name and "weekly" in word_identities:
             matched.append(window)
-        elif name in text:
+        elif ("day" in name or "daily" in name) and "daily" in word_identities:
             matched.append(window)
     return sorted(set(matched)) if matched else candidates
 
@@ -1750,7 +1783,8 @@ def capacity_deferral_evidence(db, task_id):
             if obs["kind"] in ("lift", "recovery"):
                 cleared[obs["window"]] = max(cleared.get(obs["window"]) or 0, obs["observed_ts"])
             elif obs["kind"] == "human-resolution" and evidence.get("lifts_exhaustion"):
-                cleared.setdefault("human:" + obs["window"], obs["observed_ts"])
+                key = "human:" + obs["window"]
+                cleared[key] = max(cleared.get(key) or 0, obs["observed_ts"])
         unlifted = []
         human = []
         for obs, evidence in parsed:
@@ -1857,7 +1891,7 @@ def close_terminal_outcome(db, task_id, row, outcome, pin, grace, probe_cache=No
                 "SELECT DISTINCT window FROM capacity_reservations WHERE attempt_id=?",
                 (row["id"],)).fetchall()]
             quarantine_windows = _attribute_exhaustion_windows(
-                outcome.get("window_evidence"),
+                outcome.get("error_text"),
                 reservation_windows or sorted(admission_windows.keys()))
             # Machine reset evidence comes only from structured provider probe
             # data captured in the admission windows — never parsed from prose.

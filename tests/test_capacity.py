@@ -1452,15 +1452,26 @@ class TestExhaustionQuarantine(CapacityCase):
 
     def test_human_resolution_predating_exhaustion_cannot_lift(self):
         # lifting evidence must post-date the exhaustion observation
+        # rows carry genuine lifting evidence: only the timestamp ordering
+        # prevents the lift — without lifts_exhaustion this test would be
+        # vacuous because such rows never lift anything
         for window in ("5h", "weekly"):
             CAP._insert_observation(self.db, "antigravity", "claude-gpt", window,
                                     "human-resolution", 900.0, None,
-                                    {"actor": "operator", "note": "earlier episode"})
+                                    {"actor": "operator", "note": "earlier episode",
+                                     "lifts_exhaustion": True})
         self.db.commit()
         self.record_exhaustion(1000.0, reset_ts=None)
         result = CAP.evaluate_quarantine(
             self.db, "antigravity", "claude-gpt", self.probe_windows(0.9), 1100.0, now=1100.0)
         self.assertIsNotNone(result)
+        # and the control: the same resolution AFTER the exhaustion does lift
+        CAP.record_exhaustion_human_resolution(
+            self.db, "antigravity", "claude-gpt", ["5h", "weekly"],
+            "operator", "verified recovered with the provider")
+        result = CAP.evaluate_quarantine(
+            self.db, "antigravity", "claude-gpt", self.probe_windows(0.9), 1100.0, now=1100.0)
+        self.assertIsNone(result)
 
     def test_probe_predating_exhaustion_cannot_lift_even_with_reset(self):
         # stale positive cache: probe evidence older than the exhaustion itself

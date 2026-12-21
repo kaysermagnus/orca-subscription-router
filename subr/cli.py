@@ -297,8 +297,11 @@ def cmd_tasks(args):
             if cap.get("quota_group"):
                 parts.append(f"group={cap['quota_group']}")
             if cap.get("failover_closures_used") is not None:
-                parts.append(f"failover-closures={cap['failover_closures_used']}"
-                             f"/{cap.get('failover_count_bound')}")
+                if cap.get("failover_count_bound") is not None:
+                    parts.append(f"failover-closures={cap['failover_closures_used']}"
+                                 f"/{cap['failover_count_bound']}")
+                else:
+                    parts.append(f"failover-closures={cap['failover_closures_used']}")
             if cap.get("reset_evidence"):
                 parts.append(f"reset={cap['reset_evidence'][:60]}")
             elif cap.get("exhaustion_observations"):
@@ -322,6 +325,9 @@ def cmd_tasks(args):
             print(f"  {r['id'][:20]:<21} attempt={r['attempt_id'][:20]:<21} "
                   f"{r['integration']}/{r['quota_group']} {r['window']} "
                   f"status={r['status']} age={int(r.get('age_seconds') or 0)}s")
+        if len(summary["reservations"]) > 10:
+            print(f"  ... and {len(summary['reservations']) - 10} more "
+                  f"({len(summary['reservations'])} total blocking)")
         print("  resolution: time alone never frees these; use a recorded human resolution "
               "(release-zero-usage / supersede-consumption / dismiss-inconsistent)")
     return 0
