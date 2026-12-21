@@ -15,7 +15,7 @@ import time
 import uuid
 from contextlib import closing
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 
 ACTIVE_STATES = {"planned", "researching", "planning", "implementing", "validating",
                  "reviewing", "correcting", "diagnosing"}
@@ -352,14 +352,28 @@ def migrate_4_to_5(db):
     # the spec; the wildcard row is the fallback when no exact (scope, type)
     # row exists. retention_days NULL means never expires.
     db.execute("""INSERT INTO retention_config VALUES ('*', 'transient', 30, 0)""")
-    # clone associations are recorded actions: the spec requires every memory
-    # management action to carry timestamp and rationale. repo_aliases predates
-    # v5 without audit columns, so they are added here — pre-existing rows keep
-    # NULL provenance (recorded before the audit surface existed), new rows
-    # carry it. positional inserts into this table are now broken-by-design:
-    # always name the columns.
-    db.execute("ALTER TABLE repo_aliases ADD COLUMN actor TEXT")
-    db.execute("ALTER TABLE repo_aliases ADD COLUMN rationale TEXT")
+
+
+
+def migrate_5_to_6(db):
+    """Clone associations are recorded actions: the spec requires every memory
+    management action to carry timestamp and rationale, but repo_aliases
+    predates the audit surface. v5 was hardened in place during pre-merge
+    review, so databases stamped v5 before the hardening batch (verified to
+    exist) lack these columns and the version short-circuit would never repair
+    them — introspect rather than assume. Positional inserts into this table
+    are broken-by-design from here: always name the columns.
+
+    Asymmetry note: the v5 CHECK constraints (promotion scopes, supersedes
+    self-reference, retention_days) exist only in databases created at the
+    final v5 shape — sqlite cannot ALTER constraints onto existing tables
+    without rebuilds, and the write paths validate regardless, so intermediate
+    databases carry the deficit harmlessly."""
+    cols = {r["name"] for r in db.execute("PRAGMA table_info(repo_aliases)").fetchall()}
+    if "actor" not in cols:
+        db.execute("ALTER TABLE repo_aliases ADD COLUMN actor TEXT")
+    if "rationale" not in cols:
+        db.execute("ALTER TABLE repo_aliases ADD COLUMN rationale TEXT")
 
 
 MIGRATIONS = {
@@ -367,6 +381,7 @@ MIGRATIONS = {
     3: migrate_2_to_3,
     4: migrate_3_to_4,
     5: migrate_4_to_5,
+    6: migrate_5_to_6,
 }
 
 

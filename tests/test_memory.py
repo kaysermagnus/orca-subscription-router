@@ -46,7 +46,8 @@ class TestMemorySchema(MemoryCase):
         return {r["name"] for r in rows}
 
     def test_fresh_database_is_v5_with_memory_tables(self):
-        self.assertEqual(TS.schema_version(self.db), 5)
+        self.assertEqual(TS.schema_version(self.db), TS.SCHEMA_VERSION)
+        self.assertGreaterEqual(TS.schema_version(self.db), 6)
         for table in ("workspaces", "workspace_members", "lessons",
                       "promotions", "retention_config"):
             self.assertIn(table, self.table_names())
@@ -228,6 +229,51 @@ class TestCloneAssociation(MemoryCase):
         self.assertFalse(again["changed"])
         count = self.db.execute("SELECT COUNT(*) c FROM repo_aliases").fetchone()["c"]
         self.assertEqual(count, 1)
+
+
+class TestSchemaV6Repair(MemoryCase):
+    """v5 was hardened in place during pre-merge review; databases stamped v5
+    before the hardening batch (verified in the wild) lack the audit columns
+    and the version short-circuit never repairs them. v6 must."""
+
+    def _stamp_broken_intermediate_v5(self):
+        """Reproduce the intermediate state: v5 schema present, repo_aliases
+        in its original four-column shape, version stamped 5."""
+        TS.migrate(self.db)
+        self.db.execute("ALTER TABLE repo_aliases RENAME TO repo_aliases_rebuilt")
+        self.db.execute("""CREATE TABLE repo_aliases (
+            host TEXT, common_dir TEXT, repo_id TEXT, created_ts REAL,
+            PRIMARY KEY (host, common_dir))""")
+        self.db.execute("UPDATE meta SET value='5' WHERE key='schema_version'")
+        self.db.commit()
+
+    def test_broken_intermediate_v5_is_repaired(self):
+        self._stamp_broken_intermediate_v5()
+        TS.migrate(self.db)
+        cols = [r[1] for r in self.db.execute("PRAGMA table_info(repo_aliases)").fetchall()]
+        self.assertIn("actor", cols)
+        self.assertIn("rationale", cols)
+        self.assertEqual(TS.schema_version(self.db), TS.SCHEMA_VERSION)
+
+    def test_repair_preserves_existing_alias_rows(self):
+        self._stamp_broken_intermediate_v5()
+        self.db.execute(
+            "INSERT INTO repositories VALUES ('repo-x', 'h', '/common', 1.0)")
+        self.db.execute(
+            "INSERT INTO repo_aliases VALUES ('h', '/clone-common', 'repo-x', 2.0)")
+        self.db.commit()
+        TS.migrate(self.db)
+        row = self.db.execute("SELECT * FROM repo_aliases WHERE repo_id='repo-x'").fetchone()
+        self.assertIsNotNone(row, "pre-existing alias rows survive the repair")
+        self.assertIsNone(row["actor"],
+                          "rows recorded before the audit surface keep NULL provenance")
+
+    def test_fresh_path_is_consistent(self):
+        TS.migrate(self.db)
+        cols = [r[1] for r in self.db.execute("PRAGMA table_info(repo_aliases)").fetchall()]
+        self.assertIn("actor", cols)
+        self.assertIn("rationale", cols)
+        self.assertEqual(TS.schema_version(self.db), TS.SCHEMA_VERSION)
 
 
 class TestWorkspaceIsolation(MemoryCase):
