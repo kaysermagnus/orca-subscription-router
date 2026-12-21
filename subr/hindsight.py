@@ -142,9 +142,18 @@ def validate_config(hcfg):
             parts.port  # urlsplit raises ValueError here for malformed ports, not at parse time
         except ValueError:
             problems.append(f"base_url {url!r} carries a malformed port")
-        if not _host_is_local(parts.hostname):
+        try:
+            host = parts.hostname
+        except ValueError:
+            # urlsplit on every supported python validates brackets at parse
+            # time, but the property-access raise was the historic behavior —
+            # the problems-not-tracebacks contract does not depend on which
+            # urllib internals version happens to be underneath
+            problems.append(f"base_url {url!r} carries a malformed host")
+            host = None
+        if host is not None and not _host_is_local(host):
             problems.append(
-                f"base_url host {parts.hostname!r} is not loopback or private network space — "
+                f"base_url host {host!r} is not loopback or private network space — "
                 "the spec requires a local service; memory content never transits a public network")
     if hcfg.get("llm_provider") not in LOCAL_LLM_PROVIDERS:
         problems.append(

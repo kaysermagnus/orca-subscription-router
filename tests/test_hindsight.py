@@ -661,6 +661,20 @@ class TestRound2PolishRegression(unittest.TestCase):
         att2 = [c for c in report2["checks"] if c["name"] == "inference-attestation"][0]
         self.assertIn("is local-only", att2["detail"])
 
+    def test_malformed_bracket_hosts_yield_problems_never_tracebacks(self):
+        # the problems-not-tracebacks contract must hold even where urllib
+        # version internals shift bracket validation between parse time and
+        # property access — validate_config is the boundary gate and a crash
+        # here would crash verification_report, adapter_from_policy, from_config
+        for bad in ("http://[::1:8888", "http://[", "http://[notanip]:8888"):
+            problems = HS.validate_config({"base_url": bad, "llm_provider": "ollama",
+                                           "embeddings_provider": "local", "timeout_seconds": 5})
+            self.assertTrue(problems, f"{bad!r} must surface as a problem list, not an exception")
+        # control: a parseable public host still fails the locality check specifically
+        problems = HS.validate_config({"base_url": "http://8.8.8.8:8888", "llm_provider": "ollama",
+                                       "embeddings_provider": "local", "timeout_seconds": 5})
+        self.assertTrue(any("not loopback or private" in p for p in problems))
+
     def test_null_orchestration_section_never_crashes(self):
         report = HS.verification_report({"orchestration": None})
         self.assertFalse(report["ok"], "hand-edited null sections degrade to a report, not a traceback")
