@@ -415,6 +415,86 @@ class TestSchemaV6Repair(MemoryCase):
         self.assertEqual(TS.schema_version(db), TS.SCHEMA_VERSION)
         db.close()
 
+    def test_content_hash_backfilled_on_migrating_rows(self):
+        """round-2: rows written before content_hash existed must not key
+        rejection-memory joins as NULL — NULL never equals NULL and memory
+        would silently fail open. the backfill derives the digest from content."""
+        db = self._scratch_db()
+        real = dict(TS.MIGRATIONS)
+        TS.MIGRATIONS.clear()
+        TS.MIGRATIONS.update({k: v for k, v in real.items() if k <= 6})
+        try:
+            try:
+                TS.migrate(db)
+            except RuntimeError as exc:
+                if "migration chain missing" not in str(exc):
+                    raise
+        finally:
+            TS.MIGRATIONS.clear()
+            TS.MIGRATIONS.update(real)
+        # write a lesson row the v6 way — no content_hash column exists yet
+        db.execute("INSERT INTO repositories VALUES ('repo-bf', 'h', '/c', 1.0)")
+        db.execute(
+            """INSERT INTO lessons
+                (id, scope, scope_key, repo_id, kind, content, status, created_ts, version)
+                VALUES ('les-bf', 'repository', 'repo-bf', 'repo-bf', 'fix', 'hashless content',
+                        'active', 1.0, 1)""")
+        db.commit()
+        TS.migrate(db)
+        row = db.execute("SELECT content_hash FROM lessons WHERE id='les-bf'").fetchone()
+        import hashlib
+        self.assertEqual(row["content_hash"],
+                         hashlib.sha256("hashless content".encode()).hexdigest(),
+                         "migrating rows receive their content digest — memory never keys on NULL")
+        db.close()
+
+    def test_target_key_backfilled_on_legacy_rejections(self):
+        """round-2: the schema permitted rejected promotions before target_key
+        existed; the backfill derives the target from data — the global literal,
+        workspace membership through the lesson's repo, or the repo itself —
+        because unkeyed rows fail open and forget the user's rejection."""
+        db = self._scratch_db()
+        real = dict(TS.MIGRATIONS)
+        TS.MIGRATIONS.clear()
+        TS.MIGRATIONS.update({k: v for k, v in real.items() if k <= 6})
+        try:
+            try:
+                TS.migrate(db)
+            except RuntimeError as exc:
+                if "migration chain missing" not in str(exc):
+                    raise
+        finally:
+            TS.MIGRATIONS.clear()
+            TS.MIGRATIONS.update(real)
+        db.execute("INSERT INTO repositories VALUES ('repo-tk', 'h', '/c', 1.0)")
+        db.execute(
+            """INSERT INTO lessons
+                (id, scope, scope_key, repo_id, kind, content, status, created_ts, version)
+                VALUES ('les-tk', 'repository', 'repo-tk', 'repo-tk', 'fix', 'rejected content',
+                        'active', 1.0, 1)""")
+        db.execute(
+            """INSERT INTO promotions
+                (id, lesson_id, from_scope, to_scope, status, created_ts)
+                VALUES ('pro-tk', 'les-tk', 'repository', 'global', 'rejected', 1.0)""")
+        db.commit()
+        # a workspace rejection in the same fixture exercises the membership derivation
+        db.execute("INSERT INTO workspaces VALUES ('ws-tk', 'ws', 1.0)")
+        db.execute("INSERT INTO workspace_members VALUES ('ws-tk', 'repo-tk', 1.0, 'test', 'setup')")
+        db.execute(
+            """INSERT INTO promotions
+                (id, lesson_id, from_scope, to_scope, status, created_ts)
+                VALUES ('pro-tk-ws', 'les-tk', 'repository', 'workspace', 'rejected', 1.0)""")
+        db.commit()
+        TS.migrate(db)
+        row = db.execute("SELECT target_key FROM promotions WHERE id='pro-tk'").fetchone()
+        self.assertEqual(row["target_key"], "global",
+                         "global rejections key on the global literal — never NULL")
+        row = db.execute("SELECT target_key FROM promotions WHERE id='pro-tk-ws'").fetchone()
+        self.assertEqual(row["target_key"], "ws-tk",
+                         "workspace rejections derive their target through the lesson's "
+                         "repo membership — the memory of which workspace said no survives")
+        db.close()
+
     def test_repair_preserves_existing_alias_rows(self):
         db = self._scratch_db()
         self._stamp_broken_intermediate_v5(db)

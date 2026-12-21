@@ -634,7 +634,7 @@ def cmd_memory(args):
             try:
                 with open(args.content_file) as f:
                     content = f.read()
-            except OSError as exc:
+            except (OSError, UnicodeDecodeError) as exc:
                 print(f"error: cannot read content file: {exc}", file=sys.stderr)
                 return 2
             outcome = memmod.record_secret_exclusion(
@@ -893,7 +893,7 @@ def main(argv=None):
     mp.add_argument("promotion_id")
     grp = mp.add_mutually_exclusive_group(required=True)
     grp.add_argument("--approve", action="store_true", default=None)
-    grp.add_argument("--reject", dest="approve", action="store_false")
+    grp.add_argument("--reject", dest="approve", action="store_false", default=None)
     mp.add_argument("--note")
     mp.add_argument("--actor")
     mp = memsub.add_parser("withdraw", help="withdraw a lesson in every scope it reached")

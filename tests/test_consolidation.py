@@ -66,11 +66,19 @@ class TestCompletionTimeConsolidation(ConsolidationCase):
 
     def test_idempotent_retry_no_duplication(self):
         tid = self.make_task()
+        # seed a verified lesson so the retry's promotion dedup is genuinely
+        # exercised — comparing zero promotions to zero promotions is vacuous
+        MEM.record_lesson(self.db, "task", tid, "fix",
+                          "idempotency-probe content", repo_id=self.repo, task_id=tid,
+                          evidence_ref="attempt:att-" + tid, actor="test")
         first = MEM.consolidate_task(self.db, tid, actor="test")
         count_after_first = self.db.execute(
             "SELECT COUNT(*) c FROM artifacts WHERE task_id=?", (tid,)).fetchone()["c"]
         lessons_after_first = self.db.execute(
             "SELECT COUNT(*) c FROM promotions").fetchone()["c"]
+        self.assertGreater(lessons_after_first, 0,
+                           "the seeded lesson must produce promotions — otherwise "
+                           "the dedup comparison below measures nothing")
         second = MEM.consolidate_task(self.db, tid, actor="test")
         self.assertTrue(first["changed"])
         self.assertFalse(second["changed"], "retry is a clean no-op")
@@ -348,6 +356,7 @@ class TestPromotionWorkflow(ConsolidationCase):
         third = MEM.propose_promotion(self.db, les2, "workspace", actor="test")
         self.assertFalse(third["changed"],
                          "rejection memory survives re-retention id minting")
+        self.assertIn("rejection memory", third["detail"])
 
     def test_cross_scope_withdrawal_excludes_everywhere(self):
         """Spec scenario: a promoted lesson proves wrong — withdrawal excludes
@@ -444,6 +453,69 @@ class TestPromotionWorkflow(ConsolidationCase):
         self.assertEqual(row["scope"], "repository",
                          "blocked approval must not half-promote")
 
+    def test_withdrawal_propagation_carries_per_hop_provenance(self):
+        """round-2: the propagation record must carry each hop's own from_scope
+        and target — the lesson's current scope is the wrong answer for every
+        earlier hop, and unkeyed rows forget which workspace they close."""
+        les = self._verified_repo_lesson()
+        MEM.associate_workspace(self.db, self.repo, "ws", actor="test")
+        p1 = MEM.propose_promotion(self.db, les, "workspace", actor="test")
+        MEM.decide_promotion(self.db, p1["promotion_id"], True, actor="user", rationale="reusable")
+        p2 = MEM.propose_promotion(self.db, les, "global", actor="test")
+        MEM.decide_promotion(self.db, p2["promotion_id"], True, actor="user", rationale="universal")
+        MEM.withdraw_lesson(self.db, les, actor="user", rationale="wrong")
+        rows = self.db.execute(
+            """SELECT from_scope, to_scope, target_key FROM promotions
+                WHERE lesson_id=? AND status='withdrawn' ORDER BY rowid""",
+            (les,)).fetchall()
+        triples = {(r["from_scope"], r["to_scope"], r["target_key"]) for r in rows}
+        ws_id = MEM.resolve_workspace(self.db, self.repo)["id"]
+        self.assertIn(("task", "repository", self.repo), triples,
+                      "the consolidation hop is closed with its own provenance")
+        self.assertIn(("repository", "workspace", ws_id), triples,
+                      "the workspace hop closes with the workspace it reached")
+        self.assertIn(("workspace", "global", "global"), triples,
+                      "the global hop closes with the global target")
+        bad = [r for r in rows if r["from_scope"] == "global" and r["to_scope"] != "global"]
+        self.assertEqual(bad, [], "no hop may borrow the lesson's current scope as its origin")
+
+    def test_approve_refuses_candidate_status(self):
+        """round-2: approve re-verifies active status — a candidate decision
+        refuses even when the proposal somehow exists."""
+        les = self._verified_repo_lesson()
+        MEM.associate_workspace(self.db, self.repo, "ws", actor="test")
+        prop = MEM.propose_promotion(self.db, les, "workspace", actor="test")
+        # demote directly — no public path does this; the guard is defense in depth
+        self.db.execute("UPDATE lessons SET status='candidate' WHERE id=?", (les,))
+        self.db.commit()
+        with self.assertRaisesRegex(MEM.MemoryError, "not active"):
+            MEM.decide_promotion(self.db, prop["promotion_id"], True,
+                                 actor="user", rationale="stale")
+        # positive control: rejection of the same proposal is still legitimate —
+        # the guard binds approvals, not decisions generally
+        out = MEM.decide_promotion(self.db, prop["promotion_id"], False,
+                                   actor="user", rationale="not for this workspace")
+        self.assertTrue(out["changed"])
+
+    def test_approve_refuses_evidenceless_lesson(self):
+        les = self._verified_repo_lesson()
+        MEM.associate_workspace(self.db, self.repo, "ws", actor="test")
+        prop = MEM.propose_promotion(self.db, les, "workspace", actor="test")
+        self.db.execute("UPDATE lessons SET evidence_ref=NULL WHERE id=?", (les,))
+        self.db.commit()
+        with self.assertRaisesRegex(MEM.MemoryError, "evidence"):
+            MEM.decide_promotion(self.db, prop["promotion_id"], True,
+                                 actor="user", rationale="stale")
+
+    def test_record_lesson_persists_actor_and_rationale(self):
+        tid = self.make_task()
+        les = MEM.record_lesson(self.db, "repository", self.repo, "fix",
+                                "audited content", evidence_ref="x",
+                                actor="operator-1", rationale="post-incident review")
+        row = self.db.execute("SELECT actor, rationale FROM lessons WHERE id=?", (les,)).fetchone()
+        self.assertEqual(row["actor"], "operator-1")
+        self.assertEqual(row["rationale"], "post-incident review")
+
     def test_scope_drift_between_propose_and_decide_refused(self):
         """F4: if the lesson's scope moved since the proposal, the decision must
         not replay stale state — re-proposal against current state is the only
@@ -494,26 +566,6 @@ class TestPromotionWorkflow(ConsolidationCase):
         self.assertTrue(out_b["changed"],
                         "unrelated workspaces stay isolated — alpha's rejection "
                         "must never bind beta's judgment of the same content")
-
-    def test_rejection_memory_survives_id_minting(self):
-        """Spec scenario + F7: rejection memory keys on content — re-retention
-        under a fresh lesson id does not evade it."""
-        les = self._verified_repo_lesson()
-        MEM.associate_workspace(self.db, self.repo, "ws", actor="test")
-        prop = MEM.propose_promotion(self.db, les, "workspace", actor="test")
-        MEM.decide_promotion(self.db, prop["promotion_id"], False,
-                             actor="user", rationale="no")
-        # same content re-recorded under a NEW lesson id
-        tid2 = self.make_task()
-        les2 = MEM.record_lesson(self.db, "task", tid2, "fix",
-                                 "reusable cross-project content", repo_id=self.repo,
-                                 task_id=tid2, evidence_ref="attempt:att-" + tid2, actor="test")
-        self.assertNotEqual(les, les2, "re-retention minted a new id")
-        MEM.consolidate_task(self.db, tid2, actor="test")
-        out = MEM.propose_promotion(self.db, les2, "workspace", actor="test")
-        self.assertFalse(out["changed"],
-                         "content-keyed rejection memory must survive id minting")
-        self.assertIn("rejection memory", out["detail"])
 
     def test_withdrawal_requires_rationale(self):
         les = self._verified_repo_lesson()
@@ -779,6 +831,17 @@ class TestCliSurface(ConsolidationCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         row = self.db.execute("SELECT status FROM promotions WHERE id=?", (pid,)).fetchone()
         self.assertEqual(row["status"], "approved")
+        # explicit --reject alone works — the flag pair is declaration-order
+        # independent, and reject must never be the silent fallback
+        les2 = self._cli(["record", "repository", self.repo, "convention", "second decidable",
+                          "--evidence", "operator-review:2"])
+        lid2 = les2.stdout.split()[1]
+        prop2 = MEM.propose_promotion(self.db, lid2, "workspace", actor="test")
+        r = self._cli(["decide", prop2["promotion_id"], "--reject", "--note", "rejected deliberately"])
+        self.assertEqual(r.returncode, 0, r.stderr)
+        row = self.db.execute("SELECT status FROM promotions WHERE id=?",
+                              (prop2["promotion_id"],)).fetchone()
+        self.assertEqual(row["status"], "rejected")
 
     def test_cli_retention_policy(self):
         r = self._cli(["retention", "task", "transient", "14"])
