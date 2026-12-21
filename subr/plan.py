@@ -224,13 +224,21 @@ def select_frontier(inventory, role, level, task_caps, pol, exclude_families=(),
     return chosen, None, notes
 
 
-def build_preview(task, inventory, pol, local_advice=None, opt_in=False):
-    """Assemble the full read-only preview object."""
+def build_preview(task, inventory, pol, local_advice=None, opt_in=False,
+                  review_target_override=None):
+    """Assemble the full read-only preview object.
+
+    review_target_override substitutes the review phase target (review
+    conservation's bounded lower-cost reduction); it never applies to any
+    other phase and callers compute it only within the assurance floor.
+    """
     complexity, impact, level, reasons, task_caps = classify(task, local_advice=local_advice)
     phases = []
     planner_family = None
     for ph in phases_for(level):
         role, target = ph["role"], ph["target"]
+        if role == "review" and review_target_override:
+            target = review_target_override
         entry = {"purpose": ph["purpose"], "role": role, "required_capabilities":
                  sorted(role_capabilities(role, set(task_caps))) if role in ROLE_CAPS else [],
                  "agent": None, "model": None, "allocation": None,

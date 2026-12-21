@@ -187,8 +187,11 @@ def checkout_diff(path):
         text = content.decode(errors="replace")
         lines = text.splitlines(keepends=True)
         if lines:
-            pieces.append("".join(difflib.unified_diff(
-                [], lines, fromfile="/dev/null", tofile="b/" + display_rel)))
+            # normalized git-shaped header, matching the symlink/binary forms:
+            # machine consumers key sections off diff --git boundaries
+            pieces.append(f"diff --git a/dev/null b/{display_rel}\n" + "".join(
+                difflib.unified_diff([], lines, fromfile="/dev/null",
+                                     tofile="b/" + display_rel)))
         else:
             pieces.append(f"diff --git a/dev/null b/{display_rel}\nnew file\n(empty file)\n")
     diff = "\n".join(piece for piece in pieces if piece.strip())

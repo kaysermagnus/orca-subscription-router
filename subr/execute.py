@@ -23,6 +23,7 @@ from . import capacity as CAP
 from . import contexts, integrations, launch as launchmod, plan as planmod
 from . import terminal as terminalmod
 from . import policy as P
+from . import reviewcons
 from . import taskstore as TS
 
 RESULT_NAME = "result.json"
@@ -594,6 +595,9 @@ def write_instructions(path, brief, artifact_target, role, read_only,
     if read_only:
         lines.append("READ-ONLY PHASE: do not create, modify or delete any file "
                      "except the result artifact. Any other modification is an integrity violation.")
+    coverage_clause = (
+        ' "coverage": {"files": [...], "excluded": [{"path": ..., "reason": ...}], '
+        '"limitations": ...},' if role == "review" else "")
     lines += [
         "",
         "When finished you MUST write a JSON result artifact to this exact path:",
@@ -605,7 +609,20 @@ def write_instructions(path, brief, artifact_target, role, read_only,
         "\"phase\": ..., \"role\": ..., \"status\": \"success|failed|blocked\", "
         "\"summary\": ..., \"decisions\": [...], \"checks\": [{\"name\": ..., "
         "\"result\": \"pass|fail|error\", \"test\": ..., \"error_class\": ...}], "
-        "\"failures\": [...], \"findings\": [...]}",
+        "\"failures\": [...], \"findings\": [...]" + coverage_clause + "}",
+    ]
+    if role == "review":
+        lines += [
+            "",
+            "As a reviewer you MUST report your exact coverage in the coverage object:",
+            "  files: every file you actually reviewed (paths relative to the checkout)",
+            "  excluded: any file you did not or could not review, with the reason",
+            "  limitations: everything this review does not cover",
+            "Zero findings with an empty file selection, or with production files of",
+            "the review scope excluded, is not clean coverage: the coordinator rejects",
+            "such evidence and the review does not count as approval.",
+        ]
+    lines += [
         "",
         "=== BRIEF ===",
         brief,
@@ -645,7 +662,21 @@ def dispatch(db, task, checkout, inventory, pol, launcher, root=None, now=None,
     # verified launch/receipt integration.  Execution reselects only from
     # launchable integrations; unsupported capacity is never silently used.
     execution_inventory = integrations.execution_inventory(inventory)
-    preview = planmod.build_preview(task["request"], execution_inventory, pol)
+    # review conservation (ws6): classify the smallest scope satisfying the
+    # assurance floor before selection, so a permitted lower-cost reduction
+    # shapes the preview. Binding or classification failure fails closed:
+    # conservation stays None and the review dispatches full.
+    conservation = None
+    if role == "review":
+        try:
+            conservation = review_conservation_decision(db, task, checkout, pol)
+        except Exception:
+            conservation = None
+    review_override = None
+    if conservation and conservation["decision"].get("target_override"):
+        review_override = conservation["decision"]["target_override"]
+    preview = planmod.build_preview(task["request"], execution_inventory, pol,
+                                    review_target_override=review_override)
 
     def phase_assignment(preview_obj):
         if role == "correct":
@@ -666,7 +697,8 @@ def dispatch(db, task, checkout, inventory, pol, launcher, root=None, now=None,
         # gates the opt-in band on exact per-phase approval. Rebuild with the
         # opt-in band visible so that work can reach that gate; accept the
         # looser assignment only when it is metered and therefore governed.
-        relaxed = planmod.build_preview(task["request"], execution_inventory, pol, opt_in=True)
+        relaxed = planmod.build_preview(task["request"], execution_inventory, pol, opt_in=True,
+                                        review_target_override=review_override)
         relaxed_assignment = phase_assignment(relaxed)
         if (relaxed_assignment is not None and not relaxed_assignment.get("blocker")
                 and relaxed_assignment.get("model")
@@ -731,6 +763,13 @@ def dispatch(db, task, checkout, inventory, pol, launcher, root=None, now=None,
                        "refusing to let evidence writes invalidate the fingerprint")
     os.makedirs(task_evidence_dir, exist_ok=True)
     evidence = collect_evidence(db, root, task, role, checkout=checkout)
+    if conservation is not None and evidence.get("diff"):
+        # reduced-scope reviews receive exactly the delta sections under review
+        # plus the scope statement; the full-revision binding stays in the
+        # attempt evidence regardless of what the brief carries
+        evidence = dict(evidence)
+        evidence["diff"] = reviewcons.scope_review_diff(
+            conservation["decision"], conservation["diff_text"])
     cost_evidence = evidence
     brief_task = {"request": task["request"], "level": task.get("level"),
                   "plan_revision": task.get("plan_revision", 0)}
@@ -793,6 +832,17 @@ def dispatch(db, task, checkout, inventory, pol, launcher, root=None, now=None,
         "completion_channel": {"kind": "result-artifact", "path": target},
         "protected_inputs": protected_inputs,
     }
+    if conservation is not None:
+        base_evidence["review_revision"] = conservation["revision"]
+        base_evidence["review_scope"] = {
+            "scope": conservation["decision"]["scope"],
+            "rationale": conservation["decision"]["rationale"],
+            "base_coverage_id": conservation["decision"]["base_coverage_id"],
+            "review_files": conservation["decision"]["review_files"],
+            "chain_carried_files": conservation["decision"]["chain_carried_files"],
+            "target_override": conservation["decision"]["target_override"],
+            "matrix_target": conservation["matrix_target"],
+        }
 
     # Record the attempt BEFORE launching: a lost receipt never means lost state.
     TS.record_attempt(db, task_id, attempt_id, role, role, agent, model, evidence=base_evidence)
@@ -1217,6 +1267,67 @@ def read_artifact(path):
 
 def failed_checks(artifact):
     return [c for c in artifact.get("checks", []) if c.get("result") in ("fail", "error")]
+
+
+def validation_evidence_ok(db, task_id):
+    """Whether execution evidence validating the current correction cycle exists:
+    the latest checks-phase artifact succeeded with at least one passing check.
+
+    Worker-reported checks count — they are the evidence this system accepts
+    everywhere — but an entirely empty validation does not. Absent or unreadable
+    artifacts fail closed: no validation evidence, no reduction.
+    """
+    row = db.execute(
+        "SELECT evidence FROM attempts WHERE task_id=? AND role='checks' "
+        "ORDER BY started_ts DESC LIMIT 1", (task_id,)).fetchone()
+    if row is None:
+        return False
+    try:
+        meta = json.loads(row["evidence"] or "{}")
+    except (TypeError, json.JSONDecodeError):
+        return False
+    target = meta.get("artifact")
+    data = read_artifact(target) if target else None
+    if not isinstance(data, dict):
+        return False
+    if data.get("status") != "success":
+        return False
+    checks = data.get("checks")
+    if not isinstance(checks, list):
+        return False
+    return any(isinstance(c, dict) and c.get("result") == "pass" for c in checks)
+
+
+def review_conservation_decision(db, task, checkout, pol):
+    """Compute the review-scope classification for a review dispatch, or None
+    when conservation does not apply (non-review phases, checks-only levels).
+
+    The returned dict carries the revision binding, the classification and the
+    original coordinator diff; dispatch wires them into selection, brief and
+    attempt evidence. Any failure in binding or classification must fail closed
+    toward full review, so exceptions here are the caller's cue to proceed
+    unscoped rather than skip review.
+    """
+    level = task.get("level") or "medium"
+    target = P.MATRIX.get(level, P.MATRIX["medium"])["review"]
+    if target == "checks":
+        return None
+    diff_text = contexts.checkout_diff(checkout)
+    revision = reviewcons.compute_revision(diff_text, checkout)
+    records = TS.review_coverage_for_task(db, task["id"])
+    config = pol.get("review_conservation") or {}
+    validation_ok = validation_evidence_ok(db, task["id"])
+    decision = reviewcons.classify_review_scope(
+        target, records, revision, validation_ok, config,
+        current_diff_text=diff_text,
+        independent_required=(target == "frontier-independent"))
+    return {
+        "matrix_target": target,
+        "diff_text": diff_text,
+        "revision": revision,
+        "validation_ok": validation_ok,
+        "decision": decision,
+    }
 
 
 def reconcile(db, task, artifact, pol, now=None):
@@ -2524,13 +2635,78 @@ def _resume_impl(db, task, checkout, inventory, pol, launcher, root=None, now=No
                 close_evidence.update(usage_degradation_evidence)
             if not close_evidence:
                 close_evidence = None
-            finish_terminal_attempt(db, row["id"], artifact["status"],
+            # review conservation (ws6): successful review evidence is accepted
+            # only with a valid coverage manifest. Zero findings with an empty
+            # file selection, or in-scope production files excluded, are not
+            # clean coverage — the close records the rejection, the task stays
+            # in review, and persistent failure escalates to a human.
+            coverage_failure = None
+            coverage_record = None
+            if artifact.get("role") == "review":
+                # coverage records matter for every review that engaged the diff —
+                # findings-bearing rounds are exactly the chain links focused-delta
+                # reduction relies on. Only a clean success close can be REJECTED
+                # for insufficient coverage, though: a findings round already routes
+                # to correcting, and invalid coverage there simply never seeds the
+                # chain, so the next round escalates to full on its own.
+                has_findings = any(isinstance(f, dict) and f.get("blocking")
+                                   for f in artifact.get("findings") or [])
+                engaged = artifact.get("status") == "success" or has_findings
+                if engaged:
+                    try:
+                        attempt_meta = json.loads(row["evidence"] or "{}")
+                    except (TypeError, json.JSONDecodeError):
+                        attempt_meta = {}
+                    scope_ev = attempt_meta.get("review_scope")
+                    scope_ev = scope_ev if isinstance(scope_ev, dict) else {}
+                    cov_ok, cov_problems = reviewcons.validate_review_coverage(
+                        artifact, scope_ev.get("review_files") or [])
+                    if cov_ok:
+                        coverage_record = reviewcons.coverage_record_for_close(
+                            artifact, attempt_meta, scope_ev, now,
+                            task_id=task_id, attempt_id=row["id"], agent=row["agent"])
+                    elif artifact.get("status") == "success":
+                        coverage_failure = cov_problems
+                    else:
+                        close_evidence = dict(close_evidence or {})
+                        close_evidence["coverage_validation_failure"] = cov_problems
+            close_status = artifact["status"]
+            if coverage_failure:
+                close_status = "insufficient-coverage"
+                close_evidence = dict(close_evidence or {})
+                close_evidence["coverage_validation_failure"] = coverage_failure
+            finish_terminal_attempt(db, row["id"], close_status,
                                     usage=success_usage if isinstance(success_usage, dict) else None,
                                     evidence=close_evidence,
                                     probe_cache=quota_probe_cache,
                                     usage_fractions=success_fractions)
+            if coverage_record is not None:
+                TS.record_review_coverage(db, coverage_record)
             fresh = TS.get_task(db, task_id)
-            action, detail = reconcile(db, fresh, artifact, pol)
+            if coverage_failure:
+                count_row = db.execute(
+                    "SELECT COUNT(*) AS n FROM attempts WHERE task_id=? AND role='review' "
+                    "AND status='insufficient-coverage'", (task_id,)).fetchone()
+                insufficient_count = count_row["n"] if count_row is not None else 1
+                if insufficient_count >= 2:
+                    TS.transition(db, task_id, fresh["version"], "coordinator",
+                                  "coverage-insufficient-cap",
+                                  {"problems": coverage_failure, "count": insufficient_count},
+                                  state="waiting_user", owner=None,
+                                  next_action="human review required: reviewer persistently "
+                                              "failed to report exact coverage")
+                    action, detail = "coverage-insufficient-cap", json.dumps(
+                        {"problems": coverage_failure})
+                else:
+                    TS.transition(db, task_id, fresh["version"], "coordinator",
+                                  "coverage-insufficient",
+                                  {"problems": coverage_failure},
+                                  state="reviewing", phase="review", owner=None,
+                                  next_action="redispatch review: coverage insufficient")
+                    action, detail = "coverage-insufficient", json.dumps(
+                        {"problems": coverage_failure})
+            else:
+                action, detail = reconcile(db, fresh, artifact, pol)
         task = TS.get_task(db, task_id)
         if task["state"] in TS.ACTIVE_STATES and task["phase"] == "checks":
             vaction, vdetail = run_validation(
@@ -2573,6 +2749,38 @@ def verify_readonly_integrity(checkout, artifact, dispatch_evidence):
     return True, "unchanged"
 
 
+def persist_validation_attempt(db, task, artifact, root, now=None):
+    """Record coordinator-run validation as a terminal attempt row.
+
+    Review conservation's reduction floor requires execution evidence validating
+    the amendment; validation is coordinator work, but it is work — the attempts
+    table is the evidence substrate every other consumer reads, so the checks
+    artifact and its row live there exactly like worker-produced ones.
+    """
+    now = time.time() if now is None else now
+    attempt_id = "checks-" + uuid.uuid4().hex[:16]
+    artifact = dict(artifact)
+    artifact["attempt_id"] = attempt_id
+    evidence = {}
+    if root:
+        task_evidence_dir = os.path.join(root, "repositories", task["repo_id"],
+                                         "tasks", task["id"])
+        try:
+            os.makedirs(task_evidence_dir, exist_ok=True)
+            target = os.path.join(task_evidence_dir, f"{attempt_id}.{RESULT_NAME}")
+            with open(target, "x") as f:
+                json.dump(artifact, f, indent=2)
+            evidence["artifact"] = target
+        except OSError:
+            pass
+    db.execute("""INSERT INTO attempts
+        (id, task_id, phase, role, agent, model, started_ts, ended_ts, status, usage, evidence)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
+        (attempt_id, task["id"], "checks", "checks", "coordinator", None,
+         now, now, artifact.get("status") or "failed", None, json.dumps(evidence)))
+    return attempt_id
+
+
 def run_validation(db, task, checkout, inventory, pol, launcher, root=None, now=None,
                    allow_supervised_read_only=False, capacity_probe=None, quota_probe_cache=None):
     """Validation is deterministic: the coordinator runs configured commands
@@ -2586,6 +2794,7 @@ def run_validation(db, task, checkout, inventory, pol, launcher, root=None, now=
                     "phase": "validating", "role": "checks", "status": "success",
                     "summary": "no validation commands configured; worker-reported results only",
                     "checks": [], "failures": [], "findings": [], "decisions": []}
+        persist_validation_attempt(db, task, artifact, root)
         fresh = TS.get_task(db, task["id"])
         action, detail = reconcile(db, fresh, artifact, pol)
         after = TS.get_task(db, task["id"])
@@ -2610,6 +2819,7 @@ def run_validation(db, task, checkout, inventory, pol, launcher, root=None, now=
                 "phase": "validating", "role": "checks", "status": status,
                 "summary": f"{sum(1 for c in checks if c['result'] == 'pass')}/{len(checks)} checks pass",
                 "checks": checks, "failures": [], "findings": [], "decisions": []}
+    persist_validation_attempt(db, task, artifact, root)
     fresh = TS.get_task(db, task["id"])
     action, detail = reconcile(db, fresh, artifact, pol)
     after = TS.get_task(db, task["id"])

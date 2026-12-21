@@ -1,0 +1,350 @@
+"""Review conservation: pure-logic tests for binding, classification and
+coverage validation. The spec scenarios for frontier review conservation are
+mirrored here at the unit level; end-to-end regression lives in test_execute."""
+
+import hashlib
+import os
+import tempfile
+import unittest
+
+from subr import reviewcons
+
+
+def sha(text):
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+def entry(text):
+    return {"sha256": sha(text)}
+
+
+def revision(files):
+    """A revision binding: {path: content-entry} plus a synthetic diff hash."""
+    return {"diff_sha256": sha("diff" + repr(sorted(files))), "files": dict(files)}
+
+
+def record(rec_id, rev, scope, reviewed, created_ts=1.0, blocking=None, findings=None):
+    return {
+        "id": rec_id,
+        "revision": rev,
+        "scope": scope,
+        "files_reviewed": list(reviewed),
+        "created_ts": created_ts,
+        "blocking_findings": blocking or [],
+        "findings_count": len(findings or []),
+    }
+
+
+FULL_CONFIG = {
+    "allow_focused_delta": True,
+    "allow_lower_cost_independent": True,
+    "require_exact_coverage_for_reduction": True,
+}
+
+
+class TestPathClassification(unittest.TestCase):
+    def test_tests(self):
+        for path in ("tests/test_execute.py", "test/unit/foo_test.go",
+                     "subr/tests/helper.py", "src/foo.test.js", "test_widget.py",
+                     "x/y_spec.rb"):
+            self.assertEqual(reviewcons.classify_path(path), "tests", path)
+
+    def test_docs(self):
+        for path in ("README.md", "docs/design.md", "CHANGELOG", "guide.rst",
+                     "doc/intro.md"):
+            self.assertEqual(reviewcons.classify_path(path), "docs", path)
+
+    def test_production_is_the_fail_safe_default(self):
+        for path in ("subr/execute.py", "src/main.rs", ".github/workflows/ci.yml",
+                     "pyproject.toml", "", "weird"):
+            self.assertEqual(reviewcons.classify_path(path), "production", path)
+
+
+class TestSplitDiffSections(unittest.TestCase):
+    def test_tracked_and_untracked(self):
+        diff = ("diff --git a/subr/x.py b/subr/x.py\nindex 1..2 100644\n"
+                "--- a/subr/x.py\n+++ b/subr/x.py\n@@ -1 +1 @@\n-a\n+b\n"
+                "diff --git a/dev/null b/tests/test_y.py\nnew file mode 100644\n"
+                "--- /dev/null\n+++ b/tests/test_y.py\n@@ -0,0 +1 @@\n+c\n")
+        sections = reviewcons.split_diff_sections(diff)
+        self.assertEqual(sorted(sections), ["subr/x.py", "tests/test_y.py"])
+        self.assertIn("+b", sections["subr/x.py"])
+
+    def test_quoted_paths_with_spaces(self):
+        diff = 'diff --git "a/my file.py" "b/my file.py"\nindex 1..2 100644\n'
+        sections = reviewcons.split_diff_sections(diff)
+        self.assertEqual(list(sections), ["my file.py"])
+
+    def test_rename_uses_post_image(self):
+        diff = ("diff --git a/old.py b/new.py\nsimilarity index 90%\n"
+                "rename from old.py\nrename to new.py\n")
+        sections = reviewcons.split_diff_sections(diff)
+        self.assertEqual(list(sections), ["new.py"])
+
+
+class TestComputeRevision(unittest.TestCase):
+    def test_hashes_content_binds_deleted_and_absent(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with open(os.path.join(tmp, "x.py"), "w") as f:
+                f.write("print(1)\n")
+            diff = ("diff --git a/x.py b/x.py\nindex 1..2 100644\n"
+                    "--- a/x.py\n+++ b/x.py\n@@ -1 +1 @@\n-a\n+b\n"
+                    "diff --git a/gone.py b/gone.py\ndeleted file mode 100644\n"
+                    "--- a/gone.py\n+++ /dev/null\n@@ -1 +0,0 @@\n-c\n")
+            rev = reviewcons.compute_revision(diff, tmp)
+            self.assertEqual(rev["files"]["x.py"], entry("print(1)\n"))
+            self.assertEqual(rev["files"]["gone.py"], {"state": "absent"})
+            self.assertEqual(rev["diff_sha256"], sha(diff))
+
+    def test_empty_diff_sentinel_binds_no_files(self):
+        rev = reviewcons.compute_revision(reviewcons.NO_DIFF_SENTINEL, "/nonexistent")
+        self.assertEqual(rev["files"], {})
+
+
+class TestDeltaAndCoverage(unittest.TestCase):
+    def test_delta_kinds(self):
+        base = {"a.py": entry("1"), "b.py": entry("2"), "c.py": entry("3")}
+        cur = {"a.py": entry("1"), "b.py": entry("9"), "d.py": entry("4")}
+        delta = reviewcons.compute_delta(base, cur)
+        kinds = {e["path"]: e["kind"] for e in delta}
+        self.assertEqual(kinds, {"b.py": "changed", "c.py": "removed", "d.py": "added"})
+
+    def test_exact_coverage_requires_content_match(self):
+        cur_entry = entry("new")
+        rec = record("c1", revision({"x.py": entry("old")}), "full", ["x.py"])
+        self.assertFalse(reviewcons.exactly_covered("x.py", cur_entry, [rec]))
+        rec2 = record("c2", revision({"x.py": cur_entry}), "full", ["x.py"])
+        self.assertTrue(reviewcons.exactly_covered("x.py", cur_entry, [rec, rec2]))
+
+    def test_exact_coverage_requires_reviewed_listing(self):
+        cur_entry = entry("same")
+        # the revision binds the content but the file was not in files_reviewed
+        rec = record("c1", revision({"x.py": cur_entry}), "focused-delta", ["other.py"])
+        self.assertFalse(reviewcons.exactly_covered("x.py", cur_entry, [rec]))
+
+    def test_unreadable_state_never_counts_as_covered(self):
+        rec = record("c1", revision({"x.py": {"state": "unreadable"}}), "full", ["x.py"])
+        self.assertFalse(reviewcons.exactly_covered("x.py", {"state": "unreadable"}, [rec]))
+
+    def test_usable_record_strictness(self):
+        good = record("c1", revision({"x.py": entry("1")}), "full", ["x.py"])
+        self.assertTrue(reviewcons.usable_record(good))
+        for break_key in ("revision", "scope", "files_reviewed"):
+            bad = dict(good)
+            bad[break_key] = None
+            self.assertFalse(reviewcons.usable_record(bad), break_key)
+        bad_scope = dict(good, scope="partial-peek")
+        self.assertFalse(reviewcons.usable_record(bad_scope))
+        no_diff = record("c2", {"diff_sha256": "", "files": {}}, "full", [])
+        self.assertFalse(reviewcons.usable_record(no_diff))
+
+
+class TestFloor(unittest.TestCase):
+    def test_below_tier_never_satisfies_high_critical(self):
+        # spec scenario: high/critical requires frontier; swe or local candidates
+        # never satisfy the required reviewer tier
+        for target in ("frontier", "frontier-independent"):
+            for tier in ("swe", "local"):
+                ok, reason = reviewcons.floor_permits_candidate(target, tier)
+                self.assertFalse(ok, (target, tier))
+                self.assertIn("below the required", reason)
+        ok, _ = reviewcons.floor_permits_candidate("frontier", "frontier")
+        self.assertTrue(ok)
+
+    def test_same_family_never_satisfies_critical_independence(self):
+        # spec scenario: a lower-cost candidate within the planner family does
+        # not satisfy critical-review family independence
+        ok, reason = reviewcons.floor_permits_candidate(
+            "frontier-independent", "frontier", candidate_family="gemini",
+            planner_family="gemini", independent_required=True)
+        self.assertFalse(ok)
+        self.assertIn("independence", reason)
+        ok, _ = reviewcons.floor_permits_candidate(
+            "frontier-independent", "frontier", candidate_family="claude",
+            planner_family="gemini", independent_required=True)
+        self.assertTrue(ok)
+
+    def test_lower_cost_target_never_reduces_frontier(self):
+        self.assertIsNone(reviewcons.lower_cost_target("frontier"))
+        self.assertIsNone(reviewcons.lower_cost_target("frontier-independent"))
+
+    def test_lower_cost_target_reduces_within_swe_bounded(self):
+        self.assertEqual(reviewcons.lower_cost_target("swe:max", effort="medium"), "swe:medium")
+        # never increases effort: a low original target yields no override
+        self.assertIsNone(reviewcons.lower_cost_target("swe:low", effort="medium"))
+        # unknown effort falls back to the documented default
+        self.assertEqual(reviewcons.lower_cost_target("swe:max", effort="bogus"), "swe:medium")
+
+
+class TestClassification(unittest.TestCase):
+    def current(self, files):
+        return {"diff_sha256": sha("current"), "files": dict(files)}
+
+    def test_no_prior_coverage_is_full(self):
+        cur = self.current({"subr/x.py": entry("1")})
+        d = reviewcons.classify_review_scope("frontier", [], cur, True, FULL_CONFIG)
+        self.assertEqual(d["scope"], "full")
+        self.assertIsNone(d["target_override"])
+
+    def test_malformed_prior_coverage_escalates(self):
+        # spec scenario: malformed or unbound prior artifacts escalate rather
+        # than being trusted
+        cur = self.current({"subr/x.py": entry("1")})
+        bad_records = [
+            {"id": "c1"},  # no revision at all
+            record("c2", {"diff_sha256": "", "files": {}}, "full", ["subr/x.py"]),
+            record("c3", revision({"subr/x.py": entry("1")}), "partial-peek", ["subr/x.py"]),
+        ]
+        for bad in bad_records:
+            d = reviewcons.classify_review_scope("frontier", [bad], cur, True, FULL_CONFIG)
+            self.assertEqual(d["scope"], "full", bad)
+
+    def test_uncovered_production_escalates(self):
+        # spec scenario: prior coverage not extending to relevant production
+        # files escalates instead of treating zero comments as approval
+        base_rev = revision({"subr/x.py": entry("1")})
+        rec = record("c1", base_rev, "full", ["subr/x.py"])
+        # a new production file appears unchanged-in-name but was never in any review
+        cur = self.current({"subr/x.py": entry("1"), "subr/new.py": entry("2")})
+        d = reviewcons.classify_review_scope("frontier", [rec], cur, True, FULL_CONFIG)
+        # the new file IS in the delta (added) — production delta — focused or full,
+        # never silent acceptance; and an unchanged-but-never-covered file escalates
+        self.assertIn(d["scope"], ("focused-delta", "full"))
+        cur2 = self.current({"subr/x.py": entry("1")})
+        rec_narrow = record("c4", revision({"subr/x.py": entry("1"), "subr/y.py": entry("y")}),
+                            "focused-delta", ["subr/x.py"])
+        cur3 = self.current({"subr/x.py": entry("1"), "subr/y.py": entry("y")})
+        d = reviewcons.classify_review_scope("frontier", [rec_narrow], cur3, True, FULL_CONFIG)
+        self.assertEqual(d["scope"], "full")
+        self.assertIn("does not exactly cover", d["rationale"])
+
+    def test_small_production_delta_is_focused(self):
+        base_rev = revision({"subr/x.py": entry("1"), "tests/test_x.py": entry("t")})
+        rec = record("c1", base_rev, "full", ["subr/x.py", "tests/test_x.py"])
+        cur = self.current({"subr/x.py": entry("2"), "tests/test_x.py": entry("t")})
+        diff = ("diff --git a/subr/x.py b/subr/x.py\nindex 1..2 100644\n"
+                "--- a/subr/x.py\n+++ b/subr/x.py\n@@ -1 +1 @@\n-a\n+b\n")
+        d = reviewcons.classify_review_scope("frontier", [rec], cur, True, FULL_CONFIG,
+                                             current_diff_text=diff)
+        self.assertEqual(d["scope"], "focused-delta")
+        self.assertEqual(d["review_files"], ["subr/x.py"])
+        # focused delta never reduces the reviewer tier
+        self.assertIsNone(d["target_override"])
+        self.assertEqual(d["base_coverage_id"], "c1")
+
+    def test_large_production_delta_escalates(self):
+        files = {f"subr/f{i}.py": entry(str(i)) for i in range(8)}
+        base_rev = revision(files)
+        rec = record("c1", base_rev, "full", sorted(files))
+        cur_files = {f"subr/f{i}.py": entry(str(i) + "x") for i in range(8)}
+        cur = self.current(cur_files)
+        d = reviewcons.classify_review_scope("frontier", [rec], cur, True, FULL_CONFIG)
+        self.assertEqual(d["scope"], "full")
+        self.assertIn("files", d["rationale"])
+
+    def test_tests_only_amendment_is_lower_cost_targeted(self):
+        # spec scenario: tests-only amendment after exact architectural review
+        # plus validation evidence relies on the chain plus targeted evidence
+        base_rev = revision({"subr/x.py": entry("1"), "tests/test_x.py": entry("t1")})
+        rec = record("c1", base_rev, "full", ["subr/x.py", "tests/test_x.py"])
+        cur = self.current({"subr/x.py": entry("1"), "tests/test_x.py": entry("t2")})
+        d = reviewcons.classify_review_scope("frontier", [rec], cur, True, FULL_CONFIG)
+        self.assertEqual(d["scope"], "lower-cost-independent")
+        self.assertEqual(d["review_files"], ["tests/test_x.py"])
+        # high/critical floor: the tier never reduces, only the scope does
+        self.assertIsNone(d["target_override"])
+        self.assertEqual(d["chain_carried_files"], ["subr/x.py"])
+
+    def test_tests_only_medium_reduces_effort_within_tier(self):
+        base_rev = revision({"subr/x.py": entry("1"), "tests/test_x.py": entry("t1")})
+        rec = record("c1", base_rev, "full", ["subr/x.py", "tests/test_x.py"])
+        cur = self.current({"subr/x.py": entry("1"), "tests/test_x.py": entry("t2")})
+        d = reviewcons.classify_review_scope("swe:max", [rec], cur, True, FULL_CONFIG)
+        self.assertEqual(d["scope"], "lower-cost-independent")
+        self.assertEqual(d["target_override"], "swe:medium")
+
+    def test_tests_only_without_validation_escalates(self):
+        base_rev = revision({"subr/x.py": entry("1"), "tests/test_x.py": entry("t1")})
+        rec = record("c1", base_rev, "full", ["subr/x.py", "tests/test_x.py"])
+        cur = self.current({"subr/x.py": entry("1"), "tests/test_x.py": entry("t2")})
+        d = reviewcons.classify_review_scope("frontier", [rec], cur, False, FULL_CONFIG)
+        self.assertEqual(d["scope"], "full")
+        self.assertIn("execution evidence", d["rationale"])
+
+    def test_policy_disables_escalate(self):
+        base_rev = revision({"subr/x.py": entry("1"), "tests/test_x.py": entry("t1")})
+        rec = record("c1", base_rev, "full", ["subr/x.py", "tests/test_x.py"])
+        cur = self.current({"subr/x.py": entry("2"), "tests/test_x.py": entry("t2")})
+        no_focused = dict(FULL_CONFIG, allow_focused_delta=False)
+        d = reviewcons.classify_review_scope("frontier", [rec], cur, True, no_focused)
+        self.assertEqual(d["scope"], "full")
+        cur2 = self.current({"subr/x.py": entry("1"), "tests/test_x.py": entry("t2")})
+        no_lower = dict(FULL_CONFIG, allow_lower_cost_independent=False)
+        d = reviewcons.classify_review_scope("frontier", [rec], cur2, True, no_lower)
+        self.assertEqual(d["scope"], "full")
+
+    def test_open_blocking_findings_ride_the_brief(self):
+        base_rev = revision({"subr/x.py": entry("1"), "tests/test_x.py": entry("t1")})
+        rec = record("c1", base_rev, "full", ["subr/x.py", "tests/test_x.py"],
+                     blocking=[{"summary": "race in close path", "path": "subr/x.py",
+                                "blocking": True}])
+        cur = self.current({"subr/x.py": entry("1"), "tests/test_x.py": entry("t2")})
+        d = reviewcons.classify_review_scope("frontier", [rec], cur, True, FULL_CONFIG)
+        self.assertEqual(len(d["open_findings"]), 1)
+        self.assertIn("race", d["open_findings"][0]["summary"])
+        # the finding's file joins the targeted review scope even without a delta there
+        self.assertIn("subr/x.py", d["review_files"])
+
+    def test_empty_delta_with_clean_chain_is_targeted_zero_file(self):
+        # a byte-identical revision after a clean exact review: nothing new to
+        # examine; classification must not invent production scope
+        base_rev = revision({"subr/x.py": entry("1")})
+        rec = record("c1", base_rev, "full", ["subr/x.py"])
+        cur = self.current({"subr/x.py": entry("1")})
+        d = reviewcons.classify_review_scope("frontier", [rec], cur, True, FULL_CONFIG)
+        self.assertEqual(d["scope"], "lower-cost-independent")
+        self.assertEqual(d["review_files"], [])
+
+    def test_content_reversion_is_conservatively_reviewed(self):
+        # file changed then reverted byte-identically: the delta mechanism sees
+        # no change, which is sound because coverage is content-exact
+        base_rev = revision({"subr/x.py": entry("original")})
+        rec = record("c1", base_rev, "full", ["subr/x.py"])
+        cur = self.current({"subr/x.py": entry("original")})
+        self.assertTrue(reviewcons.exactly_covered("subr/x.py", entry("original"), [rec]))
+
+
+class TestCoverageValidation(unittest.TestCase):
+    def test_missing_or_malformed(self):
+        self.assertTrue(reviewcons.coverage_problems(None))
+        self.assertTrue(reviewcons.coverage_problems({"files": "x.py"}))
+        self.assertTrue(reviewcons.coverage_problems({"files": [], "excluded": "x"}))
+        self.assertFalse(reviewcons.coverage_problems({"files": ["x.py"], "excluded": []}))
+
+    def test_empty_selection_is_not_clean_coverage(self):
+        # spec: zero comments with empty selection are not clean coverage
+        problems = reviewcons.clean_coverage_problems({"files": []}, ["subr/x.py"])
+        self.assertTrue(any("empty" in p for p in problems))
+
+    def test_excluded_production_in_scope_is_not_clean(self):
+        # spec: excluded production files of the scope are not clean coverage
+        coverage = {"files": ["tests/test_x.py"], "excluded": [{"path": "subr/x.py",
+                                                                "reason": "too large"}]}
+        problems = reviewcons.clean_coverage_problems(coverage, ["subr/x.py", "tests/test_x.py"])
+        self.assertTrue(any("excluded" in p for p in problems))
+
+    def test_excluded_tests_do_not_invalidate(self):
+        coverage = {"files": ["subr/x.py"], "excluded": ["tests/test_x.py"]}
+        problems = reviewcons.clean_coverage_problems(coverage, ["subr/x.py", "tests/test_x.py"])
+        self.assertEqual(problems, [])
+
+    def test_out_of_scope_production_exclusion_is_noise(self):
+        # chain-carried production files are outside the assigned scope; their
+        # exclusion from the focused review is expected and not invalidating
+        coverage = {"files": ["subr/delta.py"], "excluded": ["subr/carried.py"]}
+        problems = reviewcons.clean_coverage_problems(coverage, ["subr/delta.py"])
+        self.assertEqual(problems, [])
+
+
+if __name__ == "__main__":
+    unittest.main()

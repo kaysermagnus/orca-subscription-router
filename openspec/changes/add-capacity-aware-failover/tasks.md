@@ -33,9 +33,9 @@
 
 ## 6. Frontier review conservation
 
-- [ ] 6.1 Implement review-scope classification (full, focused delta, lower-cost independent) using exact machine-readable prior artifacts, commit/range binding, findings, selected-file coverage, limitations and the configured assurance floor. Test missing or malformed prior coverage escalating rather than being trusted, same-family lower-cost critical review remaining ineligible and below-frontier lower-cost review not satisfying high/critical tier requirements.
-- [ ] 6.2 Ensure focused delta reviews are bound to the final revision and verify the new production delta plus interactions without claiming full coverage. Test a small production change and a tests-only amendment after exact architectural review.
-- [ ] 6.3 Codify OCR/local review coverage semantics: zero comments with empty selection or excluded production files are not clean coverage. Test coverage-manifest validation before evidence is accepted.
+- [x] 6.1 Implement review-scope classification (full, focused delta, lower-cost independent) using exact machine-readable prior artifacts, commit/range binding, findings, selected-file coverage, limitations and the configured assurance floor. Test missing or malformed prior coverage escalating rather than being trusted, same-family lower-cost critical review remaining ineligible and below-frontier lower-cost review not satisfying high/critical tier requirements.
+- [x] 6.2 Ensure focused delta reviews are bound to the final revision and verify the new production delta plus interactions without claiming full coverage. Test a small production change and a tests-only amendment after exact architectural review.
+- [x] 6.3 Codify OCR/local review coverage semantics: zero comments with empty selection or excluded production files are not clean coverage. Test coverage-manifest validation before evidence is accepted.
 
 ## 7. Release checks
 
