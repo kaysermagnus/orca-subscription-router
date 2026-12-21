@@ -268,8 +268,20 @@ def cmd_tasks(args):
     if db is None:
         return 1
     rows = taskstore.list_tasks(db, include_terminal=args.all)
+    capacity_rows = {}
+    for t in rows:
+        evidence = execmod.capacity_deferral_evidence(db, t["id"])
+        if evidence is not None:
+            capacity_rows[t["id"]] = evidence
+    summary = execmod.capacity_operator_summary(db)
     if args.json:
-        print(json.dumps({"tasks": rows}, indent=1, default=str))
+        for t in rows:
+            if t["id"] in capacity_rows:
+                t["capacity"] = capacity_rows[t["id"]]
+        out = {"tasks": rows}
+        if summary["counted_reservations"] or summary["quarantined_groups"]:
+            out["capacity"] = summary
+        print(json.dumps(out, indent=1, default=str))
         return 0
     if not rows:
         print("no active tasks")
@@ -278,6 +290,39 @@ def cmd_tasks(args):
     for t in rows:
         print(f"{t['id']:<14} {t['state']:<13} {(t['phase'] or '-'):<13} "
               f"{(t['owner'] or '-'):<12} {t['request'][:60]}")
+        cap = capacity_rows.get(t["id"])
+        if cap is not None and t["state"] in ("deferred", "waiting_user", "blocked"):
+            parts = []
+            if cap.get("quota_group"):
+                parts.append(f"group={cap['quota_group']}")
+            if cap.get("failover_replacements_used") is not None:
+                parts.append(f"failover={cap['failover_replacements_used']}"
+                             f"/{cap.get('failover_count_bound')}")
+            if cap.get("reset_evidence"):
+                parts.append(f"reset={cap['reset_evidence'][:60]}")
+            elif cap.get("exhaustion_observations"):
+                resets = [o.get("reset_ts") for o in cap["exhaustion_observations"]]
+                if any(r for r in resets):
+                    parts.append("reset-ts-recorded")
+                else:
+                    parts.append("no reset evidence (recovery transition or human resolution required)")
+            if cap.get("human_resolutions"):
+                latest = cap["human_resolutions"][-1]
+                parts.append(f"human-resolution by {latest.get('actor')}")
+            if parts:
+                print(f"{'':<14} └ capacity: {'; '.join(parts)}")
+    if summary["quarantined_groups"]:
+        print("\ncapacity quarantine:")
+        for group, detail in sorted(summary["quarantined_groups"].items()):
+            print(f"  {group}: {detail[:110]}")
+    if summary["counted_reservations"]:
+        print("\nactive/ambiguous shared-quota reservations blocking admission:")
+        for r in summary["reservations"][:10]:
+            print(f"  {r['id'][:20]:<21} attempt={r['attempt_id'][:20]:<21} "
+                  f"{r['integration']}/{r['quota_group']} {r['window']} "
+                  f"status={r['status']} age={int(r.get('age_seconds') or 0)}s")
+        print("  resolution: time alone never frees these; use a recorded human resolution "
+              "(release-zero-usage / supersede-consumption / dismiss-inconsistent)")
     return 0
 
 
@@ -302,7 +347,12 @@ def _task_action(args, verb):
                 taskstore.approve_plan(db, args.id)
                 print(f"{args.id}: plan revision approved")
         elif verb == "abandon":
-            taskstore.abandon(db, args.id, reason=args.reason)
+            with taskstore.write_transaction(db):
+                taskstore.abandon(db, args.id, reason=args.reason)
+                # open failover chain links become visibly abandoned; abandonment
+                # never releases active or ambiguous reservations and never
+                # refunds the bounded failover count
+                execmod.abandon_open_failover_lineage(db, args.id)
             print(f"{args.id}: abandoned; ownership released")
         elif verb == "answer":
             taskstore.answer(db, args.id, args.text)

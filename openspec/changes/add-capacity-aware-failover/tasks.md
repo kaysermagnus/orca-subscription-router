@@ -20,11 +20,11 @@
 
 ## 4. Capacity failure classification and failover
 
-- [ ] 4.1 Add distinct capacity-exhausted/missing-evidence attempt outcomes and prevent capacity exhaustion from incrementing correction or failure-signature counters. Test correction-count invariance.
-- [ ] 4.2 Quarantine high-confidence exhausted shared groups. With reset evidence, require reset passage plus a post-reset authoritative probe; without reset evidence, require a probe-observed recovery transition or recorded human resolution. Test lagging positive probes cannot lift early, same-group family exclusion and no override by stale positive cache.
-- [ ] 4.3 Implement bounded failover for read-only research/review only when termination is unambiguous, no valid artifact exists, action evidence shows no externally visible mutation and the coordinator checkout fingerprint is unchanged. Test new attempt IDs, family independence preservation, exhausted-group exclusion, lost-receipt ambiguity and lineage/count persistence across resume.
-- [ ] 4.4 Guard mutable implementation failover behind authoritative zero-effect action plus checkout evidence; otherwise use checkpointed handoff or human review. Test edited-checkout exhaustion never silently duplicating a writer.
-- [ ] 4.5 Surface capacity-deferred tasks and active/stale reservation blocks in status/next-action with model, family, group, reset evidence, estimate, alternatives, recorded human-resolution identity/evidence and explicit per-phase opt-in. Test opt-in never becoming standing authorization and task abandonment not releasing active or ambiguous reservations.
+- [x] 4.1 Add distinct capacity-exhausted/missing-evidence attempt outcomes and prevent capacity exhaustion from incrementing correction or failure-signature counters. Test correction-count invariance.
+- [x] 4.2 Quarantine high-confidence exhausted shared groups. With reset evidence, require reset passage plus a post-reset authoritative probe; without reset evidence, require a probe-observed recovery transition or recorded human resolution. Test lagging positive probes cannot lift early, same-group family exclusion and no override by stale positive cache.
+- [x] 4.3 Implement bounded failover for read-only research/review only when termination is unambiguous, no valid artifact exists, action evidence shows no externally visible mutation and the coordinator checkout fingerprint is unchanged. Test new attempt IDs, family independence preservation, exhausted-group exclusion, lost-receipt ambiguity and lineage/count persistence across resume.
+- [x] 4.4 Guard mutable implementation failover behind authoritative zero-effect action plus checkout evidence; otherwise use checkpointed handoff or human review. Test edited-checkout exhaustion never silently duplicating a writer.
+- [x] 4.5 Surface capacity-deferred tasks and active/stale reservation blocks in status/next-action with model, family, group, reset evidence, estimate, alternatives, recorded human-resolution identity/evidence and explicit per-phase opt-in. Test opt-in never becoming standing authorization and task abandonment not releasing active or ambiguous reservations.
 
 ## 5. Usage accounting
 

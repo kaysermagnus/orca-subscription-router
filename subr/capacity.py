@@ -11,6 +11,7 @@ import math
 import re
 import sqlite3
 import time
+import uuid
 
 from . import contexts, providers
 from .taskstore import write_transaction
@@ -491,6 +492,230 @@ def record_admission(db, record):
 
 
 
+# --- exhaustion quarantine -------------------------------------------------------
+
+# A probe reports functional exhaustion at or below this remaining fraction:
+# demand-smoothing means real exhaustion may round slightly above zero, but
+# corroboration evidence errs on the strict side because false corroboration
+# is what makes premature lifting possible at all.
+PROBE_EXHAUSTION_EPSILON = 1e-3
+
+QUARANTINE_KINDS = ("exhaustion", "recovery", "lift", "human-resolution")
+
+
+def _insert_observation(db, integration, quota_group, window, kind, observed_ts,
+                        reset_ts, evidence, created_ts=None):
+    db.execute("""INSERT INTO quota_observations
+        (id, integration, quota_group, window, kind, observed_ts, reset_ts,
+         evidence, created_ts)
+        VALUES (?,?,?,?,?,?,?,?,?)""",
+        ("obs-" + uuid.uuid4().hex[:20], integration, quota_group, window, kind,
+         observed_ts, reset_ts, _canonical_json(evidence),
+         observed_ts if created_ts is None else created_ts))
+
+
+def record_exhaustion_observation(db, integration, quota_group, windows, evidence,
+                                  reset_ts=None, now=None):
+    """Record durable high-confidence exhaustion for one shared group.
+
+    ``windows`` is the set of affected window names (typically the attempt's
+    reservation windows). Re-recording the same attempt's exhaustion is a
+    no-op so restart-safe close paths stay idempotent.
+    """
+    now = time.time() if now is None else now
+    if not _nonempty_str(integration) or not _nonempty_str(quota_group):
+        raise CapacityValidationError(["exhaustion observation requires integration and quota group"])
+    if isinstance(windows, str) or not windows:
+        raise CapacityValidationError(["exhaustion observation requires affected windows"])
+    if not isinstance(evidence, dict) or not evidence:
+        raise CapacityValidationError(["exhaustion observation requires supporting evidence"])
+    if isinstance(reset_ts, dict):
+        reset_map = dict(reset_ts)
+    else:
+        if reset_ts is not None and (not _finite_number(reset_ts) or reset_ts <= 0):
+            raise CapacityValidationError(["exhaustion reset_ts must be a positive finite number"])
+        reset_map = {w: reset_ts for w in windows}
+    for value in reset_map.values():
+        if value is not None and (not _finite_number(value) or value <= 0):
+            raise CapacityValidationError(["exhaustion reset_ts must be a positive finite number"])
+
+    def work():
+        written = []
+        for window in sorted(set(windows)):
+            if not _nonempty_str(window):
+                raise CapacityValidationError(["exhaustion observation window names must be non-empty"])
+            attempt = evidence.get("attempt_id")
+            if attempt:
+                existing = db.execute("""SELECT id FROM quota_observations
+                    WHERE integration=? AND quota_group=? AND window=? AND kind='exhaustion'
+                    AND json_extract(evidence, '$.attempt_id')=?""",
+                    (integration, quota_group, window, attempt)).fetchone()
+                if existing is not None:
+                    continue
+            window_reset = reset_map.get(window)
+            merged = dict(evidence)
+            if window_reset is not None:
+                merged["reset_ts"] = window_reset
+            _insert_observation(db, integration, quota_group, window, "exhaustion",
+                                now, window_reset, merged)
+            written.append(window)
+        return written
+
+    return _write_transaction(db, work)
+
+
+def _latest_observations(db, integration, quota_group):
+    rows = db.execute("""SELECT * FROM quota_observations
+        WHERE integration=? AND quota_group=? ORDER BY observed_ts, created_ts""",
+        (integration, quota_group)).fetchall()
+    by_window = {}
+    for row in rows:
+        by_window.setdefault(row["window"], []).append(row)
+    return by_window
+
+
+def evaluate_quarantine(db, integration, quota_group, windows, probe_ts, now=None):
+    """Evaluate shared-group exhaustion quarantine against fresh probe evidence.
+
+    Returns ``None`` when the group is clear. Otherwise returns blocker
+    evidence naming the group, the affected windows, reset evidence and the
+    next safe action. Lifting rules, per the spec:
+
+    - with reset evidence: excluded until reset has passed AND the current
+      probe is post-reset AND shows capacity;
+    - without reset evidence: excluded until a probe-observed recovery
+      transition (post-exhaustion probe corroboration of exhaustion followed
+      by probe-observed capacity) or a recorded human resolution;
+    - all lifting evidence must post-date the exhaustion observation.
+    """
+    now = time.time() if now is None else now
+    observations = _latest_observations(db, integration, quota_group)
+    if not observations:
+        return None
+    blocked = []
+    cleared = []
+
+    def analyze(window, rows):
+        latest_exhaustion = None
+        lift_ts = None
+        human_ts = None
+        corroboration_ts = None
+        recovery_ts = None
+        for row in rows:
+            kind = row["kind"]
+            if kind == "exhaustion":
+                evidence = {}
+                try:
+                    evidence = json.loads(row["evidence"] or "{}")
+                except (TypeError, json.JSONDecodeError):
+                    evidence = {}
+                if evidence.get("probe_corroboration"):
+                    if latest_exhaustion is not None and row["observed_ts"] > latest_exhaustion["observed_ts"]:
+                        corroboration_ts = row["observed_ts"]
+                else:
+                    latest_exhaustion = row
+                    corroboration_ts = None
+            elif kind == "human-resolution":
+                human_ts = row["observed_ts"]
+            elif kind == "lift":
+                lift_ts = row["observed_ts"]
+            elif kind == "recovery":
+                recovery_ts = row["observed_ts"]
+        return {
+            "exhaustion": latest_exhaustion,
+            "corroboration_ts": corroboration_ts,
+            "human_ts": human_ts,
+            "lift_ts": lift_ts,
+            "recovery_ts": recovery_ts,
+        }
+
+    writes = []
+    for window, rows in sorted(observations.items()):
+        state = analyze(window, rows)
+        exhaustion = state["exhaustion"]
+        if exhaustion is None:
+            continue
+        obs_ts = exhaustion["observed_ts"]
+        # anything already lifted or human-resolved after the exhaustion stays clear
+        if state["lift_ts"] and state["lift_ts"] > obs_ts:
+            continue
+        if state["human_ts"] and state["human_ts"] > obs_ts:
+            continue
+        if state["recovery_ts"] and state["recovery_ts"] > obs_ts:
+            continue
+        window_evidence = (windows or {}).get(window) or {}
+        remaining = window_evidence.get("remaining_fraction")
+        probe_shows_capacity = (_finite_number(remaining)
+                                and remaining > PROBE_EXHAUSTION_EPSILON
+                                and _finite_number(probe_ts) and probe_ts > obs_ts)
+        try:
+            exhaustion_evidence = json.loads(exhaustion["evidence"] or "{}")
+        except (TypeError, json.JSONDecodeError):
+            exhaustion_evidence = {}
+        reset_ts = exhaustion["reset_ts"] or exhaustion_evidence.get("reset_ts")
+        if _finite_number(reset_ts) and reset_ts > 0:
+            # reset-evidence path: reset passage plus a post-reset capacity probe
+            if now > reset_ts and _finite_number(probe_ts) and probe_ts > reset_ts and probe_shows_capacity:
+                writes.append((window, "lift", now, None, {
+                    "reason": "reset passed and a post-reset authoritative probe shows capacity",
+                    "exhaustion_observed_ts": obs_ts, "reset_ts": reset_ts, "probe_ts": probe_ts,
+                }))
+                cleared.append(window)
+                continue
+            blocked.append({
+                "window": window, "reset_ts": reset_ts, "exhaustion_observed_ts": obs_ts,
+                "detail": ("reset has not passed" if now <= reset_ts else
+                           "waiting for a post-reset authoritative probe showing capacity"),
+            })
+            continue
+        # no reset evidence: probe-observed recovery transition required
+        if (probe_shows_capacity and state["corroboration_ts"]
+                and state["corroboration_ts"] > obs_ts
+                and probe_ts > state["corroboration_ts"]):
+            writes.append((window, "recovery", now, None, {
+                "reason": "probe-observed recovery transition: exhaustion corroborated "
+                          "by probe, later probe shows capacity",
+                "exhaustion_observed_ts": obs_ts,
+                "corroboration_ts": state["corroboration_ts"], "probe_ts": probe_ts,
+            }))
+            cleared.append(window)
+            continue
+        if (not probe_shows_capacity and _finite_number(remaining)
+                and remaining <= PROBE_EXHAUSTION_EPSILON
+                and _finite_number(probe_ts) and probe_ts > obs_ts):
+            # a post-exhaustion probe still seeing depletion corroborates the
+            # exhaustion; once corroborated, later capacity can complete the transition
+            already = state["corroboration_ts"] is not None
+            if not already:
+                writes.append((window, "exhaustion", probe_ts, None, {
+                    "probe_corroboration": True, "exhaustion_observed_ts": obs_ts,
+                    "probe_ts": probe_ts, "remaining_fraction": remaining,
+                }))
+        blocked.append({
+            "window": window, "reset_ts": None, "exhaustion_observed_ts": obs_ts,
+            "detail": ("probe-observed recovery transition required; a single "
+                       "positive probe cannot lift quarantine"),
+        })
+
+    if writes or blocked:
+        def work():
+            for window, kind, ts, reset_ts, evidence in writes:
+                _insert_observation(db, integration, quota_group, window, kind, ts,
+                                    reset_ts, evidence, created_ts=now)
+        if writes:
+            _write_transaction(db, work)
+    if cleared and not blocked:
+        return None
+    if not blocked:
+        return None
+    return {
+        "quota_group": quota_group,
+        "windows": blocked,
+        "detail": ("shared quota group quarantined by high-confidence exhaustion evidence: "
+                   + "; ".join(f"{b['window']}: {b['detail']}" for b in blocked)),
+    }
+
+
 # --- serialized admission and reservation reconciliation -------------------------
 
 COUNTED_RESERVATION_STATUSES = ("active", "reconciled")
@@ -598,6 +823,7 @@ def supersede_reconciled_by_probe(db, integration, quota_group, windows, probe_t
 
 def _evaluate_headroom(db, integration, quota_group, windows, probe_ts, now):
     _supersede_reconciled_by_probe(db, integration, quota_group, windows, probe_ts, now)
+    quarantine = evaluate_quarantine(db, integration, quota_group, windows, probe_ts, now)
     rows = db.execute("""SELECT * FROM capacity_reservations
         WHERE integration=? AND quota_group=? AND status IN ('active','reconciled')""",
         (integration, quota_group)).fetchall()
@@ -624,9 +850,12 @@ def _evaluate_headroom(db, integration, quota_group, windows, probe_ts, now):
             "reset_ts": evidence.get("reset_ts"),
             "reservations": reservation_ids,
         }
+    if quarantine is not None:
+        blockers.append(quarantine["detail"])
     return {
         "windows": by_window,
         "blockers": blockers,
+        "quarantine": quarantine,
         "counted_reservations": [dict(row) for row in rows],
     }
 

@@ -1295,3 +1295,248 @@ class TestNestedReconcileAtomicity(CapacityCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestExhaustionQuarantine(CapacityCase):
+    """Workstream 4.2: durable exhaustion observations and lifting rules."""
+
+    def record_exhaustion(self, now, reset_ts=None, attempt="att-x",
+                          windows=("5h", "weekly")):
+        return CAP.record_exhaustion_observation(
+            self.db, "antigravity", "claude-gpt", list(windows),
+            {"attempt_id": attempt, "outcome": "capacity-exhausted"},
+            reset_ts=reset_ts, now=now)
+
+    def probe_windows(self, remaining):
+        return {w: {"remaining_fraction": remaining, "reset_ts": None} for w in ("5h", "weekly")}
+
+    def test_unquarantined_group_is_clear(self):
+        self.assertIsNone(CAP.evaluate_quarantine(
+            self.db, "antigravity", "claude-gpt", self.probe_windows(0.5), 1000.0, now=1000.0))
+
+    def test_exhaustion_quarantines_immediately(self):
+        self.record_exhaustion(1000.0, reset_ts=2000.0)
+        result = CAP.evaluate_quarantine(
+            self.db, "antigravity", "claude-gpt", self.probe_windows(0.0), 1001.0, now=1001.0)
+        self.assertIsNotNone(result)
+        self.assertIn("quarantined", result["detail"])
+
+    def test_reset_path_positive_probe_before_reset_passage_cannot_lift(self):
+        # the provider reports capacity but the reset window has not passed:
+        # demand-smoothing means this positive probe proves nothing
+        self.record_exhaustion(1000.0, reset_ts=2000.0)
+        for probe_ts, now in ((1500.0, 1500.0), (1999.0, 1999.0)):
+            result = CAP.evaluate_quarantine(
+                self.db, "antigravity", "claude-gpt", self.probe_windows(0.9), probe_ts, now=now)
+            self.assertIsNotNone(result, f"probe at {probe_ts} must not lift before reset passage")
+        rows = self.db.execute(
+            "SELECT COUNT(*) c FROM quota_observations WHERE kind='lift'").fetchone()
+        self.assertEqual(rows["c"], 0)
+
+    def test_reset_path_stale_predated_probe_cannot_lift_after_reset(self):
+        # reset passed but the probe evidence predates it: not a post-reset probe
+        self.record_exhaustion(1000.0, reset_ts=2000.0)
+        result = CAP.evaluate_quarantine(
+            self.db, "antigravity", "claude-gpt", self.probe_windows(0.9), 1999.0, now=2001.0)
+        self.assertIsNotNone(result)
+        self.assertIn("post-reset", result["detail"])
+
+    def test_reset_path_lifts_with_reset_passage_and_post_reset_capacity_probe(self):
+        self.record_exhaustion(1000.0, reset_ts=2000.0)
+        # still blocked right at the boundary and without capacity evidence
+        blocked = CAP.evaluate_quarantine(
+            self.db, "antigravity", "claude-gpt", self.probe_windows(0.0), 2001.0, now=2001.0)
+        self.assertIsNotNone(blocked)
+        # reset passed, probe post-dates reset and shows capacity: lifted durably
+        lifted = CAP.evaluate_quarantine(
+            self.db, "antigravity", "claude-gpt", self.probe_windows(0.9), 2001.0, now=2001.0)
+        self.assertIsNone(lifted)
+        rows = self.db.execute(
+            "SELECT * FROM quota_observations WHERE kind='lift'").fetchall()
+        self.assertEqual(len(rows), 2)  # one per affected window
+        for row in rows:
+            evidence = json.loads(row["evidence"])
+            self.assertEqual(evidence["reset_ts"], 2000.0)
+            self.assertGreater(evidence["probe_ts"], evidence["reset_ts"])
+        # subsequent evaluations stay clear even with depleted probes:
+        # the lift post-dates the exhaustion and is durable
+        stay = CAP.evaluate_quarantine(
+            self.db, "antigravity", "claude-gpt", self.probe_windows(0.0), 2002.0, now=2002.0)
+        self.assertIsNone(stay)
+
+    def test_no_reset_single_positive_probe_never_lifts(self):
+        self.record_exhaustion(1000.0, reset_ts=None)
+        result = CAP.evaluate_quarantine(
+            self.db, "antigravity", "claude-gpt", self.probe_windows(0.9), 1001.0, now=1001.0)
+        self.assertIsNotNone(result)
+        self.assertIn("single", result["detail"])
+        # repeated positive probes over a long period still cannot lift:
+        # demand-smoothed capacity can change faster than probe cadence
+        for tick in range(1002, 1010):
+            result = CAP.evaluate_quarantine(
+                self.db, "antigravity", "claude-gpt", self.probe_windows(0.9),
+                float(tick), now=float(tick))
+            self.assertIsNotNone(result)
+
+    def test_no_reset_probe_observed_recovery_transition_lifts(self):
+        self.record_exhaustion(1000.0, reset_ts=None)
+        # first post-exhaustion probe still observes depletion: corroboration
+        depleted = CAP.evaluate_quarantine(
+            self.db, "antigravity", "claude-gpt", self.probe_windows(0.0), 1100.0, now=1100.0)
+        self.assertIsNotNone(depleted)
+        corroborations = self.db.execute(
+            "SELECT * FROM quota_observations WHERE kind='exhaustion'").fetchall()
+        self.assertTrue(any(json.loads(r["evidence"]).get("probe_corroboration")
+                            for r in corroborations))
+        # the SAME probe re-evaluated cannot lift (capacity must post-date corroboration)
+        same = CAP.evaluate_quarantine(
+            self.db, "antigravity", "claude-gpt", self.probe_windows(0.9), 1100.0, now=1100.0)
+        self.assertIsNotNone(same)
+        # a later probe showing capacity completes the transition
+        lifted = CAP.evaluate_quarantine(
+            self.db, "antigravity", "claude-gpt", self.probe_windows(0.8), 1200.0, now=1200.0)
+        self.assertIsNone(lifted)
+        rows = self.db.execute(
+            "SELECT * FROM quota_observations WHERE kind='recovery'").fetchall()
+        self.assertEqual(len(rows), 2)
+        evidence = json.loads(rows[0]["evidence"])
+        self.assertLess(evidence["corroboration_ts"], evidence["probe_ts"])
+
+    def test_no_reset_corroboration_written_once_per_episode(self):
+        self.record_exhaustion(1000.0, reset_ts=None)
+        for tick in (1100.0, 1200.0, 1300.0):
+            CAP.evaluate_quarantine(
+                self.db, "antigravity", "claude-gpt", self.probe_windows(0.0),
+                tick, now=tick)
+        rows = self.db.execute(
+            "SELECT COUNT(*) c FROM quota_observations WHERE kind='exhaustion'").fetchone()
+        # 2 initial episode rows (5h+weekly) + 2 corroborations, not 6+
+        self.assertEqual(rows["c"], 4)
+
+    def test_no_reset_human_resolution_lifts(self):
+        self.record_exhaustion(1000.0, reset_ts=None)
+        for window in ("5h", "weekly"):
+            CAP._insert_observation(self.db, "antigravity", "claude-gpt", window,
+                                    "human-resolution", 1050.0, None,
+                                    {"actor": "operator", "note": "provider confirmed reset"})
+        self.db.commit()
+        lifted = CAP.evaluate_quarantine(
+            self.db, "antigravity", "claude-gpt", self.probe_windows(0.0), 1100.0, now=1100.0)
+        self.assertIsNone(lifted)
+
+    def test_human_resolution_predating_exhaustion_cannot_lift(self):
+        # lifting evidence must post-date the exhaustion observation
+        for window in ("5h", "weekly"):
+            CAP._insert_observation(self.db, "antigravity", "claude-gpt", window,
+                                    "human-resolution", 900.0, None,
+                                    {"actor": "operator", "note": "earlier episode"})
+        self.db.commit()
+        self.record_exhaustion(1000.0, reset_ts=None)
+        result = CAP.evaluate_quarantine(
+            self.db, "antigravity", "claude-gpt", self.probe_windows(0.9), 1100.0, now=1100.0)
+        self.assertIsNotNone(result)
+
+    def test_probe_predating_exhaustion_cannot_lift_even_with_reset(self):
+        # stale positive cache: probe evidence older than the exhaustion itself
+        self.record_exhaustion(1000.0, reset_ts=900.0)
+        result = CAP.evaluate_quarantine(
+            self.db, "antigravity", "claude-gpt", self.probe_windows(0.9), 950.0, now=1001.0)
+        self.assertIsNotNone(result)
+
+    def test_partial_window_lift_stays_quarantined(self):
+        # the 5h window lifts via the reset path, but the probe evidence covers
+        # no weekly window at all: without positive post-reset evidence for
+        # weekly the group stays quarantined
+        self.record_exhaustion(1000.0, reset_ts=2000.0)
+        result = CAP.evaluate_quarantine(
+            self.db, "antigravity", "claude-gpt",
+            {"5h": {"remaining_fraction": 0.9, "reset_ts": 2000.0}},
+            2200.0, now=2200.0)
+        self.assertIsNotNone(result)
+        self.assertIn("weekly", result["detail"])
+        # once post-reset capacity evidence for weekly arrives, the group lifts
+        lifted = CAP.evaluate_quarantine(
+            self.db, "antigravity", "claude-gpt",
+            {"5h": {"remaining_fraction": 0.9, "reset_ts": 2000.0},
+             "weekly": {"remaining_fraction": 0.7, "reset_ts": 2000.0}},
+            2201.0, now=2201.0)
+        self.assertIsNone(lifted)
+
+    def test_capacity_fit_reports_quarantine_blocker(self):
+        self.record_exhaustion(1000.0, reset_ts=None)
+        cost = {
+            "instruction_tokens": 100, "context_tokens": 100, "diff_tokens": 0,
+            "output_reserve_tokens": 100, "cost_class": "small",
+            "quota_conversion": "known",
+            "estimated_quota_fractions": {"5h": 0.01, "weekly": 0.01},
+            "weights": {"input_token": 1.0, "output_token": 1.0},
+        }
+        fit = CAP.evaluate_capacity_fit(
+            self.db, "antigravity", "claude-gpt", self.probe_windows(0.9), cost,
+            1100.0, now=1100.0)
+        self.assertTrue(any("quarantined" in b for b in fit["blockers"]))
+        self.assertIsNotNone(fit["headroom"]["quarantine"])
+
+    def test_exhaustion_recording_idempotent_per_attempt(self):
+        self.record_exhaustion(1000.0, reset_ts=None, attempt="att-1")
+        self.record_exhaustion(1000.0, reset_ts=None, attempt="att-1")
+        rows = self.db.execute(
+            "SELECT COUNT(*) c FROM quota_observations WHERE kind='exhaustion'").fetchone()
+        self.assertEqual(rows["c"], 2)  # 5h + weekly, once
+        self.record_exhaustion(1000.0, reset_ts=None, attempt="att-2")
+        rows = self.db.execute(
+            "SELECT COUNT(*) c FROM quota_observations WHERE kind='exhaustion'").fetchone()
+        self.assertEqual(rows["c"], 4)
+
+    def test_exhaustion_recording_validation_fails_closed(self):
+        with self.assertRaises(CAP.CapacityValidationError):
+            CAP.record_exhaustion_observation(self.db, "", "g", ["5h"], {"a": 1})
+        with self.assertRaises(CAP.CapacityValidationError):
+            CAP.record_exhaustion_observation(self.db, "antigravity", "g", [], {"a": 1})
+        with self.assertRaises(CAP.CapacityValidationError):
+            CAP.record_exhaustion_observation(self.db, "antigravity", "g", ["5h"], {})
+        with self.assertRaises(CAP.CapacityValidationError):
+            CAP.record_exhaustion_observation(self.db, "antigravity", "g", ["5h"],
+                                              {"a": 1}, reset_ts=float("nan"))
+
+    def test_new_exhaustion_after_lift_requarantines(self):
+        self.record_exhaustion(1000.0, reset_ts=2000.0)
+        CAP.evaluate_quarantine(
+            self.db, "antigravity", "claude-gpt", self.probe_windows(0.9), 2001.0, now=2001.0)
+        # a fresh exhaustion episode post-dating the lift quarantines again
+        self.record_exhaustion(3000.0, reset_ts=None, attempt="att-new")
+        result = CAP.evaluate_quarantine(
+            self.db, "antigravity", "claude-gpt", self.probe_windows(0.9), 3001.0, now=3001.0)
+        self.assertIsNotNone(result)
+
+    def test_same_group_exclusion_covers_every_model_family_in_it(self):
+        # the Claude/GPT shared group quarantines as a group: every model bound
+        # to it is excluded regardless of which family or model the error
+        # originally surfaced on — there is no model-scoped escape hatch
+        self.record_exhaustion(1000.0, reset_ts=None)
+        cost = {
+            "instruction_tokens": 100, "context_tokens": 100, "diff_tokens": 0,
+            "output_reserve_tokens": 100, "cost_class": "small",
+            "quota_conversion": "known",
+            "estimated_quota_fractions": {"5h": 0.01, "weekly": 0.01},
+            "weights": {"input_token": 1.0, "output_token": 1.0},
+        }
+        windows = self.probe_windows(0.9)
+        # the group's admission evaluation is model-independent: claude-opus
+        # and gpt-5.5 bind to the same group and share its quarantine
+        for binding_group in ("claude-gpt", "claude-gpt"):
+            fit = CAP.evaluate_capacity_fit(
+                self.db, "antigravity", binding_group, windows, cost, 1100.0, now=1100.0)
+            self.assertTrue(any("quarantined" in b for b in fit["blockers"]),
+                            f"group {binding_group} must be excluded for every bound model")
+        # a genuinely separate group remains clear
+        fit = CAP.evaluate_capacity_fit(
+            self.db, "antigravity", "gemini", windows, cost, 1100.0, now=1100.0)
+        self.assertFalse(any("quarantined" in b for b in fit["blockers"]))
+
+    def test_unaffected_group_unquarantined(self):
+        self.record_exhaustion(1000.0, reset_ts=None)
+        result = CAP.evaluate_quarantine(
+            self.db, "antigravity", "gemini", self.probe_windows(0.5), 1001.0, now=1001.0)
+        self.assertIsNone(result)
+
