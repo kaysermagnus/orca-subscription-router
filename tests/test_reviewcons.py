@@ -65,6 +65,17 @@ class TestPathClassification(unittest.TestCase):
             self.assertEqual(reviewcons.classify_path(path), "production", path)
 
 
+class TestDotfileClassification(unittest.TestCase):
+    def test_dotfiles_with_test_doc_prefixes_stay_production(self):
+        for path in (".test_config.py", ".tests/run.sh", ".docs/deploy.py",
+                     ".github/workflows/ci.yml"):
+            self.assertEqual(reviewcons.classify_path(path), "production", path)
+
+    def test_unparseable_sentinels_classify_production(self):
+        evil = "(unparseable:diff --git a/subr/test_runner/deploy prod.py b/subr/test_run)"
+        self.assertEqual(reviewcons.classify_path(evil), "production")
+
+
 class TestSplitDiffSections(unittest.TestCase):
     def test_tracked_and_untracked(self):
         diff = ("diff --git a/subr/x.py b/subr/x.py\nindex 1..2 100644\n"
@@ -336,12 +347,22 @@ class TestParserRound4(unittest.TestCase):
         self.assertEqual(list(reviewcons.split_diff_sections(diff)), ["my logo.png"])
 
     def test_binary_new_and_deleted_shapes(self):
-        added = ("diff --git a/new.bin b/new.bin\nnew file mode 100644\nindex 0..1\n"
-                 "Binary files /dev/null and b/new.bin differ\n")
-        self.assertEqual(list(reviewcons.split_diff_sections(added)), ["new.bin"])
-        deleted = ("diff --git a/old.bin b/old.bin\ndeleted file mode 100644\nindex 1..0\n"
-                   "Binary files a/old.bin and /dev/null differ\n")
-        self.assertEqual(list(reviewcons.split_diff_sections(deleted)), ["old.bin"])
+        # spaced names: header_re cannot resolve these, so the marker-line
+        # parse is the only possible key source — the test discriminates
+        added = ("diff --git a/my new.bin b/my new.bin\nnew file mode 100644\nindex 0..1\n"
+                 "Binary files /dev/null and b/my new.bin differ\n")
+        self.assertEqual(list(reviewcons.split_diff_sections(added)), ["my new.bin"])
+        deleted = ("diff --git a/my old.bin b/my old.bin\ndeleted file mode 100644\nindex 1..0\n"
+                   "Binary files a/my old.bin and /dev/null differ\n")
+        self.assertEqual(list(reviewcons.split_diff_sections(deleted)), ["my old.bin"])
+
+    def test_binary_deleted_cquoted_strips_prefix(self):
+        # git C-quotes the whole token ('"a/P"') — the prefix must not leak
+        diff = ('diff --git "a/my \\"old\\".bin" "b/my \\"old\\".bin"\n'
+                'deleted file mode 100644\nindex 1..0\n'
+                'Binary files "a/my \\"old\\".bin" and /dev/null differ\n')
+        keys = list(reviewcons.split_diff_sections(diff))
+        self.assertEqual(keys, ['my "old".bin'], keys)
 
     def test_quote_wrapped_untracked_name_survives(self):
         # checkout_diff emits raw unquoted paths — a name literally wrapped in

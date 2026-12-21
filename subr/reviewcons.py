@@ -217,15 +217,23 @@ def split_diff_sections(diff_text):
             payload = textline[len("Binary files "):-len(" differ")]
             sep = " and b/"
             if payload.startswith("/dev/null" + sep):
+                # added binary, unquoted: the separator already consumed the
+                # b/ prefix, so the rest of the line IS the post-image path.
+                # quoted added binaries never reach here — '"b/P"' does not
+                # match the unquoted separator, and header_re keys them first
                 post = payload[len("/dev/null" + sep):]
                 if post:
-                    return _unquote_git_path(post) if post.startswith('"') else post
+                    return post
                 continue
             if payload.endswith(" and /dev/null"):
+                # deleted binary: same quote-aware stripping on the pre-image;
+                # require the a/ marker (inside or outside quotes) so foreign
+                # shapes cannot fabricate keys
                 pre = payload[:-len(" and /dev/null")]
-                pre = pre[len("a/"):] if pre.startswith("a/") else pre
-                if pre:
-                    return _unquote_git_path(pre) if pre.startswith('"') else pre
+                if pre.startswith('"') or pre.startswith("a/"):
+                    stripped = _strip_prefix(pre)
+                    if stripped and stripped != pre:
+                        return stripped
                 continue
             # modified: payload = 'a/' + P + sep + P — solve len(P) exactly
             remainder = len(payload) - 2 - len(sep)
@@ -331,6 +339,10 @@ def classify_path(path):
     a document as production costs scope, misclassifying production as tests
     would skip required review — the fail-safe direction is production."""
     if not isinstance(path, str) or not path:
+        return "production"
+    if path.startswith("(unparseable:"):
+        # sentinel keys are truncated header lines, not paths — classifying
+        # their content can land in tests/docs and silently unscope production
         return "production"
     # strip only navigation './' prefixes — never bare leading dots, which are
     # part of dotfile NAMES (.github/... must not become github/...)
@@ -650,15 +662,16 @@ def normalize_manifest_path(path):
     """
     if not isinstance(path, str):
         return ""
-    text = path.replace("\\", "/")
+    # checkout-relative comparison never carries leading slashes — strip them
+    # BEFORE normpath, because POSIX treats '/..' as '/' and normalizing first
+    # would silently swallow leading-slash traversal ('/../x' -> '/x' -> 'x')
+    text = path.replace("\\", "/").lstrip("/")
+    if not text:
+        return ""
     # posixpath.normpath collapses '//', '/./' and resolves '..' segments
     # lexically; leading './' prefixes disappear. Dotfiles survive because the
     # dot is part of the segment name, not a navigation segment.
     normalized = posixpath.normpath(text)
-    # checkout-relative comparison never carries leading slashes; POSIX
-    # preserves exactly-two leading slashes as implementation-defined, which
-    # must not smuggle an absolute-looking spelling past the intersection
-    normalized = normalized.lstrip("/")
     # parent-escaping spellings and whitespace-only results cannot name a
     # checkout file — treating them as bound would claim a verification target
     # that does not exist, so they normalize to unbound
@@ -900,7 +913,8 @@ def coverage_record_for_close(artifact, attempt_evidence, decision_scope, now,
         },
         "chain": sorted(carried),
         "blocking_findings": [
-            {"summary": str(f.get("summary"))[:300], "path": f.get("path"),
+            {"summary": str(f["summary"])[:300] if isinstance(f.get("summary"), str) else "",
+             "path": f.get("path"),
              "blocking": True,
              **({"severity": f["severity"]} if isinstance(f.get("severity"), str) else {})}
             for f in blocking
