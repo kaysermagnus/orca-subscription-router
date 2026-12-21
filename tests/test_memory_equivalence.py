@@ -13,8 +13,16 @@ What "exactly" means here, and why the proof is shaped this way:
   premise empirically at every assembly of a full task lifecycle rather than
   asserting the conclusion.
 - briefs carry no run-specific content (no attempt ids, task ids or tmp
-  paths — verified empirically while building this module), so byte
-  comparison across independent harness runs is exact, not canonicalized.
+  paths — verified empirically while building this module) on the assembly
+  path this fixture exercises, so byte comparison across independent harness
+  runs is exact, not canonicalized. Scope boundary, stated honestly: the
+  fixture drives a medium-level lifecycle — metered frontier admission,
+  correction/diagnose loops and the review diff-overflow re-assembly path
+  (which embeds a run-specific diff reference path in the brief,
+  subr/execute.py) never fire. The structural half of the proof — the
+  single-channel analysis — is machinery-level and role-independent; the
+  fixture spot-verifies the load-bearing premise at the four roles the
+  medium matrix actually dispatches.
 - recall metadata in attempt evidence is coordinator-side observability the
   spec REQUIRES ("Selected lesson IDs, omissions, retrieval source and token
   estimates SHALL be recorded") — additive evidence keys are not behavior.
@@ -40,19 +48,24 @@ from subr import taskstore as TS
 from tests.test_execute import ExecCase, supervised_resume
 
 TASK_TEXT = "implement zqequiv probe feature for lifecycle"
-DRIVE_PHASES = ("research", "plan", "implement", "validate", "review", "correct")
+# the real worker-dispatched phases; 'checks' is coordinator-internal and never
+# rests, and no phase named 'validate' exists — an earlier draft listed one and
+# the loop silently never matched it, which is exactly why this list is asserted
+# against reality by the completion premise below
+DRIVE_PHASES = ("research", "plan", "implement", "review", "correct")
 
 
 def drive_lifecycle(h):
     """Drive a medium task to completion through the real phase machinery,
     capturing (brief_text, evidence_keys) per assembled role. Returns
     (task_id, captures, final_state)."""
-    captures = {}
+    captures = []
     real = contexts.assemble_brief
 
     def spy(task, role, evidence=None, **kw):
         out = real(task, role, evidence, **kw)
-        captures[role] = {"brief": out["text"], "keys": sorted((evidence or {}).keys())}
+        captures.append({"role": role, "brief": out["text"],
+                         "keys": sorted((evidence or {}).keys())})
         return out
 
     with patch.object(contexts, "assemble_brief", spy):
@@ -62,9 +75,11 @@ def drive_lifecycle(h):
         guard = 0
         while task["state"] not in ("complete", "abandoned", "blocked", "deferred") and guard < 30:
             if task["state"] == "waiting_user":
-                EX.approve(h.db, task, actor="test")
-                task = TS.get_task(h.db, tid)
-                continue
+                raise AssertionError(
+                    "driver premise broken: the medium fixture reached an approval gate "
+                    f"({task['next_action']}) — capacity or level drifted; approve through "
+                    "TS.approve_plan/TS.approve_capacity deliberately rather than letting "
+                    "the driver paper over it")
             phase = task["phase"]
             if phase not in DRIVE_PHASES:
                 break
@@ -91,8 +106,14 @@ class TestMemoryInertEquivalence(unittest.TestCase):
         self._harnesses = []
 
     def tearDown(self):
-        for h in self._harnesses:
+        # LIFO, always: nested harnesses layer env overrides and monkeypatches,
+        # and undoing them in setup order corrupts the chain — FIFO leaves
+        # SUBR_HOME pointing at a stale tmpdir and write_sandbox_available
+        # permanently mocked for every later test in the process (verified
+        # empirically: frontier review round 1, finding 0)
+        for h in reversed(self._harnesses):
             h.tearDown()
+        self._harnesses.clear()
 
     def harness(self):
         h = ExecCase(methodName="run")
@@ -116,44 +137,66 @@ class TestMemoryInertEquivalence(unittest.TestCase):
             tid, captures, final = drive_lifecycle(h)
         return h, tid, captures, final
 
+    @staticmethod
+    def roles(captures):
+        return [c["role"] for c in captures]
+
     def test_inert_memory_matches_broken_memory_at_every_phase(self):
+        # the strongest isolation shape: run A's memory is empty (nothing to
+        # say) while run B's memory is POPULATED but unreachable (nothing
+        # sayable) — both must produce the pre-memory surface exactly
         hA, tidA, capA, finalA = self.drive()
-        hB, tidB, capB, finalB = self.drive(break_recall=True)
+        hB, tidB, capB, finalB = self.drive(break_recall=True, seed_lesson=True)
         self.assertEqual(finalA, "complete", f"driver premise: empty-memory run completes ({finalA})")
         self.assertEqual(finalB, "complete",
                          "a broken memory layer never blocks execution — the degradation IS the report")
-        self.assertEqual(sorted(capA), sorted(capB),
-                         "both runs assemble the same phase sequence")
-        self.assertEqual(sorted(capA), ["implement", "plan", "research", "review"],
-                         "driver premise: the fixture exercises the full medium-level matrix")
-        for role in sorted(capA):
-            self.assertEqual(capA[role]["keys"], capB[role]["keys"],
-                             f"{role}: memory state never changes the evidence-key shape")
-            self.assertNotIn("history", capA[role]["keys"],
-                             f"{role}: the load-bearing premise — memory's only brief channel "
+        self.assertEqual(self.roles(capA), ["research", "plan", "implement", "review"],
+                         "driver premise: the fixture exercises the full medium-level matrix in order")
+        self.assertEqual(self.roles(capA), self.roles(capB),
+                         "memory state never changes the dispatch sequence itself")
+        self.assertEqual(len(capA), len(capB))
+        for i, (a, b) in enumerate(zip(capA, capB)):
+            role = a["role"]
+            self.assertEqual(a["keys"], b["keys"],
+                             f"{role}#{i}: memory state never changes the evidence-key shape")
+            self.assertNotIn("history", a["keys"],
+                             f"{role}#{i}: the load-bearing premise — memory's only brief channel "
                              "stays closed when memory has nothing to say")
-            self.assertEqual(capA[role]["brief"], capB[role]["brief"],
-                             f"{role}: byte-identical worker-facing brief across memory states")
+            self.assertNotIn("history", b["keys"],
+                             f"{role}#{i}: even a POPULATED memory cannot reach the brief "
+                             "when the recall layer is down")
+            self.assertEqual(a["brief"], b["brief"],
+                             f"{role}#{i}: byte-identical worker-facing brief across memory states")
 
     def test_inert_memory_records_honest_empty_recall_observability(self):
         # the additive evidence distinction: recall RAN and reported empty —
-        # the test above never passes because memory simply never executed
+        # the test above never passes because memory simply never executed.
+        # per-dispatch completeness: every worker dispatch records recall
+        # metadata, none silently drops it, none degrades in the healthy run
         h, tid, captures, final = self.drive()
+        self.assertEqual(final, "complete", "driver premise")
         metas = [m for m in recall_meta_rows(h.db, tid) if m is not None]
-        self.assertTrue(metas, "recall metadata is recorded at dispatch — non-vacuity premise")
+        self.assertEqual(len(metas), len(captures),
+                         f"every one of the {len(captures)} worker dispatches records recall "
+                         "metadata — a silently dropped record is exactly the dishonesty "
+                         "the spec's recording requirement exists to catch")
         for meta in metas:
+            self.assertEqual(meta["source"], "fts5",
+                             "healthy empty recall reports its real source, never error")
             self.assertEqual(meta["recall_selected_ids"], [])
             self.assertEqual(meta["token_estimate"], 0)
             self.assertFalse(meta["brief_section_included"],
                              "nothing was delivered to the brief — recorded as nothing delivered")
-        self.assertTrue(any("empty rather than padded" in (m.get("detail") or "") for m in metas),
-                        "empty recall is recorded as empty, per the spec's no-padding scenario")
+            self.assertIn("empty rather than padded", meta.get("detail") or "",
+                          "every empty recall is recorded as empty, per the no-padding scenario")
 
     def test_broken_memory_records_degradation_without_blocking(self):
         h, tid, captures, final = self.drive(break_recall=True)
         self.assertEqual(final, "complete")
         metas = [m for m in recall_meta_rows(h.db, tid) if m is not None]
-        self.assertTrue(metas, "the degradation is evidence, recorded rather than absent")
+        self.assertEqual(len(metas), len(captures),
+                         "every dispatch records the degradation — a missing record would "
+                         "hide the outage exactly where it happened")
         self.assertTrue(all(m["source"] == "error" for m in metas),
                         "a raising memory layer degrades to source=error at every dispatch")
         self.assertTrue(all("recall degraded" in (m.get("detail") or "") for m in metas))
@@ -167,18 +210,24 @@ class TestMemoryInertEquivalence(unittest.TestCase):
         # nothing. the lesson shares the task text's distinctive content terms.
         hC, tidC, capC, finalC = self.drive(seed_lesson=True)
         hA, tidA, capA, finalA = self.drive()
-        differing = [role for role in sorted(capC)
-                     if capC[role]["brief"] != capA.get(role, {}).get("brief")]
+        self.assertEqual(self.roles(capC), self.roles(capA),
+                         "control premise: both runs drive the identical dispatch sequence")
+        differing, history_roles = [], []
+        for i, (c, a) in enumerate(zip(capC, capA)):
+            if c["brief"] != a["brief"]:
+                differing.append(c["role"])
+            if "history" in c["keys"]:
+                history_roles.append(c["role"])
         self.assertTrue(differing,
                         "control premise: a matching memory lesson visibly changes at least one "
                         "phase brief — the byte comparisons discriminate memory presence")
-        history_keys = [role for role in sorted(capC) if "history" in capC[role]["keys"]]
-        self.assertEqual(sorted(differing), sorted(history_keys),
+        self.assertEqual(sorted(differing), sorted(history_roles),
                          "every byte difference is exactly the history channel — nothing else "
                          "in the pipeline can see memory at all")
-        for role in history_keys:
-            self.assertIn("zqequiv probe feature lifecycle verified lesson", capC[role]["brief"],
-                          f"{role}: the delivered content is the lesson, through the brief")
+        for i, c in enumerate(capC):
+            if "history" in c["keys"]:
+                self.assertIn("zqequiv probe feature lifecycle verified lesson", c["brief"],
+                              f"{c['role']}#{i}: the delivered content is the lesson, through the brief")
 
 
 if __name__ == "__main__":

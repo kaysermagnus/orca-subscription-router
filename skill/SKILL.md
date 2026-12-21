@@ -95,22 +95,25 @@ subr memory sweep               # clean up expired transient artifacts
 subr memory rebuild-index       # repair the derived FTS5 index from canonical rows
 subr memory associate-workspace <workspace> --note "<rationale>"
 subr memory associate-clone <path>          # bind a separate clone to this repo identity
-subr memory exclude-secret      # per-case false-positive scan exclusion
+subr memory exclude-secret <pattern-class> <content-file> --note "<rationale>"
+                                # per-case false-positive exclusion — the note is
+                                # required: the review decision is the record
 ```
 
 ### Scopes and isolation
 
-`task < repository < workspace < global` — recall defaults to the narrowest
-applicable scopes, and on conflict the narrower scope controls within its
-boundary. Repository identity follows the shared git common directory, so
+`task < repository < workspace < global` — recall ranks narrower scopes
+first when relevance ties, since specificity is relevance. Repository identity follows the shared git common directory, so
 worktrees of one repository share tasks and lessons automatically; separate
 clones bind to the same identity only through `memory associate-clone`.
 Workspace scope is shared only across repositories explicitly bound with
 `memory associate-workspace` — cross-workspace isolation is structural:
 foreign, unscoped or withdrawn rows cannot recall even if an index returns
 them, because every candidate is re-verified against the canonical row.
-Workspace/global promotion is never automatic — consolidation proposes, the
-user decides, and every decision is recorded with timestamp and rationale.
+Workspace/global promotion is never automatic — consolidation promotes
+verified task-scoped lessons to repository scope only; anything wider is a
+manual `memory propose` followed by an explicit `memory decide`, and every
+decision is recorded with timestamp and rationale.
 
 ### Retention
 
@@ -133,8 +136,9 @@ enforced at runtime no matter what the flag says — non-local hosts,
 userinfo/query/fragment in the URL, or non-local declared providers refuse
 activation. `subr memory hindsight status` verifies boundary, attestation
 and reachability; `subr memory hindsight publish` reconciles the mirror.
-Publication is idempotent (same lesson ID), follows completion only, and
-withdrawal cleanup covers every bank a copy reached. A healthy service
+Publication is idempotent (same lesson ID) and runs after task completion
+and after memory-mutating commands — never during planning or preview, which
+never retain or publish. Withdrawal cleanup covers every bank a copy reached. A healthy service
 augments recall (source `fts5+hindsight`); an outage degrades to the local
 chain with the degradation recorded — execution never notices.
 
@@ -175,6 +179,9 @@ chain with the degradation recorded — execution never notices.
 
 ## Current limitations (v1)
 
+- The memory spec's scope-conflict scenario is only partially implemented:
+  recall ranking prefers narrower scopes on relevance ties, but conflicting
+  cross-scope lessons are not detected and the brief does not note conflicts.
 - Cross-worktree resume does not yet verify replication of uncommitted changes;
   resume in the same checkout.
 - Read-only enforcement currently depends on macOS `/usr/bin/sandbox-exec`;
