@@ -366,6 +366,24 @@ def _task_action(args, verb):
             cons = memmod.consolidate_best_effort(db, args.id, actor="coordinator")
             if cons.get("error"):
                 print(f"memory consolidation: {cons['detail']}", file=sys.stderr)
+            # consolidation can promote verified task lessons to repository
+            # scope — the mirror follows the local commit here exactly as at
+            # completion, best-effort and never blocking the abandon
+            try:
+                ab_cfg = store.load_config()
+            except (OSError, ValueError, KeyError):
+                ab_cfg = None
+            if ab_cfg is not None:
+                try:
+                    ab_adapter = hsmod.HindsightAdapter.from_config(ab_cfg)
+                except (OSError, ValueError, KeyError):
+                    ab_adapter = None
+                if ab_adapter is not None:
+                    rep = hsmod.reconcile_best_effort(db, ab_adapter)
+                    if rep.get("failed") or rep.get("skipped"):
+                        detail = rep.get("detail") or (f"{len(rep['failed'])} publication(s) failed — "
+                                                       "retry with 'subr memory hindsight publish'")
+                        print(f"hindsight mirror: {detail}", file=sys.stderr)
         elif verb == "answer":
             taskstore.answer(db, args.id, args.text)
             print(f"{args.id}: answer recorded; resume to continue")
@@ -715,7 +733,15 @@ def cmd_memory(args):
             return 0
         if args.memory_cmd == "hindsight":
             if args.hindsight_cmd == "status":
-                report = hsmod.verification_report(store.load_config())
+                try:
+                    status_cfg = store.load_config()
+                except (OSError, ValueError, KeyError) as exc:
+                    # unreadable config must never traceback a memory command —
+                    # the report shape handles a failed declaration honestly
+                    report = {"ok": False, "checks": [{"name": "configured", "ok": False,
+                                                       "detail": f"config unreadable: {exc}"}]}
+                else:
+                    report = hsmod.verification_report(status_cfg)
                 if args.json:
                     print(json.dumps(report, indent=1, sort_keys=True))
                     return 0 if report["ok"] else 1
@@ -735,7 +761,7 @@ def cmd_memory(args):
                 else:
                     line = _memory_reconcile_line(report)
                     print(line or "hindsight: mirror already in sync — nothing owed")
-                return 1 if report["failed"] else 0
+                return 1 if (report["failed"] or report.get("skipped")) else 0
         if args.memory_cmd == "rebuild-index":
             outcome = memmod.rebuild_recall_index(db)
             print(outcome["detail"])

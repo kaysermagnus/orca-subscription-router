@@ -1529,8 +1529,15 @@ def reconcile(db, task, artifact, pol, now=None):
         adapter = hsmod.adapter_from_policy(pol)
         if adapter is not None:
             # publication mirror follows the local commit, never precedes or
-            # blocks it — retries reconcile the same lesson ids idempotently
-            hsmod.reconcile_best_effort(db, adapter)
+            # blocks it — retries reconcile the same lesson ids idempotently.
+            # the report is never silently absorbed: mirror trouble surfaces
+            # exactly like consolidation trouble does, as one stderr line
+            rep = hsmod.reconcile_best_effort(db, adapter)
+            if rep.get("failed") or rep.get("skipped"):
+                detail = rep.get("detail") or (
+                    f"{len(rep['failed'])} publication(s) failed — retry with "
+                    "'subr memory hindsight publish'")
+                print(f"hindsight mirror: {detail}", file=sys.stderr)
         if cons.get("error"):
             print(f"memory consolidation: {cons['detail']}", file=sys.stderr)
         return outcome

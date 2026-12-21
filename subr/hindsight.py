@@ -19,10 +19,13 @@ declaration is the operator's attestation; enabling without it is refused.
 """
 
 import hashlib
+import http.client
 import ipaddress
 import json
+import math
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 from .taskstore import write_transaction
@@ -32,7 +35,7 @@ from .taskstore import write_transaction
 # validated — is refused at the boundary. "none" disables extraction entirely,
 # which is trivially local
 LOCAL_LLM_PROVIDERS = frozenset({"ollama", "lmstudio", "llamacpp", "none"})
-LOCAL_EMBEDDING_PROVIDERS = frozenset({"local", "none"})
+LOCAL_EMBEDDING_PROVIDERS = frozenset({"local", "onnx", "none"})
 
 DEFAULT_TIMEOUT_SECONDS = 5
 MAX_TIMEOUT_SECONDS = 30
@@ -61,19 +64,28 @@ class HindsightError(Exception):
 # --- configuration and the data boundary --------------------------------------
 
 
-def load_hindsight_config(cfg):
-    """The adapter configuration from orchestration.hindsight, or None when
-    absent or disabled. Presence is not enablement: validate_config decides
-    whether the declaration may activate."""
-    hcfg = (cfg or {}).get("orchestration", {}).get("hindsight")
-    if not isinstance(hcfg, dict) or not hcfg.get("enabled"):
-        return None
+def _normalize_hindsight_config(hcfg):
+    """One normalization for every activation path — config-file and policy
+    both feed through here, so the two can never diverge on defaults or
+    coercion. Presence is not enablement: validate_config decides whether the
+    normalized declaration may activate."""
     return {
         "base_url": str(hcfg.get("base_url") or "http://127.0.0.1:8888").rstrip("/"),
         "timeout_seconds": hcfg.get("timeout_seconds", DEFAULT_TIMEOUT_SECONDS),
         "llm_provider": str(hcfg.get("llm_provider") or "").strip().lower(),
         "embeddings_provider": str(hcfg.get("embeddings_provider") or "local").strip().lower(),
     }
+
+
+def load_hindsight_config(cfg):
+    """The adapter configuration from orchestration.hindsight, or None when
+    absent or disabled. Enablement is strict: config json carries real
+    booleans, and a truthy string like 'false' must never activate a data
+    boundary by accident."""
+    hcfg = (cfg or {}).get("orchestration", {}).get("hindsight")
+    if not isinstance(hcfg, dict) or hcfg.get("enabled") is not True:
+        return None
+    return _normalize_hindsight_config(hcfg)
 
 
 def _host_is_local(host):
@@ -104,14 +116,31 @@ def validate_config(hcfg):
     operator enabled, because the boundary is the spec, not the preference."""
     problems = []
     url = hcfg.get("base_url") or ""
-    if not url.startswith(("http://", "https://")):
-        problems.append(f"base_url {url!r} must be http(s)")
+    try:
+        parts = urllib.parse.urlsplit(url)
+    except ValueError:
+        parts = None
+    if parts is None or parts.scheme not in ("http", "https"):
+        problems.append(f"base_url {url!r} must be a parseable http(s) URL")
     else:
-        rest = url.split("://", 1)[1]
-        host = rest.split("/")[0].split(":")[0].strip("[]")
-        if not _host_is_local(host):
+        # authority anatomy is boundary anatomy: userinfo like
+        # 'http://localhost:x@8.8.8.8' parses host as the part after '@' — an
+        # operator typo or a crafted config must never become an egress path
+        # to a public endpoint wearing a loopback costume. urlsplit is the
+        # only honest parse; string splitting guesses wrong on exactly the
+        # adversarial shapes that matter here
+        if parts.username is not None or parts.password is not None:
+            problems.append("base_url must not carry userinfo — the authority component is "
+                            "the boundary, and userinfo exists exactly to disguise it")
+        if parts.query or parts.fragment:
+            problems.append("base_url must be a bare service root — no query or fragment")
+        try:
+            parts.port  # urlsplit raises ValueError here for malformed ports, not at parse time
+        except ValueError:
+            problems.append(f"base_url {url!r} carries a malformed port")
+        if not _host_is_local(parts.hostname):
             problems.append(
-                f"base_url host {host!r} is not loopback or private network space — "
+                f"base_url host {parts.hostname!r} is not loopback or private network space — "
                 "the spec requires a local service; memory content never transits a public network")
     if hcfg.get("llm_provider") not in LOCAL_LLM_PROVIDERS:
         problems.append(
@@ -124,8 +153,11 @@ def validate_config(hcfg):
             f"embeddings_provider {hcfg.get('embeddings_provider')!r} is not local — "
             "embeddings run inside the operator's infrastructure or not at all")
     timeout = hcfg.get("timeout_seconds")
-    if not isinstance(timeout, (int, float)) or not 1 <= timeout <= MAX_TIMEOUT_SECONDS:
-        problems.append(f"timeout_seconds must be a number in 1..{MAX_TIMEOUT_SECONDS} — calls are bounded")
+    if (isinstance(timeout, bool) or not isinstance(timeout, (int, float))
+            or not math.isfinite(timeout) or not 1 <= timeout <= MAX_TIMEOUT_SECONDS):
+        # bool is int in python — True would silently become a one-second
+        # timeout without the explicit rejection
+        problems.append(f"timeout_seconds must be a finite number in 1..{MAX_TIMEOUT_SECONDS} — calls are bounded")
     return problems
 
 
@@ -153,6 +185,23 @@ def bank_for_scope(scope, scope_key):
 # --- the bounded HTTP client seam ----------------------------------------------
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Redirects are never legitimate for this API: the validated boundary is
+    exactly one host, and a 30x answer either means a misconfigured service or
+    an attempt to move memory content somewhere the boundary never validated.
+    Refusing the redirect turns it into an ordinary HTTPError — degradation,
+    never diversion."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _bounded_opener():
+    # ProxyHandler({}) severs the environment: http_proxy-style variables must
+    # never carry memory content off the validated host through a middlebox.
+    return urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
+
+
 class HindsightClient:
     """Stdlib-only HTTP client for the service. Every call is time-bounded and
     every failure is a HindsightError — the caller's degradation decision is
@@ -162,6 +211,7 @@ class HindsightClient:
     def __init__(self, base_url, timeout_seconds=DEFAULT_TIMEOUT_SECONDS):
         self.base_url = base_url.rstrip("/")
         self.timeout = timeout_seconds
+        self._opener = _bounded_opener()
 
     def _request(self, method, path, payload=None):
         url = f"{self.base_url}{path}"
@@ -170,7 +220,7 @@ class HindsightClient:
         if body is not None:
             req.add_header("Content-Type", "application/json")
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+            with self._opener.open(req, timeout=self.timeout) as resp:
                 raw = resp.read()
         except urllib.error.HTTPError as exc:
             raise HindsightError("http", f"{method} {path}: status {exc.code}",
@@ -179,10 +229,19 @@ class HindsightClient:
             reason = str(getattr(exc, "reason", exc))
             kind = "timeout" if "timed out" in reason.lower() else "connection"
             raise HindsightError(kind, f"{method} {path}: {reason}") from exc
+        except http.client.HTTPException as exc:
+            # truncated bodies (IncompleteRead) and malformed status lines do
+            # not inherit from OSError or URLError — without this catch they
+            # escaped the degradation boundary as raw tracebacks, crashing
+            # recall instead of falling back to the local chain
+            raise HindsightError("connection", f"{method} {path}: malformed or truncated "
+                                 f"HTTP response: {exc}") from exc
         except TimeoutError as exc:
             raise HindsightError("timeout", f"{method} {path}: timed out") from exc
         except OSError as exc:
             raise HindsightError("connection", f"{method} {path}: {exc}") from exc
+        except ValueError as exc:
+            raise HindsightError("invalid", f"{method} {path}: {exc}") from exc
         try:
             return json.loads(raw.decode("utf-8")) if raw.strip() else {}
         except (ValueError, UnicodeDecodeError) as exc:
@@ -214,7 +273,13 @@ class HindsightClient:
         """Multi-strategy recall. Returns the results list; shape-validated
         here so downstream never parses wire anatomy."""
         out = self._request("POST", f"/v1/default/banks/{bank}/memories/recall",
-                            {"query": query, "max_tokens": max_tokens})
+                            {"query": query, "max_tokens": max_tokens,
+                             # observations are service-synthesized consolidations
+                             # across documents — they carry no single-document
+                             # linkage, so they can never resolve to a canonical
+                             # lesson. asking for them would burn retrieval budget
+                             # on structurally unresolvable noise
+                             "types": ["world", "experience"]})
         if not isinstance(out, dict) or not isinstance(out.get("results"), list):
             raise HindsightError("invalid", f"recall from {bank}: response missing results list")
         return out["results"]
@@ -224,7 +289,8 @@ class HindsightClient:
         — the withdrawal-cleanup primitive. A missing document is success for
         idempotency purposes at the reconcile layer, which treats deletion
         errors as retryable and absence as done."""
-        return self._request("DELETE", f"/v1/default/banks/{bank}/documents/{document_id}")
+        quoted = urllib.parse.quote(str(document_id), safe="")
+        return self._request("DELETE", f"/v1/default/banks/{bank}/documents/{quoted}")
 
 
 # --- the adapter: config + client + per-process health cache -------------------
@@ -283,11 +349,21 @@ def verification_report(cfg, client=None):
         report["checks"].append({"name": name, "ok": bool(ok), "detail": detail})
         return ok
 
-    hcfg = load_hindsight_config(cfg)
-    if hcfg is None:
-        check("configured", False, "orchestration.hindsight is absent or disabled — nothing to verify")
+    # inspection never depends on enablement: the operator writes the
+    # declaration, verifies boundary and reachability HERE, and only then
+    # flips enabled — a report that required the flag first would make
+    # enabling a blind act, which is backwards. 'enabled' is its own check so
+    # the report says exactly what stands between the declaration and duty
+    raw = (cfg or {}).get("orchestration", {}).get("hindsight")
+    if not isinstance(raw, dict):
+        check("configured", False, "orchestration.hindsight is absent — nothing to verify")
         return report
     check("configured", True, "adapter declaration present")
+    check("enabled", raw.get("enabled") is True,
+          "enabled is true — the adapter may activate" if raw.get("enabled") is True else
+          "enabled is not true — boundary checks below verify what enabling would mean; "
+          "the adapter stays inactive until the flag flips")
+    hcfg = _normalize_hindsight_config(raw)
     problems = validate_config(hcfg)
     boundary_ok = check("data-boundary", not problems,
                         "; ".join(problems) if problems else
@@ -319,14 +395,9 @@ def adapter_from_policy(pol, client=None):
     fail-closed gate: an invalid declaration never activates no matter what
     it asserts, because the data boundary is the spec, not the preference."""
     hcfg = (pol or {}).get("hindsight")
-    if not isinstance(hcfg, dict) or not hcfg.get("enabled"):
+    if not isinstance(hcfg, dict) or hcfg.get("enabled") is not True:
         return None
-    normalized = {
-        "base_url": str(hcfg.get("base_url") or "http://127.0.0.1:8888").rstrip("/"),
-        "timeout_seconds": hcfg.get("timeout_seconds", DEFAULT_TIMEOUT_SECONDS),
-        "llm_provider": str(hcfg.get("llm_provider") or "").strip().lower(),
-        "embeddings_provider": str(hcfg.get("embeddings_provider") or "local").strip().lower(),
-    }
+    normalized = _normalize_hindsight_config(hcfg)
     if validate_config(normalized):
         return None
     return HindsightAdapter(normalized, client=client)
@@ -384,6 +455,12 @@ def recall_candidates(adapter, applicable, query_text):
                 # would degrade every recall until the first publication
                 continue
             return None, exc
+        if not isinstance(results, list):
+            # defense in depth: the client seam shape-validates already, but a
+            # substituted or future client must never let a bare string iterate
+            # into character-entries and masquerade as a wire violation downstream
+            return None, HindsightError(
+                "invalid", f"recall from {bank}: results payload is not a list")
         for position, entry in enumerate(results):
             if not isinstance(entry, dict):
                 return None, HindsightError(
@@ -450,14 +527,21 @@ def _delete_document_tolerant(client, bank, document_id):
 
 def _reached_banks(db, lesson):
     """Every bank the lesson could occupy, derived from canonical history:
-    the publication row's bank is where the adapter actually wrote; promotion
-    target keys carry where approved hops reached. The union is the honest
-    cleanup set — best-effort deletion anywhere else would be guesswork."""
+    the publication row's bank is where the adapter actually wrote; the
+    lesson's own canonical scope is where a publish would have targeted even
+    when the bookkeeping row is absent (the crash window between a successful
+    retain and the upsert commit is narrow but real, and withdrawal must
+    never orphan a copy because bookkeeping was lost); promotion target keys
+    carry where approved hops reached. The union is the honest cleanup set —
+    best-effort deletion anywhere else would be guesswork, and deletion is
+    idempotent, so a bank never written costs one harmless 404."""
     banks = set()
     pub = db.execute("SELECT bank FROM remote_publications WHERE lesson_id=?",
                      (lesson["id"],)).fetchone()
     if pub is not None:
         banks.add(pub["bank"])
+    if lesson["scope"] in DURABLE_SCOPES and lesson["scope_key"]:
+        banks.add(bank_for_scope(lesson["scope"], lesson["scope_key"]))
     hops = db.execute(
         """SELECT DISTINCT to_scope, target_key FROM promotions
             WHERE lesson_id=? AND status='approved' AND target_key IS NOT NULL""",
@@ -501,21 +585,43 @@ def reconcile_publications(db, adapter, now=None):
                     and str(les["evidence_ref"]).strip() and les["scope"] in DURABLE_SCOPES)
         pub = pubs.get(les["id"])
         if les["status"] == "withdrawn":
-            if pub is not None and pub["state"] != "withdrawn":
+            # cleanup owes every bank the lesson could ever have reached — even
+            # with no bookkeeping row at all: the crash window between a
+            # successful retain and the upsert commit is narrow but real, and
+            # deletion is idempotent, so deriving the canonical banks costs at
+            # most harmless 404s for copies that never existed
+            if pub is None or pub["state"] != "withdrawn":
+                reached = _reached_banks(db, les)
+                if pub is None and not reached:
+                    # never published, never promoted — withdrawal owes no remote
+                    # work and no bookkeeping row: nothing was ever mirrored
+                    continue
                 errors = []
-                for bank in sorted(_reached_banks(db, les)):
+                for bank in sorted(reached):
                     err = _delete_document_tolerant(client, bank, les["id"])
                     if err:
                         errors.append(f"{bank}: {err}")
+                # with no bookkeeping row the canonical bank stands in for the
+                # record — the row exists so later passes know cleanup completed
+                pub_bank = pub["bank"] if pub is not None else bank_for_scope(
+                    les["scope"], les["scope_key"]) if les["scope"] in DURABLE_SCOPES else "unknown"
+                pub_state = pub["state"] if pub is not None else "failed"
+                pub_version = pub["published_version"] if pub is not None else None
                 if errors:
                     report["failed"].append(les["id"])
-                    _upsert_publication(db, les["id"], pub["bank"], pub["state"],
-                                        pub["published_version"],
-                                        json.dumps({"cleanup_error": "; ".join(errors)}), now)
+                    # merge, never overwrite: cleanup_pending banks recorded by
+                    # earlier re-banking passes are the ONLY derivation of those
+                    # copies — dropping them here would orphan remote content of
+                    # a withdrawn lesson permanently, which is exactly what the
+                    # cleanup contract exists to prevent
+                    detail = dict(_detail_loads(pub))
+                    detail["cleanup_error"] = "; ".join(errors)
+                    _upsert_publication(db, les["id"], pub_bank, pub_state,
+                                        pub_version, json.dumps(detail), now)
                 else:
                     report["cleaned"].append(les["id"])
-                    _upsert_publication(db, les["id"], pub["bank"], "withdrawn",
-                                        pub["published_version"], None, now)
+                    _upsert_publication(db, les["id"], pub_bank, "withdrawn",
+                                        pub_version, None, now)
             continue
         if not eligible:
             # candidates and task-scope lessons are never mirrored — the remote
@@ -567,6 +673,8 @@ def reconcile_publications(db, adapter, now=None):
                 detail["error"] = pub_error
             if remaining:
                 detail["cleanup_pending"] = remaining
+                if les["id"] not in report["failed"]:
+                    report["failed"].append(les["id"])
             _upsert_publication(db, les["id"], expected, pub_state, pub_version,
                                 json.dumps(detail) if detail else None, now)
         elif stale_banks:
@@ -576,6 +684,10 @@ def reconcile_publications(db, adapter, now=None):
                 if err:
                     remaining.append(stale)
             detail = {"cleanup_pending": remaining} if remaining else None
+            if remaining and les["id"] not in report["failed"]:
+                # copies left behind anywhere means the mirror is owed work —
+                # the pass reports failure honestly so publish exits nonzero
+                report["failed"].append(les["id"])
             _upsert_publication(db, les["id"], pub["bank"], pub["state"],
                                 pub["published_version"],
                                 json.dumps(detail) if detail else None, now)

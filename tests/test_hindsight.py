@@ -329,11 +329,16 @@ class TestPublication(HindsightCase):
             evidence_ref=None, actor="test", rationale="test")
         status = self.db.execute("SELECT status FROM lessons WHERE id=?", (cand,)).fetchone()["status"]
         self.assertEqual(status, "candidate", "fixture premise: evidenceless lessons are candidates")
+        task = TS.create_task(self.db, self.repo, "ephemeral probe task")
+        tid = task["id"] if isinstance(task, dict) else task
+        MEM.record_lesson(
+            self.db, "task", tid, "fix", "ephemeral task working note zqpubsix",
+            evidence_ref="attempt:ev-task", actor="test", rationale="test", repo_id=self.repo)
         adapter = self.adapter()
         HS.reconcile_publications(self.db, adapter)
         self.assertEqual(self.fake.writes(), [],
-                         "unverified knowledge never reaches a durable remote index — "
-                         "the mirror matches recall eligibility exactly")
+                         "unverified and ephemeral knowledge never reaches a durable remote "
+                         "index — the mirror matches recall eligibility exactly")
 
     def test_withdrawal_cleans_remote_copies_everywhere_reached(self):
         lid = self.lesson("withdrawal probe zqpubseven")
@@ -390,14 +395,24 @@ class TestPublication(HindsightCase):
 
 class TestRemoteRecall(HindsightCase):
     def test_candidates_resolve_through_the_verification_gate(self):
-        lid = self.lesson("remote recall probe zqrone", evidence="attempt:ev-real")
+        # semantic-only hit: the lesson shares NO significant term with the
+        # query, so the local chain cannot surface it — under the union
+        # architecture this is exactly the value the remote index adds, and it
+        # is what makes this fixture discriminate: if remote resolution broke,
+        # recall would be empty rather than merely reordered
+        lid = self.lesson("opaque vocabulary without overlap", evidence="attempt:ev-real")
         adapter = self.adapter()
         self.fake.recall_results[self.repo_bank()] = [
             {"id": "fact-1", "text": "extracted fact", "document_id": lid}]
         recall = MEM.recall_lessons(self.db, self.repo, "zqrone probe", hindsight=adapter)
-        self.assertEqual(recall["source"], "hindsight")
+        self.assertEqual(recall["source"], "fts5+hindsight")
         self.assertEqual([s["id"] for s in recall["selected"]], [lid],
-                         "the candidate resolved against its canonical row and recalled")
+                         "the remote-only candidate resolved against its canonical row and recalled")
+        # premise pin: the lesson genuinely does not keyword-match — the local
+        # chain alone must come up empty, or this test proves nothing
+        local_only = MEM.recall_lessons(self.db, self.repo, "zqrone probe")
+        self.assertEqual(local_only["selected"], [],
+                         "premise: the fixture hit is invisible to the local chain")
 
     def test_foreign_results_are_excluded_with_evidence(self):
         lid = self.lesson("real lesson zqrtwo")
@@ -447,14 +462,14 @@ class TestRemoteRecall(HindsightCase):
         self.assertIn("degraded", recall)
 
     def test_relevance_position_drives_ranking_order(self):
-        older = self.lesson("older higher-ranked content zqrfive", evidence="attempt:ev-a")
+        # semantic-only hits — no significant term overlap with the query, so
+        # positions are the ONLY relevance input in the merged ranking. the
+        # service ranks the OLDER lesson first while recency opposes that
+        # order: if position were ignored, recency would invert the result
+        older = self.lesson("alpha opaque distinct wording", evidence="attempt:ev-a")
         time.sleep(0.01)  # distinct timestamps — recency must oppose the expected order
-        newer = self.lesson("newer lower-ranked content zqrfive", evidence="attempt:ev-b")
+        newer = self.lesson("beta unrelated disjoint phrasing", evidence="attempt:ev-b")
         adapter = self.adapter()
-        # the service ranks the OLDER lesson first — position is the relevance
-        # signal, and this fixture discriminates only because recency actively
-        # opposes the expected order: if position were ignored, recency would
-        # invert the result and the test would fail
         self.fake.recall_results[self.repo_bank()] = [
             {"id": "f1", "text": "x", "document_id": older},
             {"id": "f2", "text": "y", "document_id": newer}]
@@ -463,15 +478,21 @@ class TestRemoteRecall(HindsightCase):
         self.assertEqual(ids, [older, newer],
                          "the service's rank ordering is the relevance axis — it outranks "
                          "even recency in the spec ordering when positions differ")
+        # premise: neither lesson keyword-matches — the local chain alone is empty
+        self.assertEqual(MEM.recall_lessons(self.db, self.repo, "zqrfive content")["selected"], [],
+                         "premise: the fixture hits are invisible to the local chain")
 
     def test_results_without_document_linkage_never_recall(self):
-        self.lesson("decoy content zqrsix")
         adapter = self.adapter()
         self.fake.recall_results[self.repo_bank()] = [
             {"id": "f1", "text": "no document_id at all"}]
         recall = MEM.recall_lessons(self.db, self.repo, "zqrsix decoy", hindsight=adapter)
         self.assertEqual(recall["selected"], [],
                          "facts without document linkage cannot resolve — empty, never padded")
+        # premise: the remote service really was queried — the empty result is
+        # the linkage rule at work, not an accidentally skipped remote pass
+        self.assertTrue([c for c in self.fake.calls if c[0] == "recall"],
+                        "premise: the remote pass actually ran")
 
     def test_cross_workspace_isolation_through_remote_banks(self):
         # two repos in different workspaces: neither reaches the other's
@@ -545,10 +566,358 @@ class TestRemoteRecall(HindsightCase):
             "http", "recall: status 404", status=404)
         adapter = self.adapter()
         recall = MEM.recall_lessons(self.db, self.repo, "zqeight anything", hindsight=adapter)
-        self.assertEqual(recall["source"], "hindsight",
+        self.assertEqual(recall["source"], "fts5+hindsight",
                          "a never-written bank is empty memory — the service answered, it is up")
         self.assertNotIn("degraded", recall)
         self.assertEqual(recall["selected"], [])
+
+
+# --- round-1 review regression battery ------------------------------------------
+
+
+class TestBoundaryValidationRegression(unittest.TestCase):
+    """F0/F9: the data boundary is only as strong as its URL parse."""
+
+    def _cfg(self, url, **over):
+        cfg = {"base_url": url, "llm_provider": "ollama",
+               "embeddings_provider": "local", "timeout_seconds": 5}
+        cfg.update(over)
+        return cfg
+
+    def test_userinfo_bypass_is_refused(self):
+        # the round-1 high: naive parsing extracted 'localhost' while urllib
+        # connected to 8.8.8.8 — userinfo exists exactly to disguise authority
+        for url in ("http://localhost:pass@8.8.8.8:8888", "http://127.0.0.1:x@evil.com:8888"):
+            problems = HS.validate_config(self._cfg(url))
+            self.assertTrue(any("userinfo" in p for p in problems),
+                            f"{url}: userinfo is refused outright")
+            self.assertTrue(problems, f"{url}: the bypass never validates")
+
+    def test_ipv6_loopback_accepted(self):
+        self.assertEqual(HS.validate_config(self._cfg("http://[::1]:8888")), [],
+                         "bracketed ipv6 loopback is a legitimate local binding")
+        problems = HS.validate_config(self._cfg("http://[2606:4700::1111]:8888"))
+        self.assertTrue(problems, "public ipv6 is still refused")
+
+    def test_query_fragment_and_bad_ports_refused(self):
+        for url in ("http://127.0.0.1:8888?x=1", "http://127.0.0.1:8888#frag"):
+            self.assertTrue(HS.validate_config(self._cfg(url)), url)
+        self.assertTrue(HS.validate_config(self._cfg("http://127.0.0.1:notaport")))
+
+    def test_bool_timeout_rejected(self):
+        # python's bool-is-int: True would silently bind a one-second timeout
+        problems = HS.validate_config(self._cfg("http://127.0.0.1:8888", timeout_seconds=True))
+        self.assertTrue(any("timeout" in p for p in problems))
+
+    def test_enabled_string_false_never_activates(self):
+        cfg = {"orchestration": {"hindsight": {"enabled": "false",
+                                               "base_url": "http://127.0.0.1:8888",
+                                               "llm_provider": "ollama"}}}
+        self.assertIsNone(HS.load_hindsight_config(cfg),
+                          "a truthy string is not enablement — config json carries real booleans")
+
+    def test_verification_report_inspects_disabled_declarations(self):
+        # F4: operators verify boundaries BEFORE flipping enabled — the report
+        # that required the flag first would make enabling a blind act
+        cfg = {"orchestration": {"hindsight": {"enabled": False,
+                                               "base_url": "http://8.8.8.8:9999",
+                                               "llm_provider": "openai", "timeout_seconds": 5}}}
+        report = HS.verification_report(cfg)
+        names = [c["name"] for c in report["checks"]]
+        self.assertIn("enabled", names)
+        self.assertIn("data-boundary", names)
+        boundary = [c for c in report["checks"] if c["name"] == "data-boundary"][0]
+        self.assertFalse(boundary["ok"], "the public-endpoint violation surfaces while disabled")
+        enabled = [c for c in report["checks"] if c["name"] == "enabled"][0]
+        self.assertFalse(enabled["ok"])
+
+
+class TestUnionRecallRegression(HindsightCase):
+    """F2: the local chain always runs — remote augments, never replaces."""
+
+    def test_task_scope_lessons_recall_with_healthy_adapter(self):
+        # the exact round-1 blocker: task lessons are never published by design,
+        # and the replacement architecture made them structurally unrecallable
+        task = TS.create_task(self.db, self.repo, "zqunion harness task")
+        tid = task["id"] if isinstance(task, dict) else task
+        lid = MEM.record_lesson(
+            self.db, "task", tid, "fix", "task scope zqunion knowledge",
+            evidence_ref="attempt:ev-t", actor="t", rationale="t", repo_id=self.repo)
+        adapter = self.adapter()
+        # healthy service, empty banks — the replacement design returned nothing
+        recall = MEM.recall_lessons(self.db, self.repo, "zqunion task scope",
+                                    task_id=tid, hindsight=adapter)
+        self.assertIn(lid, [s["id"] for s in recall["selected"]],
+                      "task-scope recall survives enablement — union architecture")
+        # premise: the service really was healthy and queried — the coverage
+        # comes from the local chain running anyway, not a skipped remote pass
+        self.assertTrue([c for c in self.fake.calls if c[0] == "recall"],
+                        "premise: remote retrieval ran and returned nothing relevant")
+
+    def test_unmirrored_durable_lessons_recall_while_adapated(self):
+        # a lesson recorded before enablement (or during a publication outage)
+        # is absent from every bank — recall must still find it locally
+        lid = self.lesson("unmirrored durable zqunpub knowledge", evidence="attempt:ev-u")
+        adapter = self.adapter()
+        self.assertEqual(self.fake.writes(), [], "premise: nothing was ever published")
+        recall = MEM.recall_lessons(self.db, self.repo, "zqunpub unmirrored", hindsight=adapter)
+        self.assertIn(lid, [s["id"] for s in recall["selected"]],
+                      "publication lag never makes a canonical lesson invisible")
+
+    def test_doubly_found_lesson_recalls_once_with_best_position(self):
+        lid = self.lesson("doubly sourced zqboth knowledge", evidence="attempt:ev-d")
+        adapter = self.adapter()
+        self.fake.recall_results[self.repo_bank()] = [
+            {"id": "f1", "text": "x", "document_id": lid}]
+        recall = MEM.recall_lessons(self.db, self.repo, "zqboth doubly", hindsight=adapter)
+        ids = [s["id"] for s in recall["selected"]]
+        self.assertEqual(ids.count(lid), 1, "one canonical lesson is one recall entry")
+        self.assertEqual(recall["source"], "fts5+hindsight")
+        # premise: the lesson genuinely keyword-matches — it is doubly found
+        local = MEM.recall_lessons(self.db, self.repo, "zqboth doubly")
+        self.assertIn(lid, [s["id"] for s in local["selected"]],
+                      "premise: the fixture lesson is a local hit too")
+
+
+class TestReconcileCleanupRegression(HindsightCase):
+    """F3: withdrawal cleanup covers every bank ever reached, and owed work
+    is never reported as in-sync."""
+
+    def test_withdrawal_error_merge_preserves_cleanup_pending(self):
+        # the exact round-1 orphan path: re-bank with failed old-bank cleanup,
+        # then withdrawal with partial failure — the pending bank must survive
+        lid = self.lesson("orphan probe zqorphan", evidence="attempt:ev-o")
+        adapter = self.adapter()
+        repo_bank = self.repo_bank()
+        # publish to the repo bank FIRST — the old-bank copy must exist for
+        # re-bank cleanup to owe anything
+        HS.reconcile_publications(self.db, adapter)
+        self.assertIn((repo_bank, lid), self.fake.docs, "premise: repo-bank copy exists")
+        MEM.associate_workspace(self.db, self.repo, "wq-orphan", actor="t", rationale="t")
+        ws_row = MEM.resolve_workspace(self.db, self.repo)
+        prop = MEM.propose_promotion(self.db, lid, "workspace", actor="t", rationale="t")
+        MEM.decide_promotion(self.db, prop["promotion_id"], True, actor="t", rationale="t")
+        ws_bank = HS.bank_for_scope("workspace", ws_row["id"])
+        # re-bank pass: publish to ws bank, old-bank delete fails -> cleanup_pending
+        self.fake.fail_delete = HS.HindsightError("connection", "flaky")
+        HS.reconcile_publications(self.db, adapter)
+        pub = self.db.execute("SELECT * FROM remote_publications WHERE lesson_id=?", (lid,)).fetchone()
+        detail = json.loads(pub["detail"] or "{}")
+        self.assertIn(repo_bank, detail.get("cleanup_pending") or [],
+                      "premise: the failed delete is owed as cleanup_pending")
+        # withdraw, then a pass where deletes fail again — pending must survive
+        MEM.withdraw_lesson(self.db, lid, actor="t", rationale="t")
+        HS.reconcile_publications(self.db, adapter)
+        pub = self.db.execute("SELECT * FROM remote_publications WHERE lesson_id=?", (lid,)).fetchone()
+        detail = json.loads(pub["detail"] or "{}")
+        self.assertIn(repo_bank, detail.get("cleanup_pending") or [],
+                      "partial withdrawal failure never orphans a pending bank")
+        self.assertIn("cleanup_error", detail)
+        # recovery: deletes succeed — every copy everywhere is cleaned
+        self.fake.fail_delete = None
+        HS.reconcile_publications(self.db, adapter)
+        remaining = [key for key in self.fake.docs if key[1] == lid]
+        self.assertEqual(remaining, [], "recovery cleans every reached bank")
+
+    def test_stale_cleanup_failure_reports_failed(self):
+        # publish exiting 0 while copies lingered was the silent half of F3
+        lid = self.lesson("stale probe zqstale", evidence="attempt:ev-s")
+        adapter = self.adapter()
+        # publish to the repo bank first so re-bank cleanup owes the old copy
+        HS.reconcile_publications(self.db, adapter)
+        self.assertIn((self.repo_bank(), lid), self.fake.docs, "premise: repo-bank copy exists")
+        MEM.associate_workspace(self.db, self.repo, "wq-stale", actor="t", rationale="t")
+        prop = MEM.propose_promotion(self.db, lid, "workspace", actor="t", rationale="t")
+        MEM.decide_promotion(self.db, prop["promotion_id"], True, actor="t", rationale="t")
+        # publish succeeds, old-bank delete fails persistently
+        self.fake.fail_delete = HS.HindsightError("connection", "down")
+        report = HS.reconcile_publications(self.db, adapter)
+        self.assertIn(lid, report["failed"],
+                      "copies left behind mean the pass failed — never 'in sync'")
+
+    def test_crash_window_withdrawal_covers_canonical_bank(self):
+        # narrow but real: retain succeeded, crash before bookkeeping, withdrawal
+        # before the next pass — cleanup derivation must not need the pub row
+        lid = self.lesson("crash window zqcrash", evidence="attempt:ev-c")
+        repo_bank = self.repo_bank()
+        # simulate: service holds the copy, bookkeeping row absent entirely
+        self.fake.docs[(repo_bank, lid)] = {"content": "x", "metadata": {}}
+        self.assertIsNone(self.db.execute(
+            "SELECT lesson_id FROM remote_publications WHERE lesson_id=?", (lid,)).fetchone(),
+            "premise: no bookkeeping row exists — the crash window shape")
+        MEM.withdraw_lesson(self.db, lid, actor="t", rationale="t")
+        adapter = self.adapter()
+        HS.reconcile_publications(self.db, adapter)
+        self.assertNotIn((repo_bank, lid), self.fake.docs,
+                         "canonical-scope derivation cleans copies bookkeeping never knew")
+
+
+# --- transport: the real client against loopback socket servers ----------------
+
+
+class _OneShotServer:
+    """A threaded one-shot loopback HTTP server for transport tests. These are
+    scratch fixtures on ephemeral ports — the no-live-service invariant covers
+    real Hindsight deployments, not the client's own wire honesty, which can
+    only be tested through real HTTP."""
+
+    def __init__(self, response_bytes, capture=None):
+        import socket
+        import threading
+        self.socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.socket.bind(("127.0.0.1", 0))
+        self.socket.listen(1)
+        self.port = self.socket.getsockname()[1]
+        self._response = response_bytes
+        self._capture = capture if capture is not None else {}
+        self._thread = threading.Thread(target=self._serve, daemon=True)
+
+    def _serve(self):
+        try:
+            conn, _ = self.socket.accept()
+            conn.settimeout(2)
+            data = b""
+            try:
+                while b"\r\n\r\n" not in data:
+                    chunk = conn.recv(4096)
+                    if not chunk:
+                        break
+                    data += chunk
+            except OSError:
+                pass
+            # read any body bytes already announced
+            headers, _, rest = data.partition(b"\r\n\r\n")
+            length = 0
+            for line in headers.split(b"\r\n"):
+                if line.lower().startswith(b"content-length:"):
+                    length = int(line.split(b":", 1)[1].strip())
+            body = rest
+            while len(body) < length:
+                try:
+                    chunk = conn.recv(4096)
+                except OSError:
+                    break
+                if not chunk:
+                    break
+                body += chunk
+            self._capture["request"] = headers
+            self._capture["body"] = body
+            conn.sendall(self._response)
+            conn.close()
+        except OSError:
+            pass
+        finally:
+            self.socket.close()
+
+    def __enter__(self):
+        self._thread.start()
+        return self
+
+    def __exit__(self, *exc):
+        self._thread.join(timeout=3)
+        return False
+
+
+def _http_response(status, body=b"", extra_headers=b""):
+    reason = {200: b"OK", 302: b"Found", 404: b"Not Found", 500: b"Server Error"}[status]
+    return (b"HTTP/1.1 " + str(status).encode() + b" " + reason + b"\r\n"
+            b"Content-Type: application/json\r\n"
+            + extra_headers
+            + b"Content-Length: " + str(len(body)).encode() + b"\r\n\r\n" + body)
+
+
+class TestClientTransport(unittest.TestCase):
+    """The real HindsightClient over real loopback HTTP: wire shapes, error
+    normalization, redirect/proxy refusal. F7 regression battery."""
+
+    def _client(self, server):
+        return HS.HindsightClient(f"http://127.0.0.1:{server.port}", timeout_seconds=5)
+
+    def test_health_roundtrip(self):
+        capture = {}
+        with _OneShotServer(_http_response(200, b'{"status":"healthy"}'), capture) as srv:
+            out = self._client(srv).health()
+        self.assertEqual(out["status"], "healthy")
+        self.assertIn(b"GET /health/ready", capture["request"])
+
+    def test_retain_wire_shape(self):
+        capture = {}
+        body = b'{"success": true, "bank_id": "b", "items_count": 1, "async": false}'
+        with _OneShotServer(_http_response(200, body), capture) as srv:
+            out = self._client(srv).retain("subr-repo-x", "lesson content", "les-1",
+                                           metadata={"kind": "fix"}, timestamp="2026-01-01T00:00:00Z")
+        self.assertTrue(out["success"])
+        payload = json.loads(capture["body"].decode())
+        self.assertEqual(payload["async"], False, "synchronous retain is the idempotency contract")
+        item = payload["items"][0]
+        self.assertEqual(item["document_id"], "les-1")
+        self.assertEqual(item["content"], "lesson content")
+        self.assertIn(b"/v1/default/banks/subr-repo-x/memories", capture["request"])
+
+    def test_recall_wire_shape_carries_types_filter(self):
+        capture = {}
+        body = b'{"results": []}'
+        with _OneShotServer(_http_response(200, body), capture) as srv:
+            self._client(srv).recall("subr-repo-x", "the query")
+        payload = json.loads(capture["body"].decode())
+        # F6 regression: observations carry no document linkage — asking for
+        # them burns retrieval budget on structurally unresolvable noise
+        self.assertEqual(payload.get("types"), ["world", "experience"],
+                         "only document-linked fact types are ever useful candidates")
+        self.assertEqual(payload["query"], "the query")
+
+    def test_delete_escapes_document_id(self):
+        capture = {}
+        with _OneShotServer(_http_response(200, b"{}"), capture) as srv:
+            self._client(srv).delete_document("subr-repo-x", "les odd/id")
+        self.assertIn(b"DELETE /v1/default/banks/subr-repo-x/documents/les%20odd%2Fid",
+                      capture["request"], "path interpolation never lets an id escape its segment")
+
+    def test_truncated_response_normalizes_to_hindsight_error(self):
+        # announces a long body then closes — IncompleteRead, the exact F1 escape
+        body = b'{"partial": true}'
+        raw = (b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+               b"Content-Length: 5000\r\n\r\n" + body)
+        with _OneShotServer(raw) as srv:
+            with self.assertRaises(HS.HindsightError) as ctx:
+                self._client(srv).health()
+        self.assertEqual(ctx.exception.kind, "connection",
+                         "a truncated body degrades — it never escapes as a raw exception")
+
+    def test_redirect_is_never_followed(self):
+        raw = _http_response(302, b"", extra_headers=b"Location: http://8.8.8.8/evil\r\n")
+        with _OneShotServer(raw) as srv:
+            with self.assertRaises(HS.HindsightError) as ctx:
+                self._client(srv).health()
+        self.assertEqual(ctx.exception.kind, "http")
+        self.assertEqual(ctx.exception.status, 302,
+                         "a redirect degrades as an http error — memory content never chases it off-host")
+
+    def test_http_error_status_is_structural(self):
+        with _OneShotServer(_http_response(500, b"server error")) as srv:
+            with self.assertRaises(HS.HindsightError) as ctx:
+                self._client(srv).health()
+        self.assertEqual((ctx.exception.kind, ctx.exception.status), ("http", 500))
+
+    def test_invalid_json_normalizes(self):
+        with _OneShotServer(_http_response(200, b"this is not json")) as srv:
+            with self.assertRaises(HS.HindsightError) as ctx:
+                self._client(srv).health()
+        self.assertEqual(ctx.exception.kind, "invalid")
+
+    def test_connection_refused_normalizes(self):
+        client = HS.HindsightClient("http://127.0.0.1:1", timeout_seconds=2)
+        with self.assertRaises(HS.HindsightError) as ctx:
+            client.health()
+        self.assertEqual(ctx.exception.kind, "connection")
+
+    def test_malformed_status_line_normalizes(self):
+        with _OneShotServer(b"garbage bytes that are not HTTP at all\r\n\r\n") as srv:
+            with self.assertRaises(HS.HindsightError) as ctx:
+                self._client(srv).health()
+        self.assertIn(ctx.exception.kind, ("connection", "invalid"),
+                      "a non-HTTP answer degrades — never a raw traceback")
 
 
 # --- 4.3: outage simulation -----------------------------------------------------
@@ -701,8 +1070,8 @@ class TestDispatchHindsight(unittest.TestCase):
             "implement zqhdispatch quota exhaustion handling")
         self.assertEqual(action, "dispatched", detail)
         recall = self.attempt_evidence(tid).get("recall")
-        self.assertEqual(recall["source"], "hindsight",
-                         "the enabled adapter is the primary retrieval source")
+        self.assertEqual(recall["source"], "fts5+hindsight",
+                         "the enabled adapter augments the local chain — union architecture")
         self.assertIn(lid, recall["selected_ids"])
         queried = [c for c in self.fake.calls if c[0] == "recall"]
         self.assertTrue(queried, "fixture premise: the remote service was actually queried")
@@ -759,6 +1128,42 @@ class TestDispatchHindsight(unittest.TestCase):
                         "completion-time reconciliation mirrors the verified lesson")
 
 
+    def test_publication_failure_at_completion_surfaces_in_stderr(self):
+        # F5 regression: the reconcile report at completion is never silently
+        # absorbed — mirror trouble surfaces exactly like consolidation trouble
+        MEM.record_lesson(
+            self.db, "repository", self.repo, "fix",
+            "zqhsurf publication failure surfacing probe",
+            evidence_ref="attempt:seed-h4", actor="test")
+        tid, action, detail = self._harness.start(
+            "implement zqhsurf publication failure flow")
+        self.assertEqual(action, "dispatched", detail)
+        # fail every retain before driving completion
+        self.fake.fail_retain = HS.HindsightError("connection", "service down mid-completion")
+        task = TS.get_task(self.db, tid)
+        from tests.test_execute import supervised_resume
+        guard = 0
+        errbuf = io.StringIO()
+        with redirect_stderr(errbuf):
+            while task["state"] not in ("complete", "abandoned", "waiting_user", "blocked", "deferred") \
+                    and guard < 30:
+                phase = task["phase"]
+                if phase not in ("research", "plan", "implement", "validate", "review", "correct"):
+                    break
+                self._harness.artifact(task, phase)
+                supervised_resume(self.db, task, self.checkout, self._harness.inv,
+                                  self._harness.pol, self._harness.launcher)
+                task = TS.get_task(self.db, tid)
+                guard += 1
+        self.assertEqual(task["state"], "complete",
+                         f"driver premise: completion despite the outage (state={task['state']})")
+        self.assertIn("hindsight mirror:", errbuf.getvalue(),
+                      "publication failure at completion is reported, never silently absorbed")
+        self.assertTrue([c for c in self.fake.calls if c[0] == "retain"],
+                        "premise: publication was attempted and failed")
+        self.assertEqual(self.fake.docs, {}, "premise: every retain failed — nothing mirrored")
+
+
 # --- CLI surface -----------------------------------------------------------------
 
 
@@ -800,6 +1205,31 @@ class TestHindsightCli(HindsightCase):
         self.assertIn("mirrored", out)
         self.assertIn((self.repo_bank(), lid), self.fake.docs,
                       "the operator retry path publishes what is owed")
+
+    def test_publish_exits_nonzero_when_service_unreachable(self):
+        # F8 regression: a skipped pass is owed work — exiting 0 would claim
+        # synchronization the mirror does not have
+        self.lesson("owed publication zqcliowed")
+        real_cfg = {"orchestration": {"hindsight": {
+            "enabled": True, "llm_provider": "ollama",
+            "base_url": "http://127.0.0.1:8888", "timeout_seconds": 5}},
+            "subscriptions": {}}
+        unreachable = FakeHindsightClient()
+        unreachable.fail_health = HS.HindsightError("connection", "refused")
+        with patch("subr.cli.store.load_config", return_value=real_cfg), \
+                patch("subr.hindsight.HindsightClient", return_value=unreachable):
+            code, out, err = self._run_cli(["memory", "hindsight", "publish"])
+        self.assertEqual(code, 1, f"an unreachable service means the mirror is owed — exit 1, got {code}: {out}{err}")
+        # control discrimination: with a HEALTHY service the same command exits 0 —
+        # the nonzero exit is the skip semantics, not the command shape
+        healthy = FakeHindsightClient()
+        with patch("subr.cli.store.load_config", return_value=real_cfg), \
+                patch("subr.hindsight.HindsightClient", return_value=healthy):
+            code2, out2, _ = self._run_cli(["memory", "hindsight", "publish"])
+        self.assertEqual(code2, 0, f"control: healthy service reconciles cleanly: {out2}")
+        self.assertTrue(any(c[0] == "retain" and c[1] == self.repo_bank() for c in healthy.calls),
+                        "control premise: the healthy pass really published to the repo bank")
+
 
     def test_publish_refuses_when_disabled(self):
         code, _, err = self._run_cli(["memory", "hindsight", "publish"])
