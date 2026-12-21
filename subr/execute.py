@@ -798,7 +798,8 @@ def dispatch(db, task, checkout, inventory, pol, launcher, root=None, now=None,
     recall_meta = None
     try:
         recall = memmod.recall_lessons(
-            db, task["repo_id"], task["request"], phase=role, task_id=task_id)
+            db, task["repo_id"], task["request"], phase=role, task_id=task_id,
+            budget_tokens=pol["history_budget_tokens"])
         history_text = memmod.recall_brief_text(recall)
         if history_text:
             evidence = dict(evidence)
@@ -862,16 +863,30 @@ def dispatch(db, task, checkout, inventory, pol, launcher, root=None, now=None,
                       state="blocked", owner=None, return_phase=role,
                       next_action="human review required: mandatory brief context does not fit")
         return False, detail
-    # the recorded recall truth is what the brief actually carries: when the
-    # budget drops the history section, the worker saw none of it — selected
-    # ids are empty and the omission is recorded, never a claim of recall
-    # the worker did not receive. computed against the final brief: the
-    # overflow path may re-assemble with the diff replaced by a reference
+    # the recorded recall truth is what the brief actually carries. inclusion
+    # is computed from evidence presence and the assembly's omissions — never
+    # text scraping: a diff or task request can carry the literal section
+    # header string, and error-path recall produces no evidence at all.
+    # computed against the final brief: the overflow path may re-assemble with
+    # the diff replaced by a reference
     if recall_meta is not None:
-        recall_meta["brief_section_included"] = "history" not in brief["omissions"] \
-            and "## history" in brief["text"]
-        recall_meta["selected_ids"] = (recall_meta["recall_selected_ids"]
-                                       if recall_meta["brief_section_included"] else [])
+        had_history = bool(evidence.get("history"))
+        included = had_history and "history" not in brief["omissions"]
+        recall_meta["brief_section_included"] = included
+        if included:
+            recall_meta["selected_ids"] = recall_meta["recall_selected_ids"]
+        else:
+            recall_meta["selected_ids"] = []
+            if had_history:
+                # the brief budget dropped a non-empty history section: every
+                # lesson recall selected is a recorded omission of exactly the
+                # same kind as a recall-level budget omission — never a claim
+                # of recall the worker did not receive, and the delivered
+                # estimate is zero because nothing was delivered
+                recall_meta["brief_omitted"] = True
+                recall_meta["recall_omitted_ids"] = (recall_meta["recall_omitted_ids"]
+                                                     + recall_meta["recall_selected_ids"])
+                recall_meta["token_estimate"] = 0
     prompt = write_instructions(inst_path, brief["text"], target, role, read_only,
                                 task_id=task_id, attempt_id=attempt_id, phase=role)
 

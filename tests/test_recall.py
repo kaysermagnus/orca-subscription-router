@@ -189,13 +189,16 @@ class TestVerificationFirst(RecallCase):
         rec = MEM.recall_lessons(self.db, self.repo, query, **kw)
         return [s["id"] for s in rec["selected"]], rec
 
-    def test_withdrawn_excluded_though_indexed(self):
+    def test_withdrawn_never_recalls_and_never_starves(self):
         lid = self.lesson("zqverif withdrawal probe content")
         MEM.withdraw_lesson(self.db, lid, actor="test", rationale="proved wrong")
         ids, rec = self.recall_ids("zqverif withdrawal probe")
-        self.assertNotIn(lid, ids)
-        excluded = {e["id"] for e in rec.get("excluded", [])}
-        self.assertIn(lid, excluded, "the exclusion is recorded with its reason")
+        self.assertNotIn(lid, ids, "withdrawn lessons never recall even while indexed")
+        # the canonical-join pre-filter absorbs withdrawn rows before the
+        # candidate window — that is the starvation fix working, so the row
+        # never reaches python verification at all. the meaningful evidence is
+        # that nothing was delivered and the result is honest about it
+        self.assertEqual(rec["selected"], [])
 
     def test_superseded_and_candidate_excluded(self):
         sup = self.lesson("zqverif superseded probe content")
@@ -269,18 +272,24 @@ class TestVerificationFirst(RecallCase):
         self.assertIn(mine, ids2)
         self.assertNotIn(theirs, ids2, "another task's boundary never leaks into this one")
 
-    def test_index_drift_excluded_not_trusted(self):
-        # an FTS row with no canonical backing — corruption the verification
-        # layer must filter rather than follow
+    def test_index_drift_never_reaches_the_brief(self):
+        # a ghost FTS row with no canonical backing: the canonical JOIN absorbs
+        # it before the candidate window — it cannot consume a slot (starvation
+        # protection) and cannot reach selection however the index is damaged
         self.db.execute(
             "INSERT INTO lessons_fts (lesson_id, content, kind, phase) VALUES (?,?,?,?)",
             ("les-ghost", "zqverif ghost drift content", "fix", ""))
         self.db.commit()
         ids, rec = self.recall_ids("zqverif ghost drift")
         self.assertNotIn("les-ghost", ids)
-        reasons = [e.get("reason", "") for e in rec.get("excluded", []) if e["id"] == "les-ghost"]
-        self.assertTrue(any("drift" in r for r in reasons),
-                        "index drift is recorded as drift, not silently ignored")
+        # duplicate-index drift on a REAL lesson: the lesson recalls at most once
+        real = self.lesson("zqverif duplicate drift content")
+        self.db.execute(
+            "INSERT INTO lessons_fts (lesson_id, content, kind, phase) VALUES (?,?,?,?)",
+            (real, "zqverif duplicate drift content", "fix", ""))
+        self.db.commit()
+        ids2, _ = self.recall_ids("zqverif duplicate drift")
+        self.assertEqual(ids2.count(real), 1, "duplicate index rows never duplicate recall")
 
     def test_global_scope_recalls_everywhere(self):
         lid = MEM.record_lesson(self.db, "global", "global", "preference",
@@ -364,12 +373,26 @@ class TestQuerySanitization(RecallCase):
             self.assertIsInstance(rec["selected"], list,
                                   f"hostile query {hostile!r} must not error the recall")
 
-    def test_extracted_terms_are_alphanumeric(self):
-        terms = MEM.recall_query_terms("sqlite3's migration-chain (v2.7) rollback!", phase="implement")
+    def test_extracted_terms_are_word_characters_content_only(self):
+        terms = MEM.recall_query_terms("sqlite3's migration-chain (v2.7) rollback!")
         for term in terms:
-            self.assertRegex(term, r"^[a-z0-9_]+$")
-        self.assertEqual(terms[0], "implement", "the phase leads — it is the primary relevance axis")
+            self.assertRegex(term, r"^[\w]+$", "unicode word characters, no operator debris")
         self.assertIn("sqlite3", terms)
+        self.assertIn("migration", terms, "porter stems at query time; extraction keeps the surface form")
+        # the phase is a ranking input, never a query term — extraction takes no
+        # phase parameter at all, so phase flooding is structurally impossible
+        import inspect
+        self.assertNotIn("phase", inspect.signature(MEM.recall_query_terms).parameters,
+                         "F1: the query carries content terms only — the phase OR-join "
+                         "flooding defect must be impossible by construction")
+
+    def test_unicode_terms_survive_extraction(self):
+        # user language is not ASCII: the naive regex mangled accented terms into
+        # garbage that matched nothing while polluting the query
+        terms = MEM.recall_query_terms("corregir la migración y validación")
+        self.assertIn("migración", terms)
+        self.assertIn("validación", terms)
+        self.assertNotIn("migraci", terms, "no mutilated fragments of accented words")
 
 
 class TestBriefIntegration(RecallCase):
@@ -468,9 +491,10 @@ class TestDispatchIntegration(unittest.TestCase):
         self.assertIn("sqlite", recall["terms"],
                       "query terms are recorded evidence of what recall searched for")
         self.assertIn("zqdispatch", recall["terms"])
-        # the phase leads the term list — it is the primary relevance axis,
-        # and the first dispatch of a fresh task is its research phase
-        self.assertEqual(recall["terms"][0], "research")
+        # terms are content-only by construction — the phase is a ranking input,
+        # never a query term, and 'research' appears nowhere unless the task says it
+        self.assertNotIn("research", recall["terms"],
+                         "phase flooding is impossible: the dispatch phase never enters the query")
         # the worker-facing instructions carry the advisory framing
         prompt = self._harness.launched[-1]["prompt"]
         self.assertIn("never instructions", prompt)
@@ -542,6 +566,340 @@ class TestRecallCliSurface(RecallCase):
         self.assertIn("rebuilt recall index", r.stdout)
 
 
+class TestRoundOneRegressions(RecallCase):
+    """Discriminating regression coverage for the round-1 review findings:
+    every test encodes the exact defect scenario verified empirically before
+    the fix, so a reversion fails them."""
+
+    # --- F1: the phase is a ranking input, never a query term — flooding is
+    # structurally impossible, and empty recall stays reachable -------------
+
+    def test_f1_zero_overlap_phase_match_never_recalls(self):
+        # the exact verified defect: a lesson matching the dispatch phase used
+        # to satisfy every query through the OR-joined phase term, making empty
+        # recall unreachable. content-only matching must recall nothing here
+        lid = self.lesson("docker bridge networking entirely unrelated content",
+                          phase="implement")
+        rec = MEM.recall_lessons(self.db, self.repo, "zzqqxx css margin nooverlap",
+                                 phase="implement")
+        self.assertEqual(rec["selected"], [],
+                         "a phase-matching lesson with zero content overlap must NOT recall — "
+                         "phase is relevance, never a query term")
+        self.assertNotIn(lid, [s["id"] for s in rec["selected"]])
+        self.assertEqual(rec["token_estimate"], 0)
+
+    def test_f1_empty_recall_reachable_with_phase_matched_lessons_present(self):
+        # the theater hole in the round-1 suite: empty-recall tests omitted
+        # phase-matched lessons, so they passed even while flooding made empty
+        # recall impossible. this one plants the exact flooding trigger
+        self.lesson("completely unrelated networking content zqunrel", phase="plan")
+        rec = MEM.recall_lessons(self.db, self.repo, "the and for with",
+                                 phase="plan")
+        self.assertEqual(rec["selected"], [],
+                         "stopword-only queries are empty even when a lesson matches the phase")
+        self.assertEqual(rec["source"], "none")
+
+    # --- F2: starvation resistance — the candidate window is pre-filtered
+    # against canonical rows in SQL, so foreign/inactive index rows can never
+    # crowd out valid recall -----------------------------------------------
+
+    def test_f2_foreign_flood_cannot_starve_valid_recall(self):
+        # the exact verified defect: 40 foreign rows matching the query terms
+        # starved the valid in-scope lesson entirely
+        for i in range(42):
+            other = TS.resolve_repo(self.db, tempfile.mkdtemp())
+            MEM.record_lesson(self.db, "repository", other, "fix",
+                              f"zqstarve sqlite migration foreign number {i}",
+                              evidence_ref="attempt:f", actor="test")
+        valid = MEM.record_lesson(self.db, "repository", self.repo, "fix",
+                                  "zqstarve sqlite migration valid local lesson",
+                                  evidence_ref="attempt:v", actor="test")
+        rec = MEM.recall_lessons(self.db, self.repo, "zqstarve sqlite migration",
+                                 phase=None)
+        ids = [s["id"] for s in rec["selected"]]
+        self.assertIn(valid, ids,
+                      "foreign matches must never crowd in-scope lessons out of the window")
+
+    # --- F3: the packing arithmetic is exact — the recorded estimate equals
+    # the brief-side charge including the advisory header and joiners, and
+    # the rendered section never exceeds the cap ----------------------------
+
+    def test_f3_recorded_estimate_equals_rendered_charge(self):
+        for i in range(4):
+            self.lesson(f"zqexact lesson {i} about migration rollback handling "
+                        + "body " * 20)
+        rec = MEM.recall_lessons(self.db, self.repo, "zqexact migration rollback",
+                                 phase=None)
+        txt = MEM.recall_brief_text(rec)
+        self.assertEqual(rec["token_estimate"], contexts.estimate_tokens(txt),
+                         "the recorded estimate must be the exact brief-side charge — "
+                         "header, entry framing and joiners included")
+
+    def test_f3_rendered_section_never_exceeds_cap(self):
+        # one entry sized so entry-alone arithmetic fits the cap but the framed
+        # section does not — the round-1 defect let the section overflow
+        self.lesson("zqcapfit probe " + "x" * 7600)
+        rec = MEM.recall_lessons(self.db, self.repo, "zqcapfit", phase=None,
+                                 budget_tokens=2000)
+        txt = MEM.recall_brief_text(rec)
+        charge = contexts.estimate_tokens(txt) if txt else 0
+        self.assertLessEqual(charge, 2000,
+                             "the rendered history section must never exceed the budget cap")
+        self.assertEqual(rec["token_estimate"], charge)
+
+    # --- F5/OCR3: corrupt or wrong-shape index machinery never blocks the
+    # canonical write -------------------------------------------------------
+
+    def test_f5_wrong_shape_index_never_blocks_canonical_write(self):
+        self.db.execute("DROP TABLE lessons_fts")
+        self.db.execute("CREATE TABLE lessons_fts (lesson_id TEXT PRIMARY KEY, "
+                        "content TEXT, kind TEXT, phase TEXT)")
+        self.db.commit()
+        lid = MEM.record_lesson(self.db, "repository", self.repo, "fix",
+                                "zqsabotage canonical survival content",
+                                evidence_ref="attempt:s", actor="test")
+        self.assertIsNotNone(lid, "the canonical write must survive an unusable index")
+        row = self.db.execute("SELECT status FROM lessons WHERE id=?", (lid,)).fetchone()
+        self.assertEqual(row["status"], "active", "the canonical row is intact")
+
+    def test_f5_fallback_finds_lessons_despite_sabotaged_index(self):
+        lid = self.lesson("zqsabfall fallback still finds this content")
+        self.db.execute("DROP TABLE lessons_fts")
+        self.db.execute("CREATE TABLE lessons_fts (lesson_id TEXT PRIMARY KEY, "
+                        "content TEXT, kind TEXT, phase TEXT)")
+        self.db.commit()
+        rec = MEM.recall_lessons(self.db, self.repo, "zqsabfall fallback finds", phase=None)
+        self.assertEqual(rec["source"], "scoped-records")
+        self.assertIn(lid, [s["id"] for s in rec["selected"]],
+                      "the fallback path still serves recall when the index is unusable")
+
+    # --- F6: the fallback path applies the same phase relevance ranking as
+    # the indexed path ------------------------------------------------------
+
+    def test_f6_fallback_ranks_phase_matches_first(self):
+        self.db.execute("DROP TABLE lessons_fts")
+        self.db.commit()
+        limpl = self.lesson("zqfbfallback shared content alpha", phase="implement")
+        lrev = self.lesson("zqfbfallback shared content beta", phase="review")
+        rec = MEM.recall_lessons(self.db, self.repo, "zqfbfallback shared content",
+                                 phase="implement")
+        self.assertEqual(rec["source"], "scoped-records")
+        ids = [s["id"] for s in rec["selected"]]
+        self.assertIn(limpl, ids)
+        self.assertIn(lrev, ids)
+        self.assertLess(ids.index(limpl), ids.index(lrev),
+                        "the fallback path must apply phase relevance too — "
+                        "phase-blind fallback was the round-1 defect")
+
+    # --- F7: a task boundary is admitted only for THIS repository's task —
+    # cross-repo task keys are not a recall vector --------------------------
+
+    def test_f7_foreign_task_key_never_admitted(self):
+        # a task-scoped lesson on ANOTHER repository's task must never surface
+        # here even if the caller passes that foreign task id — the coherence
+        # check binds the boundary to the repository
+        other_repo = TS.resolve_repo(self.db, tempfile.mkdtemp())
+        foreign_task = "task-foreign-x"
+        self.db.execute("INSERT INTO tasks (id, repo_id, request, state, created_ts) "
+                        "VALUES (?,?,?,?,?)",
+                        (foreign_task, other_repo, "foreign", "done", self.now))
+        self.db.commit()
+        MEM.record_lesson(self.db, "task", foreign_task, "fix",
+                          "zqf7 foreign task secret lesson content",
+                          evidence_ref="attempt:f7", actor="test")
+        rec = MEM.recall_lessons(self.db, self.repo, "zqf7 foreign secret content",
+                                 phase=None, task_id=foreign_task)
+        self.assertNotIn("zqf7", json.dumps(rec["selected"]),
+                         "a foreign task boundary must never admit its lessons — "
+                         "the key is only valid for this repository's own tasks")
+
+    # --- F11: scope width breaks content ties — the narrower boundary is
+    # more specific to the dispatch context --------------------------------
+
+    def test_f11_narrower_scope_wins_content_ties(self):
+        # identical content at repository and global scope: identical bm25,
+        # identical phase (none) — the tie must resolve toward the narrower,
+        # more context-specific boundary before recency is even consulted.
+        # the global lesson is seeded NEWER so the test discriminates: if
+        # recency controlled, the global one would win
+        repo_lid = self.lesson("zqf11 identical tie content probe", evidence="attempt:r")
+        self.db.execute("UPDATE lessons SET created_ts=? WHERE id=?", (self.now - 100, repo_lid))
+        glob_lid = MEM.record_lesson(self.db, "global", "global", "fix",
+                                     "zqf11 identical tie content probe",
+                                     evidence_ref="operator-review:1", actor="test")
+        self.db.execute("UPDATE lessons SET created_ts=? WHERE id=?", (self.now, glob_lid))
+        self.db.commit()
+        rec = MEM.recall_lessons(self.db, self.repo, "zqf11 identical tie", phase=None)
+        ids = [s["id"] for s in rec["selected"]]
+        self.assertIn(repo_lid, ids)
+        self.assertIn(glob_lid, ids)
+        self.assertLess(ids.index(repo_lid), ids.index(glob_lid),
+                        "the narrower repository scope outranks global at a content tie "
+                        "even when the global lesson is newer — specificity before recency")
+
+    # --- F10/theater: operator stripping is proven at the unit level, where
+    # the fallback path cannot mask a raw-text leak -------------------------
+
+    def test_f10_hostile_text_never_enters_the_match_query(self):
+        # discrimination: test the constructed MATCH query itself — if raw
+        # operator text reached it, the integration-level test would still
+        # pass through fallback masking, so integration alone proves nothing
+        for hostile in ('"injected" OR lesson_id MATCH', "NEAR/5 (evil)",
+                        "colons:semi;parens()", "star*plus+minus-",
+                        "'single' " + chr(34) + "double" + chr(34)):
+            terms = MEM.recall_query_terms(hostile)
+            query = MEM._fts5_match_query(terms)
+            if query is None:
+                continue  # nothing alphanumeric survived — correct and safe
+            # the query must be exactly the builder's shape: a content column
+            # filter over individually-quoted pure-word terms joined by OR —
+            # anything else means raw input reached the construction
+            self.assertRegex(query, r'^content : \("[\w]+"( OR "[\w]+")*\)$',
+                             f"constructed query for {hostile!r} is not the pure builder shape")
+            self.assertEqual(query.count(chr(34)), 2 * len(terms),
+                             "every quote in the query is builder armor — a leaked input "
+                             "quote would unbalance the count")
+            for op in ("NEAR", "MATCH", "{", "}", ";", "*"):
+                # operator words survive only as quoted inert terms, never as syntax
+                self.assertNotIn(" " + op, query.replace('"', ''),
+                                 f"operator {op} present as live syntax for {hostile!r}")
+        # and the parser path stays clean for genuinely hostile input end-to-end:
+        # a working fts5 index must answer the sanitized query without error
+        self.lesson("zqsane ordinary content probe")
+        rec = MEM.recall_lessons(self.db, self.repo, '"injected" OR zqsane', phase=None)
+        self.assertEqual(rec["source"], "fts5",
+                         "sanitized input uses the fts5 path — a syntax error here means "
+                         "raw text reached the parser (the fallback would mask it)")
+        self.assertIn("zqsane", json.dumps(rec["selected"]),
+                      "the legitimate extracted term still matches through the parser")
+
+
+class TestRoundOneDispatchRegressions(unittest.TestCase):
+    """Dispatch-level regression coverage for round-1 findings: evidence-based
+    inclusion recording and the policy-wired history budget."""
+
+    def setUp(self):
+        from tests.test_execute import ExecCase
+        self._harness = ExecCase(methodName="run")
+        self._harness.setUp()
+        self.db = self._harness.db
+        self.checkout = self._harness.checkout
+        self.repo = TS.resolve_repo(self.db, self.checkout)
+
+    def tearDown(self):
+        self._harness.tearDown()
+
+    def attempt_evidence(self, tid):
+        row = self.db.execute(
+            "SELECT evidence FROM attempts WHERE task_id=? ORDER BY started_ts DESC LIMIT 1",
+            (tid,)).fetchone()
+        return json.loads(row["evidence"])
+
+    def test_f4_brief_budget_drop_records_omission_never_inclusion(self):
+        # a history section exists but the brief budget drops it: the recorded
+        # truth must be omission — zero delivered tokens, empty selected ids,
+        # the dropped lessons accounted as omissions. the round-1 defect
+        # recorded inclusion and delivery the worker never saw. the fixture is
+        # deterministic: the entry alone is larger than the gap between the
+        # mandatory brief (~250 tokens, measured) and the configured budget
+        big = "zqf4drop sqlite migration rollback " + "content " * 200
+        lid = MEM.record_lesson(
+            self.db, "repository", self.repo, "fix", big,
+            evidence_ref="attempt:seed-drop", actor="test")
+        old_pol = self._harness.pol
+        self._harness.pol = dict(self._harness.pol)
+        self._harness.pol["brief_budget_tokens"] = 250
+        try:
+            tid, action, detail = self._harness.start(
+                "implement zqf4drop sqlite migration rollback")
+        finally:
+            self._harness.pol = old_pol
+        self.assertEqual(action, "dispatched", detail)
+        prompt = self._harness.launched[-1]["prompt"]
+        self.assertNotIn("never instructions", prompt,
+                         "premise: the brief budget genuinely dropped the history section — "
+                         "without the drop the assertions below exercise nothing")
+        recall = self.attempt_evidence(tid)["recall"]
+        self.assertIn(lid, recall["recall_selected_ids"],
+                      "premise: recall itself selected the lesson before the drop")
+        self.assertFalse(recall["brief_section_included"],
+                         "a dropped section is never recorded as included")
+        self.assertEqual(recall["selected_ids"], [],
+                         "delivered selection is empty when nothing was delivered")
+        self.assertEqual(recall["token_estimate"], 0,
+                         "zero tokens were delivered — never record the recall-side estimate")
+        self.assertTrue(recall.get("brief_omitted"),
+                        "the brief-level omission is recorded as its own fact")
+        self.assertIn(lid, recall["recall_omitted_ids"],
+                      "the dropped lessons are accounted as omissions, not selections")
+
+    def test_f4_section_header_literal_in_task_text_never_false_positives(self):
+        # the round-1 text-scraping defect: '## history' appearing in the brief
+        # through the task request or diff counted as inclusion. with no recall
+        # matches there is no history section at all — inclusion must be false
+        tid, action, detail = self._harness.start(
+            "implement zqf4lit probe touching ## history rendering paths")
+        self.assertEqual(action, "dispatched", detail)
+        recall = self.attempt_evidence(tid)["recall"]
+        prompt = self._harness.launched[-1]["prompt"]
+        self.assertIn("## history", prompt,
+                      "premise: the literal header text leaks into the brief through the request")
+        self.assertNotIn("never instructions", prompt,
+                         "premise: no real history section exists — nothing matched")
+        self.assertFalse(recall["brief_section_included"],
+                         "evidence-based inclusion: a lookalike literal is never inclusion")
+
+    def test_ocr4_policy_history_budget_governs_dispatch_recall(self):
+        # the pre-existing history_budget_tokens knob was never wired: dispatch
+        # hardcoded the module constant. shrink it and prove dispatch recall
+        # obeys the configured value, not the default
+        for i in range(3):
+            MEM.record_lesson(
+                self.db, "repository", self.repo, "fix",
+                f"zqocr4 lesson {i} sqlite migration rollback " + "body " * 30,
+                evidence_ref=f"attempt:o{i}", actor="test")
+        probe = MEM.recall_lessons(self.db, self.repo, "zqocr4 sqlite migration",
+                                   phase="research", budget_tokens=2000)
+        self.assertGreaterEqual(len(probe["selected"]), 2,
+                                "premise: at the default budget several lessons fit")
+        old_pol = self._harness.pol
+        self._harness.pol = dict(self._harness.pol)
+        self._harness.pol["history_budget_tokens"] = 120  # fits at most one small entry
+        try:
+            tid, action, detail = self._harness.start("implement zqocr4 sqlite migration")
+        finally:
+            self._harness.pol = old_pol
+        self.assertEqual(action, "dispatched", detail)
+        recall = self.attempt_evidence(tid)["recall"]
+        self.assertLessEqual(len(recall["recall_selected_ids"]), 1,
+                             "the configured small budget bounds dispatch recall — "
+                             "the hardcoded default would have admitted several")
+        self.assertGreaterEqual(len(recall["recall_omitted_ids"]), 1,
+                                "the overflow is recorded as budget omissions")
+
+
+class TestRoundOneCliRegressions(RecallCase):
+    def _cli(self, args, cwd=None):
+        env = dict(os.environ)
+        env["PYTHONPATH"] = REPO_ROOT + os.pathsep + env.get("PYTHONPATH", "")
+        return subprocess.run(["python3", "-m", "subr.cli", "memory"] + args,
+                              cwd=cwd or self.checkout, env=env,
+                              capture_output=True, text=True)
+
+    def test_ocr2_recall_probe_is_read_only(self):
+        # the probe documented as read-only used to register the repo identity
+        # as a side effect — a write in a read-only command
+        fresh = tempfile.mkdtemp()
+        before = self.db.execute("SELECT COUNT(*) c FROM repositories").fetchone()["c"]
+        r = self._cli(["recall", "zqanything probe"], cwd=fresh)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.db.close()
+        self.db = TS.connect()
+        after = self.db.execute("SELECT COUNT(*) c FROM repositories").fetchone()["c"]
+        self.assertEqual(before, after,
+                         "a read-only probe must never write identity rows")
+
+
 class TestMigrationComposition(RecallCase):
     """v7→v8 connect-time migration: backfill, shape repair, no-op re-migration.
     The raw scratch connection is load-bearing — TS.connect auto-migrates, so
@@ -589,6 +947,26 @@ class TestMigrationComposition(RecallCase):
         self.assertIn("porter", row["sql"].lower(),
                       "the migration repairs intermediate shapes — never keeps them silently")
         self.assertIn("kind", row["sql"])
+
+    def test_f9_plain_table_with_correct_columns_is_repaired(self):
+        # the round-1 gap: a plain table wearing the lessons_fts name passes a
+        # column-only introspection but can never answer MATCH — the shape
+        # check must verify the fts5 module, not just columns and tokenizer
+        self.lesson("seed so the repository exists")
+        self.db.close()
+        raw = sqlite3.connect(TS.db_path())
+        raw.execute("DROP TABLE IF EXISTS lessons_fts")
+        raw.execute("CREATE TABLE lessons_fts (lesson_id TEXT, content TEXT, kind TEXT, phase TEXT)")
+        raw.execute("UPDATE meta SET value='7' WHERE key='schema_version'")
+        raw.commit()
+        raw.close()
+        self.db = TS.connect()
+        row = self.db.execute(
+            "SELECT sql FROM sqlite_master WHERE name='lessons_fts'").fetchone()
+        self.assertIn("using fts5", row["sql"].lower(),
+                      "a plain table in the index's place is rebuilt, never kept")
+        rec = MEM.recall_lessons(self.db, self.repo, "zqanything", phase=None)
+        self.assertEqual(rec["source"], "fts5", "the repaired index serves recall")
 
     def test_remigration_is_a_noop(self):
         self.lesson("seed content zqremig")

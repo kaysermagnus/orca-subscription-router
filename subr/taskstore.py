@@ -493,16 +493,32 @@ def migrate_7_to_8(db):
     row = db.execute(
         "SELECT sql FROM sqlite_master WHERE type='table' AND name='lessons_fts'").fetchone()
     if row is not None:
-        cols = {r["name"] for r in db.execute("PRAGMA table_info(lessons_fts)").fetchall()}
-        # the tokenizer is part of the shape: a non-stemming index answers
-        # different matches than recall promises, and introspecting only
-        # columns would keep the wrong one silently
+        try:
+            cols = {r["name"] for r in db.execute("PRAGMA table_info(lessons_fts)").fetchall()}
+        except sqlite3.OperationalError:
+            # an fts5 virtual table on a build WITHOUT fts5 cannot even be
+            # introspected — the migration must degrade, not crash the chain:
+            # treat as wrong shape, best-effort drop (which may itself fail
+            # without the module), and let the create attempt below determine
+            # the end state. queries against a surviving unusable table fail
+            # into the scoped-records fallback either way
+            cols = set()
+        # the shape is everything recall depends on: the indexed columns, the
+        # porter stemmer (a non-stemming index answers different matches than
+        # recall promises) and the fts5 module itself — a plain table wearing
+        # this name passes the column check but can never answer MATCH
         stemmed = bool(row["sql"] and "porter" in row["sql"].lower())
-        if not {"lesson_id", "content", "kind", "phase"} <= cols or not stemmed:
+        is_fts = bool(row["sql"] and "using fts5" in row["sql"].lower())
+        if not {"lesson_id", "content", "kind", "phase"} <= cols or not stemmed or not is_fts:
             # wrong shape: the index is derived — drop and rebuild, never
             # silently keep a shape recall cannot query
-            db.execute("DROP TABLE lessons_fts")
-            row = None
+            try:
+                db.execute("DROP TABLE lessons_fts")
+                row = None
+            except sqlite3.OperationalError:
+                # undroppable without the module — leave it; recall degrades
+                # through its own error handling and the create below no-ops
+                return
     if row is None:
         try:
             db.execute("""CREATE VIRTUAL TABLE lessons_fts USING fts5(

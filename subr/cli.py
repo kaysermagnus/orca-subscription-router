@@ -643,7 +643,9 @@ def cmd_memory(args):
                   f"class {outcome['pattern_class']}")
             return 0
         if args.memory_cmd == "recall":
-            repo_id = taskstore.resolve_repo(db, os.getcwd())
+            # register=False: a read-only probe never writes identity rows —
+            # an unregistered checkout simply recalls global scope only
+            repo_id = taskstore.resolve_repo(db, os.getcwd(), register=False)
             recall = memmod.recall_lessons(
                 db, repo_id, args.query, phase=args.phase, budget_tokens=args.budget)
             if args.json:
