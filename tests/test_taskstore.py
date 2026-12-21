@@ -46,10 +46,11 @@ class TestMigrationUpgradePath(StoreCase):
     """v2 databases (every real user database before ws5) must upgrade in
     place with pre-existing rows intact — the migration is pure additive."""
 
-    def test_v2_to_v3_upgrade_preserves_data(self):
+    def test_v2_to_current_upgrade_preserves_data(self):
         # build a v2 database: fresh schema then walk back the version marker
-        # and drop the v3 table, exactly the pre-ws5 on-disk shape
+        # and drop the post-v2 tables, exactly the pre-ws5 on-disk shape
         self.db.execute("DROP TABLE IF EXISTS usage_observations")
+        self.db.execute("DROP TABLE IF EXISTS review_coverage")
         self.db.execute("UPDATE meta SET value='2' WHERE key='schema_version'")
         self.db.commit()
         self.assertEqual(TS.schema_version(self.db), 2)
@@ -60,12 +61,14 @@ class TestMigrationUpgradePath(StoreCase):
             VALUES ('att-v2', ?, 'antigravity', 'gemini-4-neon', 'pending', '{}')""",
             (task_id,))
         self.db.commit()
-        # upgrade path: migrate() must step 2→3 without touching existing rows
+        # upgrade path: migrate() must step through every version without
+        # touching existing rows
         TS.migrate(self.db)
-        self.assertEqual(TS.schema_version(self.db), 3)
+        self.assertEqual(TS.schema_version(self.db), TS.SCHEMA_VERSION)
         tables = {r[0] for r in self.db.execute(
             "SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
         self.assertIn("usage_observations", tables)
+        self.assertIn("review_coverage", tables)
         row = self.db.execute("SELECT id, task_id FROM attempts WHERE id='att-v2'").fetchone()
         self.assertIsNotNone(row, "pre-existing v2 rows must survive the upgrade")
         fetched = TS.get_task(self.db, task_id)
@@ -79,6 +82,17 @@ class TestMigrationUpgradePath(StoreCase):
         self.db.commit()
         dup = self.db.execute("SELECT COUNT(*) FROM usage_observations").fetchone()[0]
         self.assertEqual(dup, 1)
+        # the v4 table is immediately usable under its constraints
+        TS.record_review_coverage(self.db, {
+            "id": "rc-1", "task_id": task_id, "attempt_id": "att-v2", "role": "review",
+            "agent": "devin", "model": "m", "family": "devin",
+            "revision": {"diff_sha256": "x", "files": {}}, "scope": "full",
+            "files_reviewed": [], "coverage": None, "chain": [],
+            "blocking_findings": [], "findings_count": 0, "blocking_count": 0,
+            "created_ts": 1.0})
+        records = TS.review_coverage_for_task(self.db, task_id)
+        self.assertEqual(len(records), 1)
+        self.assertEqual(records[0]["revision"]["diff_sha256"], "x")
 
 
 class TestTasks(StoreCase):

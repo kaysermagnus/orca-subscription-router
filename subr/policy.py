@@ -27,8 +27,13 @@ CAPACITY_KEYS = {
 }
 REVIEW_CONSERVATION_KEYS = {
     "allow_focused_delta", "allow_lower_cost_independent",
+    "require_exact_coverage_for_reduction", "lower_cost_effort",
+}
+REVIEW_CONSERVATION_BOOL_KEYS = {
+    "allow_focused_delta", "allow_lower_cost_independent",
     "require_exact_coverage_for_reduction",
 }
+SWE_EFFORT_LEVELS = {"flash", "low", "medium", "high", "xhigh", "max"}
 DEFAULT_COST_WEIGHTS = {
     "input_token": 1.0,
     "context_token": 1.0,
@@ -39,6 +44,7 @@ DEFAULT_REVIEW_CONSERVATION = {
     "allow_focused_delta": True,
     "allow_lower_cost_independent": True,
     "require_exact_coverage_for_reduction": True,
+    "lower_cost_effort": "medium",
 }
 DEFAULT_OUTPUT_RESERVE_TOKENS = 4096
 DEFAULT_COST_CLASS_THRESHOLDS = {"medium": 20000, "large": 80000}
@@ -189,9 +195,13 @@ def validate_capacity_policy(capacity):
                                 if k not in REVIEW_CONSERVATION_KEYS and not str(k).startswith("_")), key=str)
         if unknown_review:
             problems.append("unknown review_conservation keys: " + ", ".join(map(str, unknown_review)))
-        for key in sorted(REVIEW_CONSERVATION_KEYS):
+        for key in sorted(REVIEW_CONSERVATION_BOOL_KEYS):
             if not isinstance(review.get(key), bool):
                 problems.append(f"review_conservation.{key} must be a boolean")
+        effort = review.get("lower_cost_effort")
+        if not isinstance(effort, str) or effort not in SWE_EFFORT_LEVELS:
+            problems.append("review_conservation.lower_cost_effort must be one of "
+                            + ", ".join(sorted(SWE_EFFORT_LEVELS)))
         if review.get("require_exact_coverage_for_reduction") is False:
             problems.append("review_conservation.require_exact_coverage_for_reduction cannot be disabled")
     return problems

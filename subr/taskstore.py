@@ -15,7 +15,7 @@ import time
 import uuid
 from contextlib import closing
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 ACTIVE_STATES = {"planned", "researching", "planning", "implementing", "validating",
                  "reviewing", "correcting", "diagnosing"}
@@ -258,9 +258,35 @@ def migrate_2_to_3(db):
         ON usage_observations(attempt_id)""")
 
 
+def migrate_3_to_4(db):
+    """Add review coverage records: machine-readable exact bindings of completed
+    reviews, the chain substrate for frontier review conservation."""
+    db.execute("""CREATE TABLE review_coverage (
+        id TEXT PRIMARY KEY,
+        task_id TEXT NOT NULL,
+        attempt_id TEXT NOT NULL,
+        role TEXT NOT NULL,
+        agent TEXT,
+        model TEXT,
+        family TEXT,
+        revision TEXT NOT NULL,
+        scope TEXT NOT NULL CHECK (scope IN ('full','focused-delta','lower-cost-independent')),
+        files_reviewed TEXT NOT NULL,
+        coverage TEXT,
+        chain TEXT,
+        blocking_findings TEXT,
+        findings_count INTEGER NOT NULL DEFAULT 0,
+        blocking_count INTEGER NOT NULL DEFAULT 0,
+        created_ts REAL NOT NULL,
+        FOREIGN KEY (attempt_id) REFERENCES attempts(id))""")
+    db.execute("""CREATE INDEX idx_review_coverage_task
+        ON review_coverage(task_id, created_ts)""")
+
+
 MIGRATIONS = {
     2: migrate_1_to_2,
     3: migrate_2_to_3,
+    4: migrate_3_to_4,
 }
 
 
@@ -590,6 +616,53 @@ def abandon(db, task_id, actor="user", reason=None):
             WHERE task_id=? AND status IN ('pending','dispatched','deferred')""",
             (now, task_id))
     return result
+
+
+def record_review_coverage(db, record):
+    """Persist one machine-readable review coverage record. Called inside the
+    close transaction so coverage and the close commit atomically. The record
+    is immutable evidence: conservation only ever reads it."""
+    with write_transaction(db):
+        db.execute("""INSERT INTO review_coverage
+            (id, task_id, attempt_id, role, agent, model, family, revision, scope,
+             files_reviewed, coverage, chain, blocking_findings, findings_count,
+             blocking_count, created_ts)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (record["id"], record["task_id"], record["attempt_id"], record["role"],
+             record.get("agent"), record.get("model"), record.get("family"),
+             json.dumps(record["revision"], sort_keys=True), record["scope"],
+             json.dumps(record.get("files_reviewed") or [], sort_keys=True),
+             json.dumps(record.get("coverage"), sort_keys=True)
+             if record.get("coverage") is not None else None,
+             json.dumps(record.get("chain") or [], sort_keys=True),
+             json.dumps(record.get("blocking_findings") or [], sort_keys=True),
+             int(record.get("findings_count") or 0),
+             int(record.get("blocking_count") or 0),
+             record.get("created_ts") or time.time()))
+
+
+def review_coverage_for_task(db, task_id):
+    """All coverage records for a task as decoded dicts, oldest first. Rows
+    whose stored JSON is undecodable surface as malformed records — callers
+    treat them as absent coverage and escalate rather than trust them."""
+    rows = db.execute("""SELECT * FROM review_coverage WHERE task_id=?
+        ORDER BY created_ts, id""", (task_id,)).fetchall()
+    out = []
+    for row in rows:
+        rec = {"id": row["id"], "task_id": row["task_id"], "attempt_id": row["attempt_id"],
+               "role": row["role"], "agent": row["agent"], "model": row["model"],
+               "family": row["family"], "scope": row["scope"],
+               "findings_count": row["findings_count"], "blocking_count": row["blocking_count"],
+               "created_ts": row["created_ts"]}
+        for key, col in (("revision", "revision"), ("files_reviewed", "files_reviewed"),
+                         ("coverage", "coverage"), ("chain", "chain"),
+                         ("blocking_findings", "blocking_findings")):
+            try:
+                rec[key] = json.loads(row[col]) if row[col] is not None else None
+            except (TypeError, json.JSONDecodeError):
+                rec[key] = None
+        out.append(rec)
+    return out
 
 
 def answer(db, task_id, text, actor="user"):

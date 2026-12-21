@@ -166,6 +166,13 @@ class ExecCase(unittest.TestCase):
         data = {"schema_version": 1, "task_id": task["id"], "attempt_id": row["id"],
                 "phase": task["phase"], "role": role, "status": status, "summary": summary,
                 "decisions": [], "checks": checks or [], "failures": [], "findings": findings or []}
+        if role == "review":
+            # the ws6 coverage contract: an honest manifest scoped to whatever
+            # the dispatch bound — fake workers review exactly the scope files
+            scope_ev = evidence.get("review_scope") or {}
+            scope_files = scope_ev.get("review_files") or []
+            data["coverage"] = {"files": sorted(scope_files), "excluded": [],
+                                "limitations": "test fixture coverage"}
         with open(evidence["artifact"], "w") as f:
             json.dump(data, f)
 
