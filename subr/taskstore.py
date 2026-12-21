@@ -466,6 +466,13 @@ def git_common_dir(path):
 def resolve_repo(db, path, register=True):
     """Repository identity for a checkout: Orca repo id or a locally registered
     UUID bound to the shared git common directory. Read-only when register=False."""
+    if not isinstance(path, str) or not path.strip() or "\x00" in path:
+        # fail closed at the store boundary too, not just in memory entry
+        # points: empty would implicitly resolve the cwd, non-strings and NUL
+        # leak raw TypeError/ValueError out of the os.path layer below
+        if register:
+            raise ValueError("path must be a non-empty string without embedded NUL bytes")
+        return None
     common = git_common_dir(path)
     host = platform.node()
     if common:

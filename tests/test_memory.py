@@ -172,6 +172,16 @@ class TestInputValidation(MemoryCase):
         with self.assertRaises(MEM.MemoryError):
             MEM.identity_report(self.db, "/tmp/\x00embedded")
 
+    def test_resolve_repo_store_boundary_guard(self):
+        """resolve_repo is called directly across the codebase, outside
+        memory.py's validated entry points — the guard lives at the store
+        boundary itself."""
+        for bad in ["/tmp/\x00embedded", "", "   ", None, 42]:
+            self.assertIsNone(TS.resolve_repo(self.db, bad, register=False),
+                              f"read-only resolution of {bad!r} must fail soft")
+            with self.assertRaises(ValueError):
+                TS.resolve_repo(self.db, bad, register=True)
+
 
 class TestMemoryMigration(MemoryCase):
     def test_v1_walk_back_migrates_through_memory_tables(self):
