@@ -27,6 +27,102 @@ subr run   --task "..."                # supervised multi-agent execution
 - **Independent review** — reviewers come from a different model family than
   implementers; verdicts are revision-bound and blocking.
 
+## Capacity governance
+
+Launches are admitted, not merely selected. Every metered frontier launch
+carries capacity evidence through a lifecycle designed so that quota is
+never double-spent, exhaustion never wedges a task, and no failure shape
+silently burns the fleet.
+
+### Admission
+
+- **Provisional admission** is computed at preview time and is memory-only —
+  it never persists, never charges, and cannot launch anything.
+- **Final admission** is re-evaluated immediately before launch against fresh
+  quota probes (bounded staleness, bounded probe timeout). It persists with
+  reservations charged atomically per quota-window; concurrent admissions in
+  the same quota group serialize so the first reservation is charged exactly
+  once and the loser sees insufficient headroom rather than oversubscribing.
+- Launch paths refuse metered frontier models without valid final admission
+  evidence bound to the exact attempt — direct low-level invocation fails
+  closed. Receipt binding and pinned-model verification apply to the final
+  admission's version, never the provisional one.
+- A failed or superseded launch reconciles its reservation exactly once:
+  zero-effect attempts release, consumption-bearing attempts reconcile as
+  charged. Release requires proven zero usage.
+
+### Terminal outcomes
+
+Worker endings classify into distinct terminal outcomes rather than one
+failure bucket: `success`, `terminal-failure`, `capacity-exhausted`,
+`integrity-violation`, `lost-receipt` ambiguity, and pre-launch dispositions
+(`capacity-deferred`, `capacity-superseded`, `pin-unverified`, `pin-mismatch`,
+`launch-failed`). The classification drives what happens next — a capacity
+death is not a correction, does not increment correction counters, and never
+counts against failure-signature loops.
+
+### Exhaustion quarantine and failover safety
+
+- An observed exhaustion (provider usage-limit error after verified init)
+  records durable `exhaustion` observations per reservation window and
+  quarantines the quota group immediately. Quarantine survives restarts,
+  cannot be lifted by stale probes or resolution records predating the
+  exhaustion, and re-applies if exhaustion recurs after a legitimate lift.
+- **Read-only failover** (research/review) is automatic but bounded: when
+  termination is unambiguous, no valid artifact exists, action evidence shows
+  no externally visible mutation and the checkout fingerprint is unchanged,
+  the coordinator admits a replacement in a family-independent quota group
+  under a fresh attempt id. Failover lineage is persisted and survives
+  resume/reconnect; the bounded failover count (default 1 per task/phase,
+  configurable 0-3) prevents replacement storms.
+- **Mutable implementation failover** is guarded behind authoritative
+  zero-effect evidence; anything ambiguous uses checkpointed handoff or
+  human review rather than silently duplicating a writer.
+- When every alternative shares the quarantined group, the task defers —
+  it never retries the exhausted group, and the deferral is stable across
+  resume passes.
+
+### Usage accounting
+
+- Provider usage is extracted for successful *and* failed attempts — agy
+  step deltas are per-step (non-monotonic), so partial streams are operator
+  evidence only and never normalized into cost.
+- The `usage_observations` ledger keys idempotently by attempt+session;
+  terminal observations supersede partials exactly once. Measured actuals
+  replace admission estimates exactly once at close, atomically. Unknown
+  conversion stays unconverted evidence — never silently zero cost.
+- Manual-window burn projection is replayable and deduped exactly-once per
+  attempt, stamped at consumption time so delayed sweeps charge the rolling
+  windows that were actually consumed. Cache reads are excluded where the
+  provider's accounting already nets them out (verified in production
+  streams).
+
+### Frontier review conservation
+
+Repeat reviews bind exactly to machine-readable prior coverage instead of
+re-reviewing everything at full cost:
+
+- **Exact revision binding** — per-file sha256+mode manifests, symlink-safe
+  hashing, fail-closed state markers for unreadable or unparseable entries.
+  Dispatch binds a single tree snapshot and defers if the checkout mutates
+  mid-dispatch.
+- **Scope classification** — `full`, `focused-delta`, or
+  `lower-cost-independent`. Files whose exact content was reviewed by a
+  satisfying tier and is unchanged chain-carry; open blocking findings
+  re-enter scope (path-bound production findings always, unbound findings
+  escalate the whole review to full). Validation evidence is
+  fingerprint-bound to the checkout it validated.
+- **The assurance floor is structural** — critical/high-tier review
+  requirements never reduce below frontier regardless of scope labels;
+  lower-cost reduction exists only within the SWE tier bounded by the
+  configured effort ceiling.
+- **Coverage validation at close** — every in-scope file must be reviewed or
+  excluded with rationale; production exclusions and contradictory
+  claims-and-disclaimers void coverage. `insufficient-coverage` is a
+  distinct terminal status; two consecutive rounds escalate to human review,
+  and non-evidence rows (capacity/pin/launch bookkeeping) can never reset
+  the consecutive count.
+
 ## Philosophy
 
 1. **No paid API credits, ever.** Missing or broken integrations block the
@@ -74,6 +170,8 @@ hooks:
 
 - `openspec/changes/add-phase-orchestration/` — routing, task continuity,
   supervised execution
+- `openspec/changes/add-capacity-aware-failover/` — capacity admission,
+  failover safety, usage accounting, review conservation
 - `openspec/changes/add-orchestrator-memory/` — four-scope memory hierarchy,
   consolidation, optional Hindsight (specification complete, unimplemented)
 

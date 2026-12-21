@@ -142,6 +142,35 @@ Repository went public on 2026-12-19 after a full audit verified no
 credentials, employer references, machine paths or personal emails exist in
 files or git history.
 
+## Capacity governance invariants (ws1-6, do not weaken)
+
+- **Admission is mandatory for metered frontier launches.** Provisional
+  admissions are memory-only; final admissions re-probe quota within the
+  freshness bound and persist reservations atomically. Same-group concurrent
+  admissions serialize — never bypass `finalize_admission` with direct
+  reservation writes.
+- **Terminal outcomes are distinct states, not one failure bucket.**
+  `capacity-exhausted` never increments correction counters or failure
+  signatures. Pre-launch dispositions never carried a worker and must not
+  count as review/attempt evidence anywhere.
+- **Exhaustion quarantine is durable and immediate.** Do not lift it from
+  probes or resolutions that predate the exhaustion event; re-quarantine on
+  recurrence.
+- **Failover is bounded and lineage-persisted.** Read-only failover requires
+  proven zero effect (no artifact, no mutations, unchanged fingerprint);
+  mutable failover requires authoritative zero-effect evidence or it goes to
+  humans. The bounded count survives resume — never re-derive it from
+  volatile state.
+- **Usage observations are exactly-once.** Terminal supersedes partial by
+  ledger key, measured actuals replace estimates atomically at close, and
+  unknown conversion stays unconverted — never write zero for unknown cost.
+  Burn exports stamp consumption time, not sweep time.
+- **Review conservation never weakens the floor.** Scope reduction is
+  evidence-bound or it fails closed to full review; frontier-tier
+  requirements structurally never reduce below frontier; open blocking
+  findings never drop for malformed content. Coverage validation is exact
+  accounting — contradictory or production-excluding manifests void coverage.
+
 ## Safety gates before live execution
 
 The read-only enforcement matrix is implemented in `subr/integrations.py`.
