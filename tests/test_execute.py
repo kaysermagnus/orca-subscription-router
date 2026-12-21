@@ -2743,6 +2743,17 @@ class TestCapacityFailover(ExecCase):
             WHERE kind='exhaustion'""").fetchall()
         self.assertEqual(sorted(r["window"] for r in rows), ["weekly"])
 
+    def test_deferral_prose_never_narrows_attribution(self):
+        """R3-F5 discrimination: a sentence with limit language AND deferral
+        words AND a duration is recovery guidance, not window identity —
+        deleting the deferral guard must fail this test."""
+        text = "usage limit reached for Claude models. The 5-hour limit refreshes at noon."
+        self.assertEqual(sorted(EX._attribute_exhaustion_windows(text, ["5h", "weekly"])),
+                         ["5h", "weekly"])
+        # control: genuine window identity in the limit sentence narrows
+        identity = "5-hour third-party usage limit reached. Resets in 4h47m24s."
+        self.assertEqual(EX._attribute_exhaustion_windows(identity, ["5h", "weekly"]), ["5h"])
+
     def test_malformed_stream_lines_block_failover(self):
         """F3: unparseable stream lines may hide a mutating step — zero effect
         is unprovable, so the outcome blocks instead of failing over."""

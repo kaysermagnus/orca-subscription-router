@@ -286,7 +286,10 @@ def normalize_agy_terminal(scan, process, now=None):
             return base
         error = terminal.get("error") or terminal.get("status") or "terminal result"
         classification = classify_provider_error(str(error))
-        base["error_text"] = str(error)[:2000]
+        # the slice must be wide enough that attribution evidence in long
+        # multi-window errors survives; narrower truncation can drop a second
+        # exhausted window's identity and under-quarantine
+        base["error_text"] = str(error)[:10000]
         base["finished_reason"] = terminal.get("finished_reason")
         if classification and classification["class"] == "usage-limit":
             base.update(outcome="capacity-exhausted", error_class="usage-limit",

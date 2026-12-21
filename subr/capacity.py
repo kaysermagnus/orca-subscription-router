@@ -1194,7 +1194,16 @@ def record_exhaustion_human_resolution(db, integration, quota_group, windows,
     if isinstance(windows, str) or not windows:
         raise CapacityValidationError(
             ["windows must be a non-empty sequence of window names"])
-    if not all(isinstance(w, str) and w.strip() for w in windows):
+    try:
+        materialized = list(windows)
+    except TypeError:
+        raise CapacityValidationError(
+            ["windows must be a non-empty sequence of window names"]) from None
+    if not all(isinstance(w, str) for w in materialized):
+        raise CapacityValidationError(
+            ["every window must be a string"])
+    windows = [w.strip() for w in materialized]
+    if not windows or not all(windows):
         raise CapacityValidationError(
             ["at least one non-empty window name is required"])
 

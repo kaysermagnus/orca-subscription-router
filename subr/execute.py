@@ -1591,58 +1591,67 @@ def abandon_open_failover_lineage(db, task_id, now=None):
 def _attribute_exhaustion_windows(error_text, candidate_windows):
     """Attribute an exhaustion to the windows its error evidence actually names.
 
-    Recording an exhaustion against every reserved window when the provider
-    error names only the 5-hour window would wedge the shared group until the
-    weekly window resets — over-quarantine that hides genuine capacity. But
-    narrowing must never drop a window that did exhaust: only duration words
-    anchored to the limit phrase itself ('5-hour third-party usage limit',
-    'weekly usage limit') identify windows; duration prose in reset clauses
-    ('Resets in 5 hours') is not window identity and never narrows
-    attribution. Anything ambiguous keeps the conservative all-windows
-    attribution."""
+    Attribution is sentence-scoped because window identity never crosses
+    sentence boundaries: '5-hour third-party usage limit reached' identifies
+    the 5-hour window, while 'Resets in 5 hours' — even in the same error —
+    is reset prose and identifies nothing. A sentence carrying deferral
+    language (reset/wait/retry/try again/refreshes) is never window identity:
+    providers use those sentences for recovery guidance, and treating them as
+    identity under-quarantines the genuinely exhausted windows. Anything
+    ambiguous keeps the conservative all-windows attribution — narrowing is
+    an operational refinement and must never drop a window that did exhaust."""
     candidates = sorted(set(candidate_windows or []))
     if not error_text or len(candidates) <= 1:
         return candidates
     text = error_text.lower()
     hours_identities = set()
-    for match in re.finditer(
-            r"(\d+)\s*-?\s*(hour|day|week)s?(?:ly)?\b(?=\W+(?:[\w-]+\W+){0,3}?limit\b)", text):
-        # duration prose inside a reset clause is never window identity, even
-        # when the sentence later mentions the limit
-        prefix = text[max(0, match.start() - 30):match.start()]
-        if "reset" in prefix:
+    word_identities = set()
+    deferral_words = ("reset", "wait", "retry", "try again", "refresh", "returns")
+    # extraction is not limited to limit-phrase sentences: window vocabulary
+    # anywhere outside deferral guidance must widen attribution — narrowing
+    # past an exhaustion the error mentioned in other words is the unsafe
+    # direction, over-attribution is the safe one
+    # sentence splitting must not fracture decimal numbers ('2.5-hour' is not
+    # window identity at all) — split only at sentence-final punctuation
+    for sentence in re.split(r"(?:(?<!\d)[.\n;!]|[.\n;!](?!\d))+", text):
+        if any(word in sentence for word in deferral_words):
             continue
-        value = int(match.group(1))
-        unit = match.group(2)
-        hours_identities.add(value * {"hour": 1, "day": 24, "week": 168}[unit])
-    word_identities = set(re.findall(
-        r"\b(weekly|daily|monthly)\b(?=\W+(?:[\w-]+\W+){0,3}?limit\b)", text))
+        for match in re.finditer(
+                r"(?<![\d.\w-])(\d+)\s*-?\s*(hours?|hrs?|h\b|days?|d\b|weeks?|wks?|w\b|months?)\b", sentence):
+            value = int(match.group(1))
+            unit = match.group(2)
+            hours_identities.add(value * {"hour": 1, "hr": 1, "h": 1, "day": 24, "d": 24,
+                                          "week": 168, "wk": 168, "w": 168,
+                                          "month": 720}[unit.rstrip("s")])
+        for match in re.finditer(r"\b(weekly|daily|monthly|hourly)\b", sentence):
+            word_identities.add(match.group(1))
     if not hours_identities and not word_identities:
         return candidates
+    word_hours = {"hourly": 1, "daily": 24, "weekly": 168, "monthly": 720}
+    for word in word_identities:
+        hours_identities.add(word_hours[word])
 
     def window_hours(name):
-        hour_match = re.match(r"^(\d+)\s*h", name)
+        hour_match = re.match(r"^(\d+)\s*[- ]?h(?:our)?s?\b", name)
         if hour_match:
             return int(hour_match.group(1))
-        day_match = re.match(r"^(\d+)\s*d", name)
+        day_match = re.match(r"^(\d+)\s*[- ]?d(?:ay)?s?\b", name)
         if day_match:
             return int(day_match.group(1)) * 24
+        week_match = re.match(r"^(\d+)\s*[- ]?w(?:eek)?s?\b", name)
+        if week_match:
+            return int(week_match.group(1)) * 168
         if "week" in name:
             return 168
+        if "month" in name:
+            return 720
         if "day" in name or "daily" in name:
             return 24
         return None
 
-    matched = []
-    for window in candidates:
-        name = window.lower()
-        canonical = window_hours(name)
-        if canonical is not None and canonical in hours_identities:
-            matched.append(window)
-        elif "week" in name and "weekly" in word_identities:
-            matched.append(window)
-        elif ("day" in name or "daily" in name) and "daily" in word_identities:
-            matched.append(window)
+    matched = [window for window in candidates
+               if window_hours(window.lower()) is not None
+               and window_hours(window.lower()) in hours_identities]
     return sorted(set(matched)) if matched else candidates
 
 def evaluate_failover_gates(db, task, row, outcome, checkout, pol, now=None):
@@ -1759,9 +1768,15 @@ def capacity_deferral_evidence(db, task_id):
     gate = data.get("gate_evidence") if isinstance(data.get("gate_evidence"), dict) else {}
     quota_group = gate.get("quota_group") or data.get("quota_group")
     surface["failover_decision"] = data.get("failover_decision")
-    if gate:
-        surface["failover_closures_used"] = gate.get("failover_closures_used")
-        surface["failover_count_bound"] = gate.get("failover_count_bound")
+    # closure evidence lives in gate_evidence for close-time deferrals but at
+    # the top level for dispatch-time backstop deferrals; both are the same
+    # metric and operators need whichever the episode carries
+    closures_used = gate.get("failover_closures_used", data.get("failover_closures_used"))
+    count_bound = gate.get("failover_count_bound", data.get("failover_count_bound"))
+    if closures_used is not None:
+        surface["failover_closures_used"] = closures_used
+    if count_bound is not None:
+        surface["failover_count_bound"] = count_bound
     if data.get("cost_class"):
         surface["cost_class"] = data.get("cost_class")
     if data.get("agent") or data.get("model"):
@@ -1909,8 +1924,7 @@ def close_terminal_outcome(db, task_id, row, outcome, pin, grace, probe_cache=No
                     {"attempt_id": row["id"], "task_id": task_id,
                      "outcome": outcome["outcome"], "detail": outcome.get("detail"),
                      "error_class": outcome.get("error_class"),
-                     "reset_evidence_text": outcome.get("reset_evidence"),
-                     "window_evidence_text": outcome.get("window_evidence")},
+                     "reset_evidence_text": outcome.get("reset_evidence")},
                     reset_ts=reset_map, now=now)
 
         # if this attempt was itself a failover replacement, its chain link is spent
