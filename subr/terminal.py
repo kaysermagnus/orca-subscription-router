@@ -193,10 +193,14 @@ def scan_agy_stream(path):
                             if (not scan["conversation_id"]
                                     and isinstance(event["result"].get("conversation_id"), str)):
                                 scan["conversation_id"] = event["result"]["conversation_id"]
-                        elif event["result"].get("status") != scan["terminal"].get("status"):
+                        elif (event["result"].get("status") != scan["terminal"].get("status")
+                                or _valid_usage(event["result"].get("usage")) != scan["usage"]):
                             # A real CLI emits exactly one terminal result and then ends.
-                            # Contradictory duplicates mean corrupted or tampered evidence:
-                            # distrust the terminal declaration entirely.
+                            # Duplicates that contradict the first declaration — in status
+                            # OR in the usage counters consumption accounting treats as
+                            # authoritative — mean corrupted or tampered evidence: distrust
+                            # the terminal declaration entirely. Byte-identical duplicates
+                            # stay benign.
                             scan["contradictory_terminal"] = True
 
         except OSError as exc:

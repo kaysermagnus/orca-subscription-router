@@ -3382,7 +3382,8 @@ class TestUsageAccounting(ExecCase):
 
     def test_contradictory_terminal_stream_never_normalizes_usage(self):
         """R2-F7: contradictory terminal events corrupt the evidence chain —
-        neither declaration's counters may replace the estimate."""
+        neither declaration's counters may replace the estimate, even when the
+        artifact close path performs the extraction."""
         tid, inv, row, evidence = self.start()
         events = [agy_init_event(self.checkout),
                   {"event": "result", "result": {
@@ -3393,12 +3394,33 @@ class TestUsageAccounting(ExecCase):
                       "conversation_id": "conv-test", "status": "ERROR",
                       "usage": {"input_tokens": 10, "output_tokens": 5}}}]
         self.write_stream(evidence, events)
+        # a valid result artifact forces the artifact close path — extraction
+        # runs and must distrust the contradictory stream. Without it the pass
+        # never closes and every assertion below passes vacuously.
+        artifact_path = evidence["artifact"]
+        os.makedirs(os.path.dirname(artifact_path), exist_ok=True)
+        full = self.db.execute("SELECT phase, role FROM attempts WHERE id=?", (row["id"],)).fetchone()
+        with open(artifact_path, "w") as f:
+            json.dump({"schema_version": 1, "task_id": tid, "attempt_id": row["id"],
+                       "phase": full["phase"], "role": full["role"], "status": "success",
+                       "summary": "ok"}, f)
         before = self.db.execute("""SELECT window, reserved_fraction FROM capacity_reservations
             WHERE attempt_id=? AND status='active'""", (row["id"],)).fetchall()
         estimates = {r["window"]: r["reserved_fraction"] for r in before}
         kwargs = dict(capacity_kwargs(), terminal_probe=probe_state("exited"))
-        EX.resume(self.db, TS.get_task(self.db, tid), self.checkout, inv, self.pol,
+        action, detail = EX.resume(self.db, TS.get_task(self.db, tid), self.checkout, inv, self.pol,
                   self.launcher, allow_supervised_read_only=True, **kwargs)
+        self.assertNotEqual(action, "waiting", detail)
+        attempt = self.db.execute("SELECT usage, evidence, ended_ts FROM attempts WHERE id=?",
+                                  (row["id"],)).fetchone()
+        self.assertIsNotNone(attempt["ended_ts"], "the artifact close must actually happen")
+        close_evidence = json.loads(attempt["evidence"] or "{}")
+        self.assertIn("contradictory", close_evidence.get("usage_extraction_error", ""),
+                      "extraction must record why the counters were distrusted")
+        self.assertIsNone(attempt["usage"])
+        self.assertEqual([r for r in self.usage_rows(row["id"])
+                          if r["kind"] == "terminal-cumulative"], [],
+                         "contradictory counters must never become durable terminal rows")
         after = self.db.execute("""SELECT * FROM capacity_reservations
             WHERE attempt_id=?""", (row["id"],)).fetchall()
         for r in after:
@@ -3474,13 +3496,116 @@ class TestUsageAccounting(ExecCase):
         self.assertIn("terminal usage evidence", detail)
         self.assertEqual(self.usage_rows(row["id"]), [],
                          "a deferred close must not record partial-only accounting prematurely")
-        # process exited but terminal event never flushed → bounded degraded close
-        old = time.time() - 400
-        os.utime(artifact_path, (old, old))
-        kwargs2 = dict(capacity_kwargs(), terminal_probe=probe_state("exited"))
+        # the defer anchor is coordinator-owned and durable
+        anchored = json.loads(self.db.execute("SELECT evidence FROM attempts WHERE id=?",
+                                              (row["id"],)).fetchone()["evidence"] or "{}")
+        self.assertIsInstance(anchored.get("usage_settling_first_observed_ts"), (int, float),
+                              "first observation must persist in attempt evidence")
+        # part 2 (anti-wedge): a lingering worker keeps the artifact mtime fresh
+        # — but the coordinator anchor has aged past grace, so the close must
+        # proceed degraded rather than wait forever
+        os.utime(artifact_path, None)  # worker re-touches: mtime fresh again
+        TS.update_attempt_evidence(self.db, row["id"],
+                                   {"usage_settling_first_observed_ts": time.time() - 400})
+        kwargs2 = dict(capacity_kwargs(), terminal_probe=probe_state("running"))
         action2, detail2 = EX.resume(self.db, TS.get_task(self.db, tid), self.checkout, inv,
                                      self.pol, self.launcher, allow_supervised_read_only=True, **kwargs2)
         self.assertNotEqual(action2, "waiting", detail2)
+        closed = json.loads(self.db.execute("SELECT evidence, ended_ts FROM attempts WHERE id=?",
+                                            (row["id"],)).fetchone()["evidence"] or "{}")
+        self.assertIn("settling grace expired", closed.get("usage_settling_note", ""),
+                      "the degraded close must record why measured usage is absent")
+
+    def test_burn_export_stamps_consumption_time_not_sweep_time(self):
+        """R3-F1: a delayed projection must charge the window the worker
+        actually burned — the stamp is the attempt end, never the sweep time,
+        or rolling windows re-charge expired consumption against fresh ones."""
+        tid, inv, row, evidence = self.start()
+        CAP.record_usage_observations(
+            self.db, row["id"], "antigravity", "Gemini Models", "conv-test",
+            terminal_usage={"input_tokens": 900, "output_tokens": 100, "total_tokens": 1000},
+            capacity_policy=self.pol["capacity"])
+        TS.finish_attempt(self.db, row["id"], "success")
+        old_end = time.time() - 8 * 86400  # closed eight days ago, sweep delayed
+        self.db.execute("UPDATE attempts SET ended_ts=? WHERE id=?", (old_end, row["id"]))
+        self.db.commit()
+        self.assertEqual(EX.export_missing_usage_burns(self.db, now=time.time()), 1)
+        from subr import store
+        burn = [b for b in store.load_burns() if b.get("key") == "subr-attempt:" + row["id"]][0]
+        self.assertAlmostEqual(burn["ts"], old_end, delta=2.0,
+                               msg="the burn must charge the consumption-time window")
+
+    def test_final_close_exports_burn_in_the_closing_pass_itself(self):
+        """R3-F1: the burn for a close must be projected by the end of the very
+        pass that closed it — once a task completes, the terminal-state early
+        return means no later pass can ever pick it up."""
+        tid, inv, row, evidence = self.start()
+        self.write_stream(evidence, [agy_init_event(self.checkout), agy_result_success()])
+        artifact_path = evidence["artifact"]
+        os.makedirs(os.path.dirname(artifact_path), exist_ok=True)
+        full = self.db.execute("SELECT phase, role FROM attempts WHERE id=?", (row["id"],)).fetchone()
+        with open(artifact_path, "w") as f:
+            json.dump({"schema_version": 1, "task_id": tid, "attempt_id": row["id"],
+                       "phase": full["phase"], "role": full["role"], "status": "success",
+                       "summary": "ok"}, f)
+        kwargs = dict(capacity_kwargs(), terminal_probe=probe_state("exited"))
+        action, detail = EX.resume(self.db, TS.get_task(self.db, tid), self.checkout, inv,
+                                   self.pol, self.launcher, allow_supervised_read_only=True, **kwargs)
+        self.assertNotEqual(action, "waiting", detail)
+        self.assertIsNotNone(self.db.execute("SELECT ended_ts FROM attempts WHERE id=?",
+                                             (row["id"],)).fetchone()["ended_ts"])
+        from subr import store
+        burns = [b for b in store.load_burns() if b.get("key") == "subr-attempt:" + row["id"]]
+        self.assertEqual(len(burns), 1,
+                         "the closing pass itself must project the burn — no later pass may be needed")
+        self.assertEqual(burns[0]["tokens"], 1000)
+
+    def test_artifactless_close_exports_burn_in_the_closing_pass_itself(self):
+        """R3-F1: the artifactless terminal close ends its pass with a return
+        and has no explicit post-close export — only the pass-end sweep can
+        project its burn, and it must do so in that very pass: once no
+        non-terminal task remains, no later pass exists to pick it up."""
+        tid, inv, row, evidence = self.start()
+        self.write_stream(evidence, [agy_init_event(self.checkout),
+                                     agy_result_error("provider exploded")])
+        # no result artifact: the close_terminal_outcome path closes the attempt
+        # and returns — the burn must still be projected before the pass ends
+        kwargs = dict(capacity_kwargs(), terminal_probe=probe_state("exited"))
+        action, detail = EX.resume(self.db, TS.get_task(self.db, tid), self.checkout, inv,
+                                   self.pol, self.launcher, allow_supervised_read_only=True, **kwargs)
+        self.assertIsNotNone(self.db.execute("SELECT ended_ts FROM attempts WHERE id=?",
+                                             (row["id"],)).fetchone()["ended_ts"],
+                             f"close must happen: {action} {detail}")
+        from subr import store
+        burns = [b for b in store.load_burns() if b.get("key") == "subr-attempt:" + row["id"]]
+        self.assertEqual(len(burns), 1,
+                         "the pass-end sweep must project closes that end their own pass")
+        self.assertEqual(burns[0]["tokens"], 510)
+
+    def test_pin_mismatch_not_masked_by_usage_settling_defer(self):
+        """R3-F3: integrity evidence dominates settling — a wrong-model worker
+        with a fresh artifact and a live process blocks on pin-mismatch
+        immediately rather than deferring for terminal usage evidence."""
+        tid, inv, row, evidence = self.start()
+        evidence["receipt"]["runtime_pin"] = dict(evidence["receipt"]["runtime_pin"])
+        evidence["receipt"]["runtime_pin"]["status"] = "pending"
+        self.db.execute("UPDATE attempts SET evidence=? WHERE id=?",
+                        (json.dumps(evidence), row["id"]))
+        self.db.commit()
+        self.write_stream(evidence, [agy_init_event(self.checkout, model="gemini-4-neon-low")])
+        artifact_path = evidence["artifact"]
+        os.makedirs(os.path.dirname(artifact_path), exist_ok=True)
+        full = self.db.execute("SELECT phase, role FROM attempts WHERE id=?", (row["id"],)).fetchone()
+        with open(artifact_path, "w") as f:
+            json.dump({"schema_version": 1, "task_id": tid, "attempt_id": row["id"],
+                       "phase": full["phase"], "role": full["role"], "status": "success",
+                       "summary": "ok"}, f)
+        # fresh artifact + provably live process: if the defer ran before the
+        # pin audit this pass would return 'waiting' instead of failing closed
+        kwargs = dict(capacity_kwargs(), terminal_probe=probe_state("running"))
+        action, detail = EX.resume(self.db, TS.get_task(self.db, tid), self.checkout, inv,
+                                   self.pol, self.launcher, allow_supervised_read_only=True, **kwargs)
+        self.assertEqual(action, "pin-mismatch", detail)
 
     def test_cross_key_supersession_when_conversation_arrives_late(self):
         """R2-F8: a partial keyed by the per-attempt fallback (scan before any

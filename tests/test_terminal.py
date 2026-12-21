@@ -436,6 +436,22 @@ class TestReviewDrivenRegressions(TerminalCase):
             process_probe=self.probe("running"), now=time.time())
         self.assertEqual(outcome["outcome"], "succeeded")
 
+    def test_same_status_divergent_usage_duplicates_are_contradictory(self):
+        # consumption accounting treats terminal counters as authoritative —
+        # same-status duplicates that disagree on usage corrupt the evidence
+        # chain exactly like differing statuses do
+        first = result_success()
+        divergent = result_success()
+        divergent["result"]["usage"] = dict(divergent["result"]["usage"],
+                                            input_tokens=999999)
+        path = self.write_stream([init_event(), first, divergent])
+        scan = TM.scan_agy_stream(path)
+        self.assertTrue(scan["contradictory_terminal"])
+        outcome = TM.normalize_terminal_outcome(
+            "antigravity", self.row(), self.evidence(path), "/checkout",
+            process_probe=self.probe("running"), now=time.time())
+        self.assertEqual(outcome["outcome"], "ambiguous")
+
     def test_unnamed_tool_step_is_potentially_mutating(self):
         unnamed = {"event": "step_update", "step_update": {
             "conversation_id": "conv-1", "step_index": 4, "state": "DONE", "step_type": "tool"}}
