@@ -2,6 +2,7 @@
 these tests never launch a real agent."""
 import hashlib
 import json
+import math
 import os
 import sqlite3
 import subprocess
@@ -3606,6 +3607,52 @@ class TestUsageAccounting(ExecCase):
         action, detail = EX.resume(self.db, TS.get_task(self.db, tid), self.checkout, inv,
                                    self.pol, self.launcher, allow_supervised_read_only=True, **kwargs)
         self.assertEqual(action, "pin-mismatch", detail)
+
+    def test_burn_export_rejects_unrepresentable_timestamps(self):
+        """R4-F3: bool/NaN/non-positive caller timestamps never occupy the
+        dedupe key with a burn no window can ever charge."""
+        from subr import store
+        usage = {"input_tokens": 100, "total_tokens": 100}
+        # bool and NaN consumed_ts fall through to the wall clock, never to json NaN
+        self.assertTrue(EX.export_usage_burn("att-ts-1", "antigravity", "m", usage, consumed_ts=True))
+        self.assertTrue(EX.export_usage_burn("att-ts-2", "antigravity", "m", usage, consumed_ts=float("nan")))
+        for key in ("att-ts-1", "att-ts-2"):
+            burn = [b for b in store.load_burns() if b.get("key") == "subr-attempt:" + key][0]
+            self.assertIsInstance(burn["ts"], (int, float))
+            self.assertNotIsInstance(burn["ts"], bool)
+            self.assertTrue(math.isfinite(burn["ts"]) and burn["ts"] > 0)
+
+    def test_post_close_evidence_write_is_noop(self):
+        """R4-F4: a terminal close is immutable — evidence enrichment racing
+        the close from another pass must never mutate the closed record."""
+        tid, inv, row, evidence = self.start()
+        TS.finish_attempt(self.db, row["id"], "success")
+        before = self.db.execute("SELECT evidence FROM attempts WHERE id=?",
+                                 (row["id"],)).fetchone()["evidence"]
+        TS.update_attempt_evidence(self.db, row["id"], {"late_key": "late-value"})
+        after = self.db.execute("SELECT evidence FROM attempts WHERE id=?",
+                                (row["id"],)).fetchone()["evidence"]
+        self.assertEqual(before, after, "closed attempt evidence must be immutable")
+
+    def test_missing_stream_close_records_extraction_marker(self):
+        """R4-F6: a close whose stream log never existed must record why the
+        reservation reconciled on the estimate rather than measured actuals."""
+        tid, inv, row, evidence = self.start()
+        artifact_path = evidence["artifact"]
+        os.makedirs(os.path.dirname(artifact_path), exist_ok=True)
+        full = self.db.execute("SELECT phase, role FROM attempts WHERE id=?", (row["id"],)).fetchone()
+        with open(artifact_path, "w") as f:
+            json.dump({"schema_version": 1, "task_id": tid, "attempt_id": row["id"],
+                       "phase": full["phase"], "role": full["role"], "status": "success",
+                       "summary": "ok"}, f)
+        # no stream written at all — extraction must degrade with explicit evidence
+        kwargs = dict(capacity_kwargs(), terminal_probe=probe_state("exited"))
+        action, detail = EX.resume(self.db, TS.get_task(self.db, tid), self.checkout, inv,
+                                   self.pol, self.launcher, allow_supervised_read_only=True, **kwargs)
+        self.assertNotEqual(action, "waiting", detail)
+        closed = json.loads(self.db.execute("SELECT evidence FROM attempts WHERE id=?",
+                                            (row["id"],)).fetchone()["evidence"] or "{}")
+        self.assertIn("no stream log found", closed.get("usage_extraction_error", ""))
 
     def test_cross_key_supersession_when_conversation_arrives_late(self):
         """R2-F8: a partial keyed by the per-attempt fallback (scan before any

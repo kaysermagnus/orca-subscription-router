@@ -180,10 +180,23 @@ def finish_terminal_attempt(db, attempt_id, status, usage=None, evidence=None,
             # Reconciliation failure must never free or duplicate capacity. Leave the
             # reservation in its prior counted state and make the operator-visible
             # failure part of the attempt evidence instead of crashing resume.
-            TS.update_attempt_evidence(db, attempt_id, {
-                "capacity_reconciliation_error": str(exc),
-                "capacity_reservation_fail_closed": True,
-            })
+            # The merge is inline rather than update_attempt_evidence: this write
+            # happens inside the close transaction where ended_ts is already set,
+            # and the immutability guard on the shared helper exists precisely to
+            # reject writes that are not part of the closing transaction.
+            row = db.execute("SELECT evidence FROM attempts WHERE id=?", (attempt_id,)).fetchone()
+            merged = {}
+            if row is not None and row["evidence"]:
+                try:
+                    loaded = json.loads(row["evidence"])
+                    if isinstance(loaded, dict):
+                        merged = loaded
+                except (TypeError, json.JSONDecodeError):
+                    merged = {}
+            merged["capacity_reconciliation_error"] = str(exc)
+            merged["capacity_reservation_fail_closed"] = True
+            db.execute("UPDATE attempts SET evidence=? WHERE id=?",
+                       (json.dumps(merged, sort_keys=True), attempt_id))
             return {"status": "reconciliation-error", "error": str(exc), "changed": 0}
 
 
@@ -1898,8 +1911,21 @@ def export_usage_burn(attempt_id, agent, model, usage, now=None, consumed_ts=Non
         for burn in store.load_burns():
             if burn.get("key") == key:
                 return False
-        ts = consumed_ts if isinstance(consumed_ts, (int, float)) and not isinstance(consumed_ts, bool) \
-            else (now if isinstance(now, (int, float)) else time.time())
+
+        def _valid_ts(value):
+            return (isinstance(value, (int, float)) and not isinstance(value, bool)
+                    and math.isfinite(value) and value > 0)
+
+        # an unrepresentable caller-supplied stamp (NaN serializes to
+        # non-standard JSON, a bool or non-positive value never falls inside
+        # any window) is ignored rather than written; the wall clock is the
+        # last-resort stamp for direct operational calls
+        if _valid_ts(consumed_ts):
+            ts = consumed_ts
+        elif _valid_ts(now):
+            ts = now
+        else:
+            ts = time.time()
         store.append_burn({
             "ts": ts,
             "sub": agent, "model": model or "unknown",
@@ -1930,8 +1956,13 @@ def export_missing_usage_burns(db, now=None):
     except Exception as exc:
         # the sweep is the only producer of measured burns — a silently failing
         # projection under-accounts the manual windows indefinitely, so the
-        # failure must be operator-visible even though it never wedges resume
-        sys.stderr.write(f"usage burn projection sweep failed: {exc}\n")
+        # failure must be operator-visible even though it never wedges resume.
+        # stderr itself can be a closed pipe in daemon contexts — the diagnostic
+        # must never become the failure it reports.
+        try:
+            sys.stderr.write(f"usage burn projection sweep failed: {exc}\n")
+        except Exception:
+            pass
         return 0
     try:
         # pre-filter keys already projected: one ledger read per sweep instead
@@ -1942,11 +1973,13 @@ def export_missing_usage_burns(db, now=None):
         exported_keys = None  # per-row dedupe inside export_usage_burn still applies
     exported = 0
     for row in rows:
-        if exported_keys is not None and ("subr-attempt:" + row["attempt_id"]) in exported_keys:
-            continue
         try:
+            if exported_keys is not None and ("subr-attempt:" + str(row["attempt_id"])) in exported_keys:
+                continue
             counters = json.loads(row["counters"])
-        except (TypeError, json.JSONDecodeError):
+        except Exception:
+            # one corrupt row must never abort the projection of the rest —
+            # and in the resume finally ANY escape would mask the pass result
             continue
         if isinstance(counters, dict) and export_usage_burn(
                 row["attempt_id"], row["agent"], row["model"], counters, now=now,
@@ -1980,7 +2013,11 @@ def extract_close_usage(row, evidence, session_probe=None):
                     candidate = os.path.join(evidence_dir, f"{row['id']}.agy-stream.jsonl")
                     if os.path.isfile(candidate):
                         stream_path = candidate
-            if stream_path:
+            if not stream_path:
+                # degraded closes must be distinguishable from measured
+                # accounting: reconciliation on the estimate is evidence
+                error = "no stream log found; measured usage unavailable"
+            else:
                 scan = terminalmod.scan_agy_stream(stream_path)
                 if scan.get("contradictory_terminal"):
                     # contradictory terminal events corrupt the whole evidence
@@ -1995,9 +2032,11 @@ def extract_close_usage(row, evidence, session_probe=None):
                 if scan.get("scan_error") and usage is None and not error:
                     error = "stream scan incomplete: " + str(scan["scan_error"])[:160]
                 elif usage is None and not error and not scan.get("terminal"):
-                    # degraded closes must be distinguishable from measured
-                    # accounting: reconciliation on the estimate is evidence
                     error = "stream has no terminal event; measured usage unavailable"
+                elif usage is None and not error:
+                    # a terminal event without valid counters is degradation too —
+                    # distinguish it from both measured accounting and a missing flush
+                    error = "terminal event carries no valid usage counters"
         elif row["agent"] == "devin":
             probe = session_probe or terminalmod.devin_session_probe
             session = probe(evidence.get("receipt") or {}, evidence)
@@ -2222,8 +2261,13 @@ def resume(db, task, checkout, inventory, pol, launcher, root=None, now=None,
         # Closes end their pass with returns, and the terminal-state early
         # return precedes any in-pass sweep placement — without the finally, the
         # last close of a completing task could never export once no
-        # non-terminal task remains to resume. Internally exception-safe.
-        export_missing_usage_burns(db, now=now)
+        # non-terminal task remains to resume. Internally exception-safe, and
+        # the outer guard keeps even an unforeseen defect there from masking
+        # the pass result or an in-flight exception.
+        try:
+            export_missing_usage_burns(db, now=now)
+        except Exception:
+            pass
 
 
 def _resume_impl(db, task, checkout, inventory, pol, launcher, root=None, now=None,
@@ -2398,11 +2442,14 @@ def _resume_impl(db, task, checkout, inventory, pol, launcher, root=None, now=No
             runtime = receipt.get("runtime_pin") or {}
             merged_pin = dict(runtime)
             merged_pin.update(audit)
-            receipt["runtime_pin"] = merged_pin
-            if pin.get("catalog") and not receipt.get("model_verification"):
-                receipt["model_verification"] = pin["catalog"]
-            TS.update_attempt_evidence(db, row["id"], {"receipt": receipt})
-            evidence["receipt"] = receipt
+            if merged_pin != runtime or (pin.get("catalog") and not receipt.get("model_verification")):
+                # skipping the writeback when the audit adds nothing avoids a
+                # write transaction per settling poll tick
+                receipt["runtime_pin"] = merged_pin
+                if pin.get("catalog") and not receipt.get("model_verification"):
+                    receipt["model_verification"] = pin["catalog"]
+                TS.update_attempt_evidence(db, row["id"], {"receipt": receipt})
+                evidence["receipt"] = receipt
 
         # usage-evidence settling (ws5): the agy terminal result event — the
         # only authoritative consumption evidence — flushes with the worker's
@@ -2484,10 +2531,6 @@ def _resume_impl(db, task, checkout, inventory, pol, launcher, root=None, now=No
                                     usage_fractions=success_fractions)
             fresh = TS.get_task(db, task_id)
             action, detail = reconcile(db, fresh, artifact, pol)
-        # project this close's measured burn before any same-pass dispatch
-        # decision reads frontier_fraction — the finally-sweep would otherwise
-        # export it only after the dispatch admission already ran
-        export_missing_usage_burns(db, now=now)
         task = TS.get_task(db, task_id)
         if task["state"] in TS.ACTIVE_STATES and task["phase"] == "checks":
             vaction, vdetail = run_validation(

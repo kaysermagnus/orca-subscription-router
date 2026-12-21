@@ -480,7 +480,10 @@ def update_attempt_evidence(db, attempt_id, patch):
         except json.JSONDecodeError:
             evidence = {"corrupt_prior_evidence": row["evidence"]}
         evidence.update(patch)
-        db.execute("UPDATE attempts SET evidence=? WHERE id=?",
+        # a terminal close is immutable: evidence enrichment racing a concurrent
+        # close must never mutate the closed record — the close either merged
+        # this write (write landed first) or the write is obsolete
+        db.execute("UPDATE attempts SET evidence=? WHERE id=? AND ended_ts IS NULL",
                    (json.dumps(evidence, sort_keys=True), attempt_id))
 
 
