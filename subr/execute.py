@@ -1587,7 +1587,6 @@ def abandon_open_failover_lineage(db, task_id, now=None):
     return len(rows)
 
 
-
 def evaluate_failover_gates(db, task, row, outcome, checkout, pol, now=None):
     """Effect-aware failover decision for a proven-terminal capacity exhaustion.
 
@@ -1710,6 +1709,12 @@ def capacity_deferral_evidence(db, task_id):
     closure_candidates = [v for v in (gate.get("failover_closures_used"),
                                       data.get("failover_closures_used"))
                           if isinstance(v, int) and not isinstance(v, bool)]
+    # the live durable metric is always at least as current as any recorded
+    # evidence: closures only accumulate, and a thin retry episode may slide
+    # the close event carrying the count past the merge window entirely
+    phase = data.get("phase")
+    if isinstance(phase, str) and phase:
+        closure_candidates.append(capacity_exhausted_closures(db, task_id, phase))
     if closure_candidates:
         surface["failover_closures_used"] = max(closure_candidates)
     count_bound = gate.get("failover_count_bound")
@@ -1851,8 +1856,8 @@ def close_terminal_outcome(db, task_id, row, outcome, pin, grace, probe_cache=No
             # direction of a wrong narrow is workers launched into genuinely
             # exhausted capacity. The wedge cost of over-attribution is bounded
             # by window reset times and mitigated by cross-family failover.
-            quarantine_windows = sorted(set(
-                reservation_windows or sorted(admission_windows.keys())))
+            quarantine_windows = sorted(
+                set(reservation_windows) | set(admission_windows.keys()))
             # Machine reset evidence comes only from structured provider probe
             # data captured in the admission windows — never parsed from prose.
             reset_map = {}

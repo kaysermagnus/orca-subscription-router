@@ -48,7 +48,6 @@ _RESET_PATTERN = re.compile(
     # and newline-separated numbers belong to unrelated text
     r"resets in ((?:\d+[ \t]*(?:hours?|days?|minutes?|seconds?|[dhms](?![a-z]))[ \t]*)+)",
     re.IGNORECASE)
-_WINDOW_PATTERN = re.compile(r"(\d+)[ -](hour|day|week)(?:ly)?\b", re.IGNORECASE)
 _RATE_LIMIT_PATTERN = re.compile(
     r"\b429\b|rate[ -]?limit|too many requests", re.IGNORECASE)
 
@@ -58,7 +57,7 @@ def classify_provider_error(text):
 
     Returns ``usage-limit`` only for high-confidence structured or tightly
     patterned exhaustion evidence; bare HTTP 429/rate-limiting stays generic.
-    Reset/window evidence is preserved as raw provider text when present.
+    Reset evidence is preserved as raw provider text when present.
     """
     if not isinstance(text, str) or not text.strip():
         return None

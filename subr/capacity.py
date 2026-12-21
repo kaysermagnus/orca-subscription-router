@@ -1187,10 +1187,16 @@ def record_exhaustion_human_resolution(db, integration, quota_group, windows,
     per-attempt reservation bookkeeping resolutions never do. Windows with
     reset evidence still require reset passage plus a post-reset probe."""
     now = time.time() if now is None else now
+    problems = []
+    for label, value in (("integration", integration), ("quota_group", quota_group),
+                         ("actor", actor)):
+        if not isinstance(value, str) or not value.strip():
+            problems.append(f"{label} must be a non-empty string")
     if not isinstance(note, str) or not note.strip():
-        raise CapacityValidationError(
-            ["a recorded human resolution requires evidence notes; "
-             "an empty resolution would lift quarantine on nothing"])
+        problems.append("a recorded human resolution requires evidence notes; "
+                        "an empty resolution would lift quarantine on nothing")
+    if problems:
+        raise CapacityValidationError(problems)
     if isinstance(windows, str) or not windows:
         raise CapacityValidationError(
             ["windows must be a non-empty sequence of window names"])

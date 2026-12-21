@@ -1284,6 +1284,8 @@ class TestResolveReservationCli(CapacityCase):
             WHERE attempt_id='att-cli'""").fetchall()
         self.assertTrue(rows)
         self.assertTrue(all(r["status"] == "human-resolved" for r in rows))
+        self.assertTrue(all(r["resolution"] == "supersede-consumption" for r in rows),
+                        "persisted resolution column must carry the attested kind")
         obs = self.db.execute("""SELECT kind, evidence FROM quota_observations
             WHERE kind='human-resolution'""").fetchall()
         self.assertEqual(len(obs), len(rows))
@@ -1299,6 +1301,17 @@ class TestResolveReservationCli(CapacityCase):
                                       "--resolution", "supersede-consumption", "--note", "second"])
         self.assertEqual(code, 0)
         self.assertIn("no unresolved reservations", out)
+
+    def test_resolve_reservation_reports_capacity_error_cleanly(self):
+        """A whitespace actor passes argparse but fails capacity validation —
+        the CLI must report the error, not a traceback."""
+        code, out, err = self._run_cli([
+            "resolve-reservation", "att-cli",
+            "--resolution", "supersede-consumption",
+            "--note", "evidence", "--actor", "   "])
+        self.assertEqual(code, 2)
+        self.assertIn("error:", err)
+        self.assertNotIn("Traceback", err)
 
     def test_resolve_reservation_rejects_whitespace_note(self):
         code, out, err = self._run_cli([
