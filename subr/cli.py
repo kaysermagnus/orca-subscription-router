@@ -556,6 +556,30 @@ def cmd_resolve_exhaustion(args):
     return 0
 
 
+def cmd_resolve_reservation(args):
+    db = _open_store()
+    if db is None:
+        return 1
+    if not args.note or not args.note.strip():
+        print("error: --note carrying the resolution evidence is required", file=sys.stderr)
+        return 2
+    try:
+        resolved = capmod.human_resolve_attempt_reservations(
+            db, args.attempt, actor=args.actor or "operator",
+            resolution=args.resolution, note=args.note)
+    except capmod.CapacityReservationError as exc:
+        problems = exc.args[0] if exc.args and isinstance(exc.args[0], list) else [str(exc)]
+        print("error: " + "; ".join(str(p) for p in problems), file=sys.stderr)
+        return 2
+    if not resolved:
+        print(f"{args.attempt}: no unresolved reservations")
+        return 0
+    print(f"{args.attempt}: {resolved} reservation(s) recorded as human-resolved "
+          f"({args.resolution}); the resolution never releases consumption evidence — "
+          "the rows remain visible as resolved")
+    return 0
+
+
 def cmd_models(args):
     cfg = store.load_config()
     providers.discover_devin(cfg)
@@ -722,6 +746,16 @@ def main(argv=None):
                     help="the resolution evidence: what the operator verified and how")
     sp.add_argument("--actor", default=None)
     sp.set_defaults(fn=cmd_resolve_exhaustion)
+
+    sp = sub.add_parser("resolve-reservation",
+                        help="record a human resolution of an attempt's counted reservations")
+    sp.add_argument("attempt", help="attempt id whose reservations are resolved")
+    sp.add_argument("--resolution", required=True,
+                    choices=["release-zero-usage", "supersede-consumption", "dismiss-inconsistent"],
+                    help="the resolution kind being attested; the note carries the evidence")
+    sp.add_argument("--note", required=True, help="the resolution evidence")
+    sp.add_argument("--actor", default=None)
+    sp.set_defaults(fn=cmd_resolve_reservation)
 
     sp = sub.add_parser("models", help="list configured subscriptions/models/capabilities")
     sp.set_defaults(fn=cmd_models)

@@ -1247,6 +1247,71 @@ class TestReservationPrimitives(CapacityCase):
 
 
 
+class TestResolveReservationCli(CapacityCase):
+    """The operator surface directs users to human resolution — the CLI
+    command must exist, record the resolution through the capacity machinery,
+    and reject evidence-free invocations."""
+
+    def setUp(self):
+        super().setUp()
+        self.repo = TS.resolve_repo(self.db, self.tmp)
+        self.task_id = TS.create_task(self.db, self.repo, "reservation cli")
+        TS.record_attempt(self.db, self.task_id, "att-cli", "review", "review",
+                          "antigravity", "claude-opus-5-5")
+        record = valid_admission(self.task_id, "att-cli")
+        record["id"] = "adm-cli"
+        record["lineage_id"] = "adl-cli"
+        CAP.finalize_admission(self.db, record)
+        rows = self.db.execute("SELECT id FROM capacity_reservations WHERE attempt_id='att-cli'").fetchall()
+        self.assertTrue(rows, "fixture must create reservations")
+
+    def _run_cli(self, argv):
+        import io
+        from contextlib import redirect_stdout, redirect_stderr
+        from subr import cli
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            code = cli.main(argv)
+        return code, out.getvalue(), err.getvalue()
+
+    def test_resolve_reservation_records_human_resolution(self):
+        code, out, err = self._run_cli([
+            "resolve-reservation", "att-cli",
+            "--resolution", "supersede-consumption",
+            "--note", "worker verified dead; consumption counted already"])
+        self.assertEqual(code, 0, err)
+        rows = self.db.execute("""SELECT status, resolution FROM capacity_reservations
+            WHERE attempt_id='att-cli'""").fetchall()
+        self.assertTrue(rows)
+        self.assertTrue(all(r["status"] == "human-resolved" for r in rows))
+        obs = self.db.execute("""SELECT kind, evidence FROM quota_observations
+            WHERE kind='human-resolution'""").fetchall()
+        self.assertEqual(len(obs), len(rows))
+        evidence = json.loads(obs[0]["evidence"])
+        self.assertIn("worker verified dead", evidence["note"])
+        self.assertEqual(evidence["resolution"], "supersede-consumption")
+        self.assertIn("human-resolved", out)
+
+    def test_resolve_reservation_second_run_reports_none(self):
+        self._run_cli(["resolve-reservation", "att-cli",
+                       "--resolution", "supersede-consumption", "--note", "first"])
+        code, out, _ = self._run_cli(["resolve-reservation", "att-cli",
+                                      "--resolution", "supersede-consumption", "--note", "second"])
+        self.assertEqual(code, 0)
+        self.assertIn("no unresolved reservations", out)
+
+    def test_resolve_reservation_rejects_whitespace_note(self):
+        code, out, err = self._run_cli([
+            "resolve-reservation", "att-cli",
+            "--resolution", "supersede-consumption", "--note", "   "])
+        self.assertEqual(code, 2)
+        self.assertIn("evidence", err)
+        rows = self.db.execute("""SELECT status FROM capacity_reservations
+            WHERE attempt_id='att-cli'""").fetchall()
+        self.assertTrue(all(r["status"] == "active" for r in rows),
+                        "rejected invocation must not mutate reservations")
+
+
 class TestNestedReconcileAtomicity(CapacityCase):
     """DF1: a reconcile failure inside an outer transaction must not commit
     partial per-window updates — nested units compose as savepoints."""
