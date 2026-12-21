@@ -39,5 +39,5 @@
 
 ## 7. Release checks
 
-- [ ] 7.1 Document capacity admission, terminal outcomes, failover safety, quota groups, usage accounting and review conservation in README, AGENTS and the router skill.
-- [ ] 7.2 Run the full test matrix and strict OpenSpec validation. Perform a fake-provider end-to-end drill of verified init followed by quota exhaustion, automatic read-only failover, usage dedupe, concurrent admission serialization and deferred same-group alternatives without launching live workers in tests.
+- [x] 7.1 Document capacity admission, terminal outcomes, failover safety, quota groups, usage accounting and review conservation in README, AGENTS and the router skill.
+- [x] 7.2 Run the full test matrix and strict OpenSpec validation. Perform a fake-provider end-to-end drill of verified init followed by quota exhaustion, automatic read-only failover, usage dedupe, concurrent admission serialization and deferred same-group alternatives without launching live workers in tests.

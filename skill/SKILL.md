@@ -40,6 +40,10 @@ subr burn devin --acus 0.25 --session <id>
 subr limit set claude.h5 44000
 subr models                   # configured models with family/tier/context metadata
 subr doctor
+subr resolve-exhaustion <group> --windows <w1,w2> --note "<evidence>"
+    # lift quarantine — only windows without reset evidence are liftable
+subr resolve-reservation <attempt-id> --resolution <release-zero-usage|supersede-consumption|dismiss-inconsistent> --note "<evidence>"
+    # reconcile a stranded reservation
 ```
 
 ## Orchestrated execution
@@ -52,6 +56,7 @@ subr run --task "..."         # create task + dispatch first phase (async)
 subr tasks status [--all]     # progress, owners, blockers — never launches
 subr resume <task-id>         # reconcile artifacts, advance or dispatch next
 subr approve <task-id>        # approve current plan revision (critical gate)
+                              # or the exact opt-in capacity cost awaiting approval
 subr answer <task-id> --text "..."   # answer a waiting prompt
 subr abandon <task-id>        # end task, release ownership
 subr review <task-id> [--frontier]   # independent review of current diff
@@ -64,6 +69,24 @@ critical→frontier A plans, SWE Max implements, frontier B reviews (different
 vendor family — same family through different providers does not count).
 Critical edits wait for `subr approve`.
 
+## Capacity semantics operators see
+
+- `deferred` with "quarantined" means a quota group died of observed
+  exhaustion — it recovers when the window resets or the quarantine is
+  legitimately lifted, not by retrying. `subr resume` is stable on these:
+  no retry storm.
+- `capacity-exhausted` attempts are quota deaths, not task failures — they
+  never consume correction budget. Read-only phases fail over automatically
+  (bounded, default once per phase) into a group outside the quarantined one;
+  implementations go to humans unless zero effect is authoritatively proven.
+- Every metered frontier launch charges a reservation at admission. Crashed
+  coordinators reconcile on the next pass — usage is exactly-once, and
+  unknown conversion shows as unconverted evidence, never zero.
+- Review cost shrinks across correction rounds when coverage is exact:
+  unchanged files chain-carry their prior review, open findings re-enter
+  scope. High/critical reviews never drop below frontier regardless —
+  conservation narrows files, never the assurance floor.
+
 ## Coordination invariants
 
 - Workers report ONLY through JSON result artifacts; a terminal receipt or a
@@ -75,6 +98,7 @@ Critical edits wait for `subr approve`.
   dispatch and treats any modification as a blocking integrity violation.
 - Failure loops are bounded: 2 same-signature failures trigger frontier
   diagnosis, 1 post-diagnosis correction, 5 total correction attempts cap.
+  Capacity deaths are not failures and never consume this budget.
 - A changed plan invalidates critical approval. Corrections re-run validation
   and review. Counters survive resume.
 - Orchestrator state: `$SUBR_HOME/orchestrator/` (or `~/.local/share/subr/
