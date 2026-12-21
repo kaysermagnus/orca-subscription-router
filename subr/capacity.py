@@ -1021,7 +1021,13 @@ def finalize_admission(db, record, supersedes=None, now=None, eligibility=None):
 
 def _usage_counter(counters, key):
     value = (counters or {}).get(key)
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return 0.0
+    try:
+        if not math.isfinite(value):
+            return 0.0
+    except (OverflowError, TypeError):
+        # ints too large to convert are corrupt evidence, not consumption
         return 0.0
     return max(0.0, float(value))
 
@@ -1057,10 +1063,16 @@ def usage_window_fractions(units, conversion_cfg, windows):
         if not _finite_number(rate) or rate <= 0:
             return None
         rates[window] = rate
+    fractions = {window: min(1.0, units / rates[window]) for window in windows}
     # clamp at 1.0: no window can be more than fully consumed, and an
     # unclamped over-unit fraction would fail reconciliation validation and
-    # wedge the close path — full consumption is the conservative reading
-    return {window: min(1.0, units / rates[window]) for window in windows}
+    # wedge the close path — full consumption is the conservative reading.
+    # the other bound is validation failure too: a fraction underflowing to
+    # 0.0 (absurd weight/rate magnitude combinations) is unconvertible
+    # evidence, not consumption — the reservation estimate stands
+    if any(fraction <= 0 for fraction in fractions.values()):
+        return None
+    return fractions
 
 
 def record_usage_observations(db, attempt_id, integration, quota_group, session_identity,
@@ -1068,20 +1080,28 @@ def record_usage_observations(db, attempt_id, integration, quota_group, session_
                               capacity_policy=None, now=None):
     """Persist raw provider usage counters for one attempt idempotently.
 
-    Keyed by attempt plus provider session identity and kind: reapplying
-    identical terminal evidence is a no-op, partial rows roll forward to the
-    latest observed partial counters, and a terminal-cumulative row supersedes
-    the partial row for the same attempt/session — the partial remains as raw
-    evidence but normalized accounting never adds it separately. When the
-    conversion configuration covers every reserved window the cumulative row
-    normalizes into window fractions for the admission ledger; otherwise the
-    counters remain visible as unconverted evidence — never zero cost.
+    Keyed by attempt plus provider session identity and kind. Terminal
+    cumulative counters are the only authoritative consumption evidence:
+    agy step-level usage is per-step (not session-cumulative), so partial
+    observations can never reconstruct session consumption — they are raw
+    operator evidence only, never normalized into the admission ledger.
+    Normalizing incomplete evidence would let a single step's counters
+    replace the conservative reservation estimate downward, which is the
+    fail-unsafe direction.
 
-    Returns a summary dict with the rows, the conversion state and any
-    normalized usage fractions."""
+    Reapplying identical terminal evidence is a true no-op: the first
+    application's conversion decision is immutable, and the durable row's
+    stored fractions are returned so a crashed close can still reconcile.
+    A conflicting terminal rewrite is evidence corruption — durable counters
+    are never silently rewritten and no fractions are produced. Unknown
+    conversion remains visible unconverted evidence — never zero cost."""
     now = time.time() if now is None else now
     if not _nonempty_str(session_identity):
-        session_identity = "unknown-session"
+        # per-attempt stable fallback: a shared placeholder would let the same
+        # attempt's rows key differently across applications as scan evidence
+        # arrives (supersession split), while distinct attempts must never
+        # collapse onto one another — the attempt id is the correct grain
+        session_identity = "attempt:" + str(attempt_id)
     for label, counters in (("terminal_usage", terminal_usage), ("partial_usage", partial_usage)):
         if counters is not None and not isinstance(counters, dict):
             raise CapacityReservationError([label + " must be an object of raw counters"])
@@ -1096,18 +1116,7 @@ def record_usage_observations(db, attempt_id, integration, quota_group, session_
             WHERE attempt_id=? AND session_identity=? AND kind=?""",
             (attempt_id, session_identity, kind)).fetchone()
         if existing is not None:
-            if kind == "terminal-cumulative":
-                # terminal cumulative counters are immutable provider evidence:
-                # identical reapplication is the no-op the spec requires; a
-                # conflicting rewrite is evidence corruption, never silent truth
-                if json.loads(existing["counters"]) != counters:
-                    result["conflict"] = True
-                return existing["id"], False
-            if json.loads(existing["counters"]) != counters:
-                db.execute("""UPDATE usage_observations SET counters=?, observed_ts=?
-                    WHERE id=? AND superseded_by IS NULL""",
-                    (_canonical_json(counters), now, existing["id"]))
-            return existing["id"], False
+            return existing, False
         row_id = "uso-" + uuid.uuid4().hex[:16]
         db.execute("""INSERT INTO usage_observations
             (id, attempt_id, integration, quota_group, session_identity, kind,
@@ -1115,68 +1124,96 @@ def record_usage_observations(db, attempt_id, integration, quota_group, session_
             VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
             (row_id, attempt_id, integration, quota_group, session_identity, kind,
              _canonical_json(counters), "pending", None, now, None, now))
-        return row_id, True
+        return {"id": row_id}, True
 
     def work():
-        if isinstance(partial_usage, dict) and partial_usage:
-            result["partial_id"], _ = upsert("partial", partial_usage)
-        terminal_id = None
+        terminal_row = None
         if isinstance(terminal_usage, dict) and terminal_usage:
-            terminal_id, _ = upsert("terminal-cumulative", terminal_usage)
-            result["terminal_id"] = terminal_id
-            # cumulative supersedes partial: the partial row stays as raw
-            # evidence but is excluded from normalized accounting
-            partial_row = db.execute("""SELECT * FROM usage_observations
+            terminal_row, inserted = upsert("terminal-cumulative", terminal_usage)
+            result["terminal_id"] = terminal_row["id"]
+            if not inserted:
+                durable_counters = json.loads(terminal_row["counters"])
+                if durable_counters != terminal_usage:
+                    # conflicting terminal counters are evidence corruption:
+                    # the durable row keeps its original counters and whatever
+                    # conversion the first application decided — never silently
+                    # rewritten, never normalized from the conflicting input
+                    result["conflict"] = True
+                    result["conversion"] = terminal_row["conversion"]
+                    return result
+                # identical reapplication is a true no-op: the first
+                # application's decision is immutable; return the durable
+                # state so a crashed close can still reconcile exactly once.
+                # first complete any supersession bookkeeping a crash between
+                # the terminal insert and the supersession update left undone —
+                # idempotent, so a fully-applied first pass is unaffected
+                db.execute("""UPDATE usage_observations SET superseded_by=?
+                    WHERE attempt_id=? AND session_identity=? AND kind='partial'
+                      AND superseded_by IS NULL""",
+                    (terminal_row["id"], attempt_id, session_identity))
+                result["conversion"] = terminal_row["conversion"]
+                normalized = terminal_row["normalized"]
+                if terminal_row["conversion"] == "normalized" and normalized:
+                    try:
+                        result["usage_fractions"] = (json.loads(normalized) or {}).get("fractions")
+                    except (TypeError, json.JSONDecodeError):
+                        result["usage_fractions"] = None
+                return result
+
+        if isinstance(partial_usage, dict) and partial_usage:
+            partial_row, _ = upsert("partial", partial_usage)
+            result["partial_id"] = partial_row["id"]
+            # partials are raw evidence only: roll the counters forward for
+            # operator visibility, but never normalize per-step deltas
+            if partial_row.get("counters") and json.loads(partial_row["counters"]) != partial_usage:
+                db.execute("""UPDATE usage_observations SET counters=?, observed_ts=?
+                    WHERE id=? AND superseded_by IS NULL""",
+                    (_canonical_json(partial_usage), now, partial_row["id"]))
+            db.execute("""UPDATE usage_observations SET conversion='unconverted'
+                WHERE id=? AND conversion='pending'""", (partial_row["id"],))
+
+        # supersession is evidence hygiene: once a terminal cumulative row
+        # exists for the attempt/session, partial rows are redundant —
+        # including partials that arrive after the terminal
+        if terminal_row is not None:
+            partial_existing = db.execute("""SELECT * FROM usage_observations
                 WHERE attempt_id=? AND session_identity=? AND kind='partial'
                   AND superseded_by IS NULL""", (attempt_id, session_identity)).fetchone()
-            if partial_row is not None:
+            if partial_existing is not None:
                 db.execute("UPDATE usage_observations SET superseded_by=? WHERE id=?",
-                           (terminal_id, partial_row["id"]))
+                           (terminal_row["id"], partial_existing["id"]))
+                result["superseded"] = True
+        else:
+            durable_terminal = db.execute("""SELECT * FROM usage_observations
+                WHERE attempt_id=? AND session_identity=? AND kind='terminal-cumulative'""",
+                (attempt_id, session_identity)).fetchone()
+            if durable_terminal is not None and result["partial_id"] is not None:
+                db.execute("""UPDATE usage_observations SET superseded_by=? WHERE id=?
+                    AND superseded_by IS NULL""", (durable_terminal["id"], result["partial_id"]))
                 result["superseded"] = True
 
-        # normalization consumes only the authoritative counters: terminal
-        # cumulative when present, otherwise the latest partial — never both
-        authoritative = None
-        authoritative_id = None
-        if terminal_id is not None and isinstance(terminal_usage, dict):
-            authoritative = terminal_usage
-            authoritative_id = terminal_id
-        elif result["partial_id"] is not None and isinstance(partial_usage, dict):
-            authoritative = partial_usage
-            authoritative_id = result["partial_id"]
-        if authoritative is None:
+        if terminal_row is None:
             return result
 
-        if result["conflict"]:
-            # conflicting terminal counters are evidence corruption: the
-            # durable row keeps its original counters and whatever conversion
-            # the first application decided, so normalizing from the
-            # conflicting input would write inconsistent evidence. Report the
-            # durable state but return no fractions — the estimate stands.
-            durable = db.execute("SELECT conversion FROM usage_observations WHERE id=?",
-                                 (authoritative_id,)).fetchone()
-            result["conversion"] = durable["conversion"] if durable is not None else None
-            result["usage_fractions"] = None
-            return result
-
+        # first application of terminal cumulative evidence: normalize once
         windows = [r["window"] for r in db.execute(
             "SELECT DISTINCT window FROM capacity_reservations WHERE attempt_id=?",
             (attempt_id,)).fetchall()]
         weights = (capacity_policy or {}).get("cost_weights") or {}
         conversion_cfg = ((((capacity_policy or {}).get("quota_conversion_units_per_window") or {})
                            .get(integration) or {}).get(quota_group) or {})
-        units = weighted_usage_units(authoritative, weights)
+        units = weighted_usage_units(terminal_usage, weights)
         fractions = usage_window_fractions(units, conversion_cfg, windows)
-        if fractions is not None and units > 0:
+        if fractions is not None and units > 0 and math.isfinite(units):
             normalized = {"weighted_units": units, "fractions": fractions,
-                          "source_counters": authoritative}
+                          "source_counters": terminal_usage}
             db.execute("""UPDATE usage_observations SET conversion='normalized', normalized=?
-                WHERE id=?""", (_canonical_json(normalized), authoritative_id))
+                WHERE id=?""", (_canonical_json(normalized), terminal_row["id"]))
             result["conversion"] = "normalized"
             result["usage_fractions"] = fractions
         else:
             db.execute("""UPDATE usage_observations SET conversion='unconverted'
-                WHERE id=? AND conversion='pending'""", (authoritative_id,))
+                WHERE id=? AND conversion='pending'""", (terminal_row["id"],))
             result["conversion"] = "unconverted"
         return result
 
@@ -1290,11 +1327,24 @@ def reconcile_crash_stale_reservations(db, probe_cache=None, now=None):
     for row in rows:
         proof = _durable_zero_usage_proof(row["evidence"])
         zero_usage = proof is not None
+        # measured actuals recorded before the crash take precedence over the
+        # dispatch estimate: reconciliation is once-only, so the sweep is the
+        # last chance to apply them — a normalized terminal-cumulative row is
+        # authoritative complete evidence regardless of which session keyed it
+        usage_fractions = None
+        usage_row = db.execute("""SELECT normalized FROM usage_observations
+            WHERE attempt_id=? AND kind='terminal-cumulative' AND conversion='normalized'
+            ORDER BY observed_ts DESC LIMIT 1""", (row["attempt_id"],)).fetchone()
+        if usage_row is not None and usage_row["normalized"]:
+            try:
+                usage_fractions = (json.loads(usage_row["normalized"]) or {}).get("fractions")
+            except (TypeError, json.JSONDecodeError):
+                usage_fractions = None
         try:
             outcome = reconcile_attempt_reservations(
                 db, row["attempt_id"], terminal=True, zero_usage=zero_usage,
                 proof=proof, terminal_ts=row["ended_ts"], now=now,
-                probe_cache=probe_cache)
+                probe_cache=probe_cache, usage_fractions=usage_fractions)
         except (CapacityReservationError, CapacityValidationError) as exc:
             result["errors"].append({"attempt_id": row["attempt_id"], "error": str(exc)})
             continue

@@ -42,6 +42,45 @@ class TestLayout(StoreCase):
         self.assertNotEqual(os.path.dirname(store.burns_path()), os.path.dirname(TS.db_path()))
 
 
+class TestMigrationUpgradePath(StoreCase):
+    """v2 databases (every real user database before ws5) must upgrade in
+    place with pre-existing rows intact — the migration is pure additive."""
+
+    def test_v2_to_v3_upgrade_preserves_data(self):
+        # build a v2 database: fresh schema then walk back the version marker
+        # and drop the v3 table, exactly the pre-ws5 on-disk shape
+        self.db.execute("DROP TABLE IF EXISTS usage_observations")
+        self.db.execute("UPDATE meta SET value='2' WHERE key='schema_version'")
+        self.db.commit()
+        self.assertEqual(TS.schema_version(self.db), 2)
+        # seed representative v2 rows
+        task_id = TS.create_task(self.db, self.repo(), "upgrade-path probe", "implement")
+        self.db.execute("""INSERT INTO attempts
+            (id, task_id, agent, model, status, evidence)
+            VALUES ('att-v2', ?, 'antigravity', 'gemini-4-neon', 'pending', '{}')""",
+            (task_id,))
+        self.db.commit()
+        # upgrade path: migrate() must step 2→3 without touching existing rows
+        TS.migrate(self.db)
+        self.assertEqual(TS.schema_version(self.db), 3)
+        tables = {r[0] for r in self.db.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+        self.assertIn("usage_observations", tables)
+        row = self.db.execute("SELECT id, task_id FROM attempts WHERE id='att-v2'").fetchone()
+        self.assertIsNotNone(row, "pre-existing v2 rows must survive the upgrade")
+        fetched = TS.get_task(self.db, task_id)
+        self.assertEqual(fetched["request"], "upgrade-path probe")
+        # the v3 table is immediately usable under its constraints
+        self.db.execute("""INSERT INTO usage_observations
+            (id, attempt_id, integration, quota_group, session_identity, kind,
+             counters, conversion, normalized, observed_ts, superseded_by, created_ts)
+            VALUES ('uso-1', 'att-v2', 'antigravity', 'Gemini Models', 'conv-1',
+                    'terminal-cumulative', '{}', 'pending', NULL, 1.0, NULL, 1.0)""")
+        self.db.commit()
+        dup = self.db.execute("SELECT COUNT(*) FROM usage_observations").fetchone()[0]
+        self.assertEqual(dup, 1)
+
+
 class TestTasks(StoreCase):
     def test_create_and_get(self):
         tid = TS.create_task(self.db, self.repo(), "implement feature x", level="medium",

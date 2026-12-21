@@ -1449,10 +1449,41 @@ def recover_ambiguous_launch(db, task, checkout, row, evidence, recovery_launche
         f" (handle {handle})" if handle else "")
 
 
-def block_invalid_artifact(db, task_id, attempt_id, detail, probe_cache=None):
+def finish_with_usage(db, row, evidence, status, pol, probe_cache=None,
+                      session_probe=None, now=None):
+    """Close a post-launch attempt with usage accounting in the caller's transaction.
+
+    Every terminal close of a launched metered worker records whatever provider
+    counters the evidence chain carries — malformed artifacts, pin failures and
+    integrity violations all consume real capacity before the evidence problem
+    is detected. Extraction and accounting degrade conservatively: failures are
+    evidence, never a wedge, never zero cost."""
+    now = time.time() if now is None else now
+    usage, partial, conversation, extraction_error = \
+        extract_close_usage(row, evidence, session_probe=session_probe)
+    fractions, patch = usage_accounting_for_close(
+        db, row["id"], usage, partial, conversation, pol, now, agent=row["agent"])
+    close_evidence = dict(patch) if patch else {}
+    if extraction_error:
+        close_evidence["usage_extraction_error"] = extraction_error
+    if export_usage_burn(row["id"], row["agent"], row["model"], usage, now=now):
+        close_evidence["usage_burn_exported"] = True
+    finish_terminal_attempt(db, row["id"], status,
+                            usage=usage if isinstance(usage, dict) else None,
+                            evidence=close_evidence or None,
+                            probe_cache=probe_cache,
+                            usage_fractions=fractions)
+
+
+def block_invalid_artifact(db, task_id, attempt_id, detail, probe_cache=None,
+                           row=None, evidence=None, pol=None, session_probe=None, now=None):
     """Close a malformed/inconsistent completion channel without silent retry."""
     with TS.write_transaction(db):
-        finish_terminal_attempt(db, attempt_id, "invalid-artifact", probe_cache=probe_cache)
+        if row is not None and isinstance(evidence, dict):
+            finish_with_usage(db, row, evidence, "invalid-artifact", pol,
+                              probe_cache=probe_cache, session_probe=session_probe, now=now)
+        else:
+            finish_terminal_attempt(db, attempt_id, "invalid-artifact", probe_cache=probe_cache)
         fresh = TS.get_task(db, task_id)
         TS.transition(db, task_id, fresh["version"], "coordinator", "invalid-artifact",
                       {"detail": detail}, state="blocked", owner=None,
@@ -1460,10 +1491,15 @@ def block_invalid_artifact(db, task_id, attempt_id, detail, probe_cache=None):
     return "invalid-artifact", detail
 
 
-def block_pin_failure(db, task_id, attempt_id, status, detail, probe_cache=None):
+def block_pin_failure(db, task_id, attempt_id, status, detail, probe_cache=None,
+                      row=None, evidence=None, pol=None, session_probe=None, now=None):
     """Close an attempt whose model evidence is contradicted or unprovable."""
     with TS.write_transaction(db):
-        finish_terminal_attempt(db, attempt_id, status, probe_cache=probe_cache)
+        if row is not None and isinstance(evidence, dict):
+            finish_with_usage(db, row, evidence, status, pol,
+                              probe_cache=probe_cache, session_probe=session_probe, now=now)
+        else:
+            finish_terminal_attempt(db, attempt_id, status, probe_cache=probe_cache)
         fresh = TS.get_task(db, task_id)
         TS.transition(db, task_id, fresh["version"], "coordinator", status,
                       {"detail": detail}, state="blocked", owner=None,
@@ -1798,34 +1834,127 @@ def capacity_operator_summary(db):
     }
 
 
+def export_usage_burn(attempt_id, agent, model, usage, now=None):
+    """Append measured terminal token consumption to the manual-window burn ledger.
+
+    The legacy manual windows (weekly/monthly token budgets in subscriptions.json)
+    deplete through burns.jsonl, and frontier_fraction — read by plan selection and
+    dispatch ordering — is computed from them. Terminal cumulative counters are
+    complete session evidence, so the export happens whether or not provider-fraction
+    conversion is configured. Dedupe is by attempt key: replay never double-counts.
+    Partial-only evidence never exports — per-step counters cannot reconstruct
+    session consumption."""
+    if not isinstance(usage, dict) or not usage:
+        return False
+    try:
+        total = usage.get("total_tokens")
+        if not isinstance(total, (int, float)) or isinstance(total, bool) or total <= 0:
+            total = sum(v for k, v in usage.items()
+                        if k.endswith("_tokens") and isinstance(v, (int, float))
+                        and not isinstance(v, bool) and v > 0)
+        if not total:
+            return False
+        from subr import store
+        key = "subr-attempt:" + attempt_id
+        for burn in store.load_burns():
+            if burn.get("key") == key:
+                return False
+        store.append_burn({
+            "ts": now if isinstance(now, (int, float)) else time.time(),
+            "sub": agent, "model": model or "unknown",
+            "tokens": int(round(total)),
+            "key": key,
+            "note": "measured terminal usage for closed orchestrated attempt",
+        })
+        return True
+    except Exception:
+        # the burn ledger is additive visibility evidence; an export failure
+        # must never wedge the close — the reservation accounting already ran
+        return False
+
+
+def extract_close_usage(row, evidence, session_probe=None):
+    """Best-effort provider usage extraction for a closing attempt.
+
+    Returns (usage, partial_usage, conversation_id, error). Extraction failure
+    degrades to no counters with the error captured for close evidence — the
+    reservation estimate then stands (conservative), never zero cost, and the
+    failure stays diagnosable rather than silent."""
+    usage = None
+    partial = None
+    conversation = None
+    error = None
+    try:
+        if row["agent"] == "antigravity":
+            stream_path = ((evidence.get("receipt") or {}).get("runtime_pin") or {}).get("stream_log")
+            if isinstance(stream_path, str) and os.path.isfile(stream_path):
+                scan = terminalmod.scan_agy_stream(stream_path)
+                if isinstance(scan.get("usage"), dict):
+                    usage = scan["usage"]
+                partial = scan.get("partial_usage")
+                conversation = scan.get("conversation_id")
+                if scan.get("scan_error") and usage is None:
+                    error = "stream scan incomplete: " + str(scan["scan_error"])[:160]
+        elif row["agent"] == "devin":
+            probe = session_probe or terminalmod.devin_session_probe
+            session = probe(evidence.get("receipt") or {}, evidence)
+            if isinstance(session, dict) and isinstance(session.get("usage"), dict):
+                usage = session["usage"]
+                conversation = session.get("session_id")
+    except Exception as exc:
+        usage = partial = conversation = None
+        error = f"{type(exc).__name__}: {exc}"[:200]
+    return usage, partial, conversation, error
+
+
 def usage_accounting_for_close(db, attempt_id, usage, partial_usage, conversation_id,
-                               pol, now):
-    """Record raw usage observations for a closing metered attempt exactly once.
+                               pol, now, agent=None):
+    """Record raw usage observations for a closing attempt exactly once.
 
     Returns (usage_fractions, evidence_patch): the normalized fractions for
     reservation reconciliation and the accounting summary for close evidence.
-    Both None when no counters exist or the attempt is unmetered — absence of
-    evidence is never zero cost, the reservation estimate simply stands."""
-    admission_row = db.execute("""SELECT * FROM capacity_admissions
-        WHERE attempt_id=? AND status='final'
-        ORDER BY version DESC LIMIT 1""", (attempt_id,)).fetchone()
-    if admission_row is None or not (usage or partial_usage):
+    Fractions are None when conversion is unknown or the attempt is unmetered —
+    absence of evidence is never zero cost, the reservation estimate stands.
+    Raw counters persist even without a capacity admission (devin and any
+    future metered surface): the spec requires usage evidence for successful
+    and failed attempts, keyed by attempt plus provider session identity.
+    Accounting failure degrades to no fractions with the error in evidence —
+    it must never wedge the close."""
+    if not (usage or partial_usage):
         return None, None
-    result = CAP.record_usage_observations(
-        db, attempt_id, admission_row["integration"], admission_row["quota_group"],
-        conversation_id or "unknown-session",
-        terminal_usage=usage,
-        partial_usage=partial_usage if isinstance(partial_usage, dict) else None,
-        capacity_policy=(pol or {}).get("capacity") if isinstance(pol, dict) else None,
-        now=now)
-    patch = {"usage_accounting": {
-        "conversion": result.get("conversion"),
-        "superseded": result.get("superseded"),
-        "conflict": result.get("conflict"),
-        "terminal_id": result.get("terminal_id"),
-        "partial_id": result.get("partial_id"),
-    }}
-    return result.get("usage_fractions"), patch
+    try:
+        admission_row = db.execute("""SELECT * FROM capacity_admissions
+            WHERE attempt_id=? AND status='final'
+            ORDER BY version DESC LIMIT 1""", (attempt_id,)).fetchone()
+        if admission_row is not None:
+            integration = admission_row["integration"]
+            quota_group = admission_row["quota_group"]
+        else:
+            integration = agent or "unknown"
+            quota_group = None
+        # absent conversation evidence passes through as None: the persistence
+        # layer keys it stably per-attempt rather than collapsing distinct
+        # attempts onto a shared placeholder
+        result = CAP.record_usage_observations(
+            db, attempt_id, integration, quota_group,
+            conversation_id if isinstance(conversation_id, str) and conversation_id else None,
+            terminal_usage=usage,
+            partial_usage=partial_usage if isinstance(partial_usage, dict) else None,
+            capacity_policy=(pol or {}).get("capacity") if isinstance(pol, dict) else None,
+            now=now)
+        patch = {"usage_accounting": {
+            "conversion": result.get("conversion"),
+            "superseded": result.get("superseded"),
+            "conflict": result.get("conflict"),
+            "terminal_id": result.get("terminal_id"),
+            "partial_id": result.get("partial_id"),
+        }}
+        return result.get("usage_fractions"), patch
+    except Exception as exc:
+        return None, {"usage_accounting": {
+            "error": f"{type(exc).__name__}: {exc}"[:200],
+            "degraded": "reservation estimate stands; accounting failure is not zero cost",
+        }}
 
 
 def close_terminal_outcome(db, task_id, row, outcome, pin, grace, probe_cache=None,
@@ -1867,9 +1996,11 @@ def close_terminal_outcome(db, task_id, row, outcome, pin, grace, probe_cache=No
         # visible unconverted evidence rather than zero cost.
         usage_fractions, usage_patch = usage_accounting_for_close(
             db, row["id"], usage, outcome.get("partial_usage"),
-            outcome.get("conversation_id"), pol, now)
+            outcome.get("conversation_id"), pol, now, agent=row["agent"])
         if usage_patch:
             evidence.update(usage_patch)
+        if export_usage_burn(row["id"], row["agent"], row["model"], usage, now=now):
+            evidence["usage_burn_exported"] = True
         finish_terminal_attempt(db, row["id"], status, usage=usage, evidence=evidence,
                                 terminal_ts=outcome.get("terminal_ts"), probe_cache=probe_cache,
                                 usage_fractions=usage_fractions)
@@ -2029,7 +2160,8 @@ def resume(db, task, checkout, inventory, pol, launcher, root=None, now=None,
                                        f"waiting for it to settle for {row['id']}")
                 return block_invalid_artifact(
                     db, task_id, row["id"],
-                    "result artifact exists but is not valid JSON", probe_cache=quota_probe_cache)
+                    "result artifact exists but is not valid JSON", probe_cache=quota_probe_cache,
+                    row=row, evidence=evidence, pol=pol, session_probe=session_probe, now=now)
             if row["status"] == "launch-ambiguous" or not evidence.get("receipt"):
                 recovered, action, detail = recover_ambiguous_launch(
                     db, task, checkout, row, evidence, recovery_launcher)
@@ -2045,7 +2177,9 @@ def resume(db, task, checkout, inventory, pol, launcher, root=None, now=None,
                     pin = completion_pin_status(row, evidence, checkout, pin_auditor)
                 except launchmod.PinMismatchError as exc:
                     return block_pin_failure(db, task_id, row["id"], "pin-mismatch", str(exc),
-                                  probe_cache=quota_probe_cache)
+                                  probe_cache=quota_probe_cache,
+                                  row=row, evidence=evidence, pol=pol,
+                                  session_probe=session_probe, now=now)
                 audit = pin.get("audit")
                 if pin["status"] == "verified" and isinstance(audit, dict):
                     current = evidence.get("receipt") or {}
@@ -2093,7 +2227,9 @@ def resume(db, task, checkout, inventory, pol, launcher, root=None, now=None,
                                                   checkout=checkout, pol=pol, now=now)
                 if pin["status"] == "unsupported":
                     return block_pin_failure(db, task_id, row["id"], "pin-unverified", pin["detail"],
-                                  probe_cache=quota_probe_cache)
+                                  probe_cache=quota_probe_cache,
+                                  row=row, evidence=evidence, pol=pol,
+                                  session_probe=session_probe, now=now)
                 if outcome["outcome"] == "ambiguous":
                     return "waiting", (f"terminal evidence is ambiguous for {row['id']}; "
                                        "not dispatching a duplicate: " + outcome.get("detail", ""))
@@ -2116,18 +2252,24 @@ def resume(db, task, checkout, inventory, pol, launcher, root=None, now=None,
         problems.extend(artifact_file_problems(target, expected_target, row, evidence))
         if problems:
             return block_invalid_artifact(db, task_id, row["id"], "; ".join(problems),
-                                       probe_cache=quota_probe_cache)
+                                       probe_cache=quota_probe_cache,
+                                       row=row, evidence=evidence, pol=pol,
+                                       session_probe=session_probe, now=now)
 
         try:
             pin = completion_pin_status(row, evidence, checkout, pin_auditor)
         except launchmod.PinMismatchError as exc:
             return block_pin_failure(db, task_id, row["id"], "pin-mismatch", str(exc),
-                                  probe_cache=quota_probe_cache)
+                                  probe_cache=quota_probe_cache,
+                                  row=row, evidence=evidence, pol=pol,
+                                  session_probe=session_probe, now=now)
         if pin["status"] == "pending":
             return "waiting", "runtime model pin evidence is pending: " + pin["detail"]
         if pin["status"] != "verified":
             return block_pin_failure(db, task_id, row["id"], "pin-unverified", pin["detail"],
-                                  probe_cache=quota_probe_cache)
+                                  probe_cache=quota_probe_cache,
+                                  row=row, evidence=evidence, pol=pol,
+                                  session_probe=session_probe, now=now)
         audit = pin.get("audit")
         if isinstance(audit, dict):
             receipt = dict(evidence.get("receipt") or {})
@@ -2143,46 +2285,38 @@ def resume(db, task, checkout, inventory, pol, launcher, root=None, now=None,
         cp_ok, cp_detail = verify_readonly_integrity(checkout, artifact, evidence)
         if not cp_ok:
             with TS.write_transaction(db):
-                finish_terminal_attempt(db, row["id"], "integrity-violation",
-                                        probe_cache=quota_probe_cache)
+                finish_with_usage(db, row, evidence, "integrity-violation", pol,
+                                  probe_cache=quota_probe_cache,
+                                  session_probe=session_probe, now=now)
                 fresh = TS.get_task(db, task_id)
                 TS.transition(db, task_id, fresh["version"], "coordinator", "integrity-violation",
                               {"detail": cp_detail}, state="blocked", owner=None,
                               next_action="human review required: read-only phase modified the checkout")
             return "integrity-violation", cp_detail
-        # --- usage accounting (ws5) for the success path: extraction is
-        # best-effort additive evidence — a scan failure degrades to the
-        # reservation estimate standing (conservative), never wedges the close.
-        success_usage = None
-        success_partial = None
-        success_conversation = None
-        try:
-            if row["agent"] == "antigravity":
-                stream_path = ((evidence.get("receipt") or {}).get("runtime_pin") or {}).get("stream_log")
-                if isinstance(stream_path, str) and os.path.isfile(stream_path):
-                    scan = terminalmod.scan_agy_stream(stream_path)
-                    if isinstance(scan.get("usage"), dict):
-                        success_usage = scan["usage"]
-                    success_partial = scan.get("partial_usage")
-                    success_conversation = scan.get("conversation_id")
-            elif row["agent"] == "devin":
-                session = terminalmod.devin_session_probe(
-                    evidence.get("receipt") or {}, evidence)
-                if isinstance(session, dict) and isinstance(session.get("usage"), dict):
-                    success_usage = session["usage"]
-                    success_conversation = session.get("session_id")
-        except Exception:
-            success_usage = success_partial = success_conversation = None
-        success_fractions, success_patch = usage_accounting_for_close(
-            db, row["id"], success_usage, success_partial, success_conversation, pol, now)
-        close_evidence = dict(success_patch) if success_patch else None
-        finish_terminal_attempt(db, row["id"], artifact["status"],
-                                usage=success_usage if isinstance(success_usage, dict) else None,
-                                evidence=close_evidence,
-                                probe_cache=quota_probe_cache,
-                                usage_fractions=success_fractions)
-        fresh = TS.get_task(db, task_id)
-        action, detail = reconcile(db, fresh, artifact, pol)
+        # --- usage accounting (ws5) for the artifact close, atomic with the
+        # attempt close, reservation reconciliation and task transition: a
+        # crash inside the unit leaves no half-applied ledger state, and the
+        # restart sweep reconciles from the durable usage rows exactly once.
+        success_usage, success_partial, success_conversation, extraction_error = \
+            extract_close_usage(row, evidence, session_probe=session_probe)
+        with TS.write_transaction(db):
+            success_fractions, success_patch = usage_accounting_for_close(
+                db, row["id"], success_usage, success_partial, success_conversation, pol, now,
+                agent=row["agent"])
+            close_evidence = dict(success_patch) if success_patch else {}
+            if extraction_error:
+                close_evidence["usage_extraction_error"] = extraction_error
+            if export_usage_burn(row["id"], row["agent"], row["model"], success_usage, now=now):
+                close_evidence["usage_burn_exported"] = True
+            if not close_evidence:
+                close_evidence = None
+            finish_terminal_attempt(db, row["id"], artifact["status"],
+                                    usage=success_usage if isinstance(success_usage, dict) else None,
+                                    evidence=close_evidence,
+                                    probe_cache=quota_probe_cache,
+                                    usage_fractions=success_fractions)
+            fresh = TS.get_task(db, task_id)
+            action, detail = reconcile(db, fresh, artifact, pol)
         task = TS.get_task(db, task_id)
         if task["state"] in TS.ACTIVE_STATES and task["phase"] == "checks":
             vaction, vdetail = run_validation(

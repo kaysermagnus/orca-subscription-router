@@ -76,6 +76,15 @@ def classify_provider_error(text):
     }
 
 
+def _finite_counter(value):
+    """OverflowError-safe finite check: math.isfinite raises for ints too
+    large to convert to float, and such counters are corrupt evidence anyway."""
+    try:
+        return math.isfinite(value)
+    except (OverflowError, TypeError):
+        return False
+
+
 def _valid_usage(raw):
     if not isinstance(raw, dict):
         return None
@@ -83,7 +92,7 @@ def _valid_usage(raw):
     for key, value in raw.items():
         if isinstance(value, bool) or not isinstance(value, (int, float)):
             continue
-        if not math.isfinite(value) or value < 0:
+        if not _finite_counter(value) or value < 0:
             continue
         usage[str(key)] = value
     return usage or None
@@ -137,6 +146,10 @@ def scan_agy_stream(path):
                             scan["conversation_id"] = event["conversation_id"]
                     elif kind == "step_update" and isinstance(event.get("step_update"), dict):
                         step = event["step_update"]
+                        if not scan["conversation_id"]:
+                            candidate = step.get("conversation_id") or event.get("conversation_id")
+                            if isinstance(candidate, str) and candidate:
+                                scan["conversation_id"] = candidate
                         if step.get("usage"):
                             scan["partial_usage_observed"] = True
                             partial = _valid_usage(step.get("usage"))
@@ -355,6 +368,8 @@ def normalize_devin_terminal(process, session):
             base["session"] = session
             if isinstance(session.get("usage"), dict):
                 base["usage"] = session["usage"]
+            if isinstance(session.get("session_id"), str) and session["session_id"]:
+                base["conversation_id"] = session["session_id"]
         return base
     reason = process.get("reason") if isinstance(process, dict) else None
     base.update(outcome="ambiguous",
@@ -424,7 +439,8 @@ def _devin_usage_counters(usage_json):
     if not isinstance(parsed, dict):
         return None
     counters = {key: value for key, value in parsed.items()
-                if isinstance(value, (int, float)) and not isinstance(value, bool) and value >= 0}
+                if isinstance(value, (int, float)) and not isinstance(value, bool)
+                and value >= 0 and _finite_counter(value)}
     return counters or None
 
 
