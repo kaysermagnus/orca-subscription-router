@@ -40,6 +40,8 @@ subr burn devin --acus 0.25 --session <id>
 subr limit set claude.h5 44000
 subr models                   # configured models with family/tier/context metadata
 subr doctor
+subr resolve-exhaustion <group> --note "<evidence>"   # lift quarantine, evidence required
+subr resolve-reservation <attempt-id>                  # reconcile a stranded reservation
 ```
 
 ## Orchestrated execution
@@ -72,7 +74,7 @@ Critical edits wait for `subr approve`.
   no retry storm.
 - `capacity-exhausted` attempts are quota deaths, not task failures — they
   never consume correction budget. Read-only phases fail over automatically
-  (bounded, default once per phase) into a family-independent group;
+  (bounded, default once per phase) into a group outside the quarantined one;
   implementations go to humans unless zero effect is authoritatively proven.
 - Every metered frontier launch charges a reservation at admission. Crashed
   coordinators reconcile on the next pass — usage is exactly-once, and

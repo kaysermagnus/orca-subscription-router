@@ -13,6 +13,9 @@ subr status                            # quota windows across all providers
 subr route --task "fix the flaky test" # single-model pick, advisory
 subr plan  --task "migrate the auth"   # read-only multi-phase preview
 subr run   --task "..."                # supervised multi-agent execution
+subr resolve-exhaustion <group>        # lift quarantine with recovery evidence
+subr resolve-reservation <attempt>     # reconcile a stranded reservation
+subr approve <task-id>                 # plan approval; exact capacity cost too
 ```
 
 - **Usage tracking** — rolling/calendar window arithmetic per provider, burns
@@ -36,8 +39,10 @@ silently burns the fleet.
 
 ### Admission
 
-- **Provisional admission** is computed at preview time and is memory-only —
-  it never persists, never charges, and cannot launch anything.
+- **Preview-time evaluation** is memory-only — it never persists, never
+  charges, and cannot launch anything. **Provisional admissions** persist at
+  dispatch time so the final admission can supersede them exactly once, but
+  they charge nothing and cannot launch either.
 - **Final admission** is re-evaluated immediately before launch against fresh
   quota probes (bounded staleness, bounded probe timeout). It persists with
   reservations charged atomically per quota-window; concurrent admissions in
@@ -55,11 +60,14 @@ silently burns the fleet.
 
 Worker endings classify into distinct terminal outcomes rather than one
 failure bucket: `success`, `terminal-failure`, `capacity-exhausted`,
-`integrity-violation`, `lost-receipt` ambiguity, and pre-launch dispositions
-(`capacity-deferred`, `capacity-superseded`, `pin-unverified`, `pin-mismatch`,
-`launch-failed`). The classification drives what happens next — a capacity
-death is not a correction, does not increment correction counters, and never
-counts against failure-signature loops.
+`integrity-violation`, post-launch pin outcomes (`pin-unverified`,
+`pin-mismatch` — the worker ran but its model evidence is unproven or wrong),
+`launch-ambiguous` (the receipt is lost and the worker's fate cannot be
+proven), and pre-launch dispositions (`capacity-deferred`,
+`capacity-superseded`, `launch-failed`, `launch-unsupported`). The
+classification drives what happens next — a capacity death is not a
+correction, does not increment correction counters, and never counts against
+failure-signature loops.
 
 ### Exhaustion quarantine and failover safety
 
@@ -71,10 +79,13 @@ counts against failure-signature loops.
 - **Read-only failover** (research/review) is automatic but bounded: when
   termination is unambiguous, no valid artifact exists, action evidence shows
   no externally visible mutation and the checkout fingerprint is unchanged,
-  the coordinator admits a replacement in a family-independent quota group
-  under a fresh attempt id. Failover lineage is persisted and survives
-  resume/reconnect; the bounded failover count (default 1 per task/phase,
-  configurable 0-3) prevents replacement storms.
+  the coordinator admits a replacement outside the quarantined quota group
+  under a fresh attempt id. Family independence is a separate, stricter
+  constraint that applies only to review/diagnose roles on
+  independence-required tasks — it is not what failover group exclusion means.
+  Failover lineage is persisted and survives resume/reconnect; the bounded
+  failover count (default 1 per task/phase, configurable 0-3) prevents
+  replacement storms.
 - **Mutable implementation failover** is guarded behind authoritative
   zero-effect evidence; anything ambiguous uses checkpointed handoff or
   human review rather than silently duplicating a writer.

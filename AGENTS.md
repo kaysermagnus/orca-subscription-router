@@ -144,11 +144,12 @@ files or git history.
 
 ## Capacity governance invariants (ws1-6, do not weaken)
 
-- **Admission is mandatory for metered frontier launches.** Provisional
-  admissions are memory-only; final admissions re-probe quota within the
-  freshness bound and persist reservations atomically. Same-group concurrent
-  admissions serialize — never bypass `finalize_admission` with direct
-  reservation writes.
+- **Admission is mandatory for metered frontier launches.** Preview-time
+  evaluation is memory-only; provisional admissions persist at dispatch so
+  final admissions can supersede them exactly once; final admissions re-probe
+  quota within the freshness bound and charge reservations atomically.
+  Same-group concurrent admissions serialize — never bypass
+  `finalize_admission` with direct reservation writes.
 - **Terminal outcomes are distinct states, not one failure bucket.**
   `capacity-exhausted` never increments correction counters or failure
   signatures. Pre-launch dispositions never carried a worker and must not
