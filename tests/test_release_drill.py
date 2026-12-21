@@ -244,6 +244,9 @@ class TestReleaseDrill(ExecCase):
         reservations = self.db.execute(
             "SELECT status FROM capacity_reservations WHERE attempt_id=?",
             (first_attempt,)).fetchall()
+        self.assertEqual(len(reservations), 2,
+                         "the admitted launch carries both window reservations — "
+                         "an empty set would make the reconciliation check vacuous")
         self.assertTrue(all(r["status"] == "reconciled" for r in reservations),
                         "consumption-bearing death reconciles, never releases")
 
@@ -308,8 +311,9 @@ class TestReleaseDrill(ExecCase):
             "conv-test", terminal_usage={"input_tokens": 99999, "output_tokens": 0})
         self.assertTrue(conflict_pass.get("conflict"),
                         "a conflicting terminal rewrite must flag evidence corruption")
-        self.assertIsNone(conflict_pass.get("usage_fractions"),
-                          "corruption never yields consumption fractions")
+        # fraction immutability under conflict is only discriminating with
+        # configured conversion rates — covered in test_capacity; here the
+        # drill asserts the corruption flag and exact counter preservation
         rows_after_conflict = self.db.execute(
             "SELECT COUNT(*) c FROM usage_observations WHERE attempt_id=?",
             (first_attempt,)).fetchone()["c"]
@@ -318,10 +322,9 @@ class TestReleaseDrill(ExecCase):
         durable = self.db.execute(
             "SELECT counters FROM usage_observations WHERE id=?",
             (close_row["id"],)).fetchone()
-        self.assertIn("500", durable["counters"],
-                      "durable counters survive the conflicting rewrite")
-        self.assertNotIn("99999", durable["counters"],
-                         "the conflicting rewrite is never silently applied")
+        self.assertEqual(json.loads(durable["counters"]), terminal_counters,
+                         "durable counters survive the conflicting rewrite exactly — "
+                         "never silently rewritten, even partially")
         # burn-export dedupe: measured consumption reaches the manual-window
         # ledger at most once per attempt key across repeated resume passes
         from subr import store as burnstore
@@ -356,7 +359,9 @@ class TestReleaseDrill(ExecCase):
         # excluded as unmapped while the others stayed quarantined
         deferred_event = self.db.execute(
             "SELECT data FROM events WHERE task_id=? AND kind='capacity-deferred' "
-            "ORDER BY ts DESC LIMIT 1", (tid,)).fetchone()
+            "ORDER BY id DESC LIMIT 1", (tid,)).fetchone()
+        self.assertIsNotNone(deferred_event,
+                             "the failover deferral must persist a capacity-deferred event")
         alternatives = (json.loads(deferred_event["data"]) or {}).get("alternatives", [])
         self.assertEqual({a["model"] for a in alternatives},
                          {"gemini-4-neon", "gemini-4-flash", "claude-opus-5-5", "gpt-5.5"},

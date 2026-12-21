@@ -1026,6 +1026,48 @@ class TestReservationPrimitives(CapacityCase):
             terminal_ts=200.0, now=202.0)
         self.assertEqual(self.reservation_rows(), before)
 
+    def test_conflicting_terminal_rewrite_never_rewrites_durable_normalization(self):
+        """Regression (ws7 review round 3): with conversion rates configured the
+        first terminal application normalizes fractions; a conflicting rewrite
+        of the same key must flag corruption while leaving durable counters,
+        conversion state and normalization exactly as first written — a
+        fall-through or silent rewrite would re-normalize consumption evidence
+        from fabricated counters, the fail-unsafe direction."""
+        CAP.finalize_admission(self.db, self.admission())
+        conversion_policy = {
+            "quota_conversion_units_per_window": {
+                "antigravity": {"Claude and GPT models": {"5h": 1000.0, "weekly": 10000.0}},
+            },
+        }
+        counters = {"input_tokens": 500, "output_tokens": 10, "total_tokens": 510}
+        first = CAP.record_usage_observations(
+            self.db, "att-base", "antigravity", "Claude and GPT models", "conv-1",
+            terminal_usage=counters, capacity_policy=conversion_policy, now=100.0)
+        self.assertEqual(first.get("conversion"), "normalized",
+                         "configured conversion normalizes the first application")
+        self.assertIsNotNone(first.get("usage_fractions"))
+        row_before = self.db.execute(
+            "SELECT * FROM usage_observations WHERE id=?", (first["terminal_id"],)).fetchone()
+        conflict = CAP.record_usage_observations(
+            self.db, "att-base", "antigravity", "Claude and GPT models", "conv-1",
+            terminal_usage={"input_tokens": 99999, "output_tokens": 99999},
+            capacity_policy=conversion_policy, now=200.0)
+        self.assertTrue(conflict.get("conflict"),
+                        "conflicting terminal counters must flag evidence corruption")
+        self.assertIsNone(conflict.get("usage_fractions"),
+                          "the conflicting rewrite produces no fractions of its own")
+        row_after = self.db.execute(
+            "SELECT * FROM usage_observations WHERE id=?", (first["terminal_id"],)).fetchone()
+        self.assertEqual(row_after["counters"], row_before["counters"],
+                         "durable counters are never silently rewritten")
+        self.assertEqual(row_after["conversion"], row_before["conversion"],
+                         "the first application's conversion decision is immutable")
+        self.assertEqual(row_after["normalized"], row_before["normalized"],
+                         "durable normalization survives the conflicting rewrite exactly")
+        count = self.db.execute(
+            "SELECT COUNT(*) c FROM usage_observations WHERE attempt_id='att-base'").fetchone()["c"]
+        self.assertEqual(count, 1, "conflicting rewrites never create shadow rows")
+
     def test_unknown_conversion_terminal_usage_becomes_bounded_nonexclusive_deduction(self):
         record = self.admission(fractions={"5h": None, "weekly": None},
                                 remaining={"5h": 0.5, "weekly": 0.5})
