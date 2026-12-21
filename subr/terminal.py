@@ -99,7 +99,7 @@ def scan_agy_stream(path):
     scan = {
         "path": path, "present": False, "malformed_events": 0,
         "init_seen": False, "terminal": None, "terminal_index": None,
-        "usage": None, "partial_usage_observed": False,
+        "usage": None, "partial_usage_observed": False, "partial_usage": None,
         "mutating_actions": [], "conversation_id": None,
         "contradictory_terminal": False, "scan_error": None,
         "_mutating_seen": set(),
@@ -139,6 +139,11 @@ def scan_agy_stream(path):
                         step = event["step_update"]
                         if step.get("usage"):
                             scan["partial_usage_observed"] = True
+                            partial = _valid_usage(step.get("usage"))
+                            if partial:
+                                # rolling latest partial counters: for a crashed
+                                # worker these are the only consumption evidence
+                                scan["partial_usage"] = partial
                         # Any observed invocation of a non-readonly tool is mutating-action
                         # evidence, including ACTIVE steps that never reached DONE: a worker
                         # killed mid-write leaves partial effects, and failover safety must
@@ -258,6 +263,7 @@ def normalize_agy_terminal(scan, process, now=None):
     base = {
         "method": "agy-stream-json",
         "usage": scan.get("usage"),
+        "partial_usage": scan.get("partial_usage"),
         "partial_usage_observed": scan.get("partial_usage_observed", False),
         "mutating_actions": scan.get("mutating_actions", []),
         "malformed_events": scan.get("malformed_events", 0),
@@ -347,6 +353,8 @@ def normalize_devin_terminal(process, session):
                     detail="worker process exited without producing completion evidence")
         if isinstance(session, dict):
             base["session"] = session
+            if isinstance(session.get("usage"), dict):
+                base["usage"] = session["usage"]
         return base
     reason = process.get("reason") if isinstance(process, dict) else None
     base.update(outcome="ambiguous",
@@ -375,8 +383,17 @@ def devin_session_probe(receipt, evidence):
     try:
         db = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)
         try:
+            columns = {r[1] for r in db.execute("PRAGMA table_info(sessions)").fetchall()}
             row = db.execute(
                 "SELECT last_activity_at FROM sessions WHERE id=?", (session_id,)).fetchone()
+            # usage extraction is schema-detected, never invented: the verified
+            # local schema carries no counter columns, so absence is the norm —
+            # reservations then reconcile on their estimates (never zero cost).
+            usage = None
+            if "usage_json" in columns:
+                usage_row = db.execute(
+                    "SELECT usage_json FROM sessions WHERE id=?", (session_id,)).fetchone()
+                usage = _devin_usage_counters(usage_row[0] if usage_row else None)
         finally:
             db.close()
     except sqlite3.Error:
@@ -387,7 +404,28 @@ def devin_session_probe(receipt, evidence):
         activity = float(row[0])
     except (TypeError, ValueError):
         return None
-    return {"session_id": session_id, "last_activity_at": activity}
+    probe = {"session_id": session_id, "last_activity_at": activity}
+    if usage:
+        probe["usage"] = usage
+    return probe
+
+
+def _devin_usage_counters(usage_json):
+    """Raw counters from devin session usage evidence when the schema carries
+    them — preserved verbatim, never invented, so conversion configuration
+    decides what the units mean. Absent or malformed evidence yields nothing
+    rather than zero cost."""
+    if not isinstance(usage_json, str) or not usage_json.strip():
+        return None
+    try:
+        parsed = json.loads(usage_json)
+    except (TypeError, json.JSONDecodeError):
+        return None
+    if not isinstance(parsed, dict):
+        return None
+    counters = {key: value for key, value in parsed.items()
+                if isinstance(value, (int, float)) and not isinstance(value, bool) and value >= 0}
+    return counters or None
 
 
 def normalize_terminal_outcome(agent, row, evidence, checkout, *,

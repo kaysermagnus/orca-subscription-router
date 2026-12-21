@@ -1019,6 +1019,170 @@ def finalize_admission(db, record, supersedes=None, now=None, eligibility=None):
     return _write_transaction(db, work)
 
 
+def _usage_counter(counters, key):
+    value = (counters or {}).get(key)
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        return 0.0
+    return max(0.0, float(value))
+
+
+def weighted_usage_units(counters, weights):
+    """Weighted provider units for raw token counters.
+
+    Mirrors the admission-estimate unit semantics so conversion rates are
+    consistent between estimate and actuals: input-side tokens (input and
+    cache reads) weight as input; generation-side tokens (output and
+    thinking) weight as output. Role/provider estimation factors do NOT
+    apply — they model estimation uncertainty, and actuals are measured.
+    Unrecognized counter keys never contribute: inventing semantics for
+    unknown units is exactly the unconverted-evidence failure mode."""
+    input_weight = weights.get("input_token", 1.0)
+    output_weight = weights.get("output_token", 1.0)
+    units = 0.0
+    units += (_usage_counter(counters, "input_tokens")
+              + _usage_counter(counters, "cache_read_tokens")) * input_weight
+    units += (_usage_counter(counters, "output_tokens")
+              + _usage_counter(counters, "thinking_tokens")) * output_weight
+    return units
+
+
+def usage_window_fractions(units, conversion_cfg, windows):
+    """Window fractions for weighted units; None unless every window's rate
+    is configured positive — partial conversion would undercount the rest."""
+    if not windows:
+        return None
+    rates = {}
+    for window in windows:
+        rate = (conversion_cfg or {}).get(window)
+        if not _finite_number(rate) or rate <= 0:
+            return None
+        rates[window] = rate
+    # clamp at 1.0: no window can be more than fully consumed, and an
+    # unclamped over-unit fraction would fail reconciliation validation and
+    # wedge the close path — full consumption is the conservative reading
+    return {window: min(1.0, units / rates[window]) for window in windows}
+
+
+def record_usage_observations(db, attempt_id, integration, quota_group, session_identity,
+                              terminal_usage=None, partial_usage=None,
+                              capacity_policy=None, now=None):
+    """Persist raw provider usage counters for one attempt idempotently.
+
+    Keyed by attempt plus provider session identity and kind: reapplying
+    identical terminal evidence is a no-op, partial rows roll forward to the
+    latest observed partial counters, and a terminal-cumulative row supersedes
+    the partial row for the same attempt/session — the partial remains as raw
+    evidence but normalized accounting never adds it separately. When the
+    conversion configuration covers every reserved window the cumulative row
+    normalizes into window fractions for the admission ledger; otherwise the
+    counters remain visible as unconverted evidence — never zero cost.
+
+    Returns a summary dict with the rows, the conversion state and any
+    normalized usage fractions."""
+    now = time.time() if now is None else now
+    if not _nonempty_str(session_identity):
+        session_identity = "unknown-session"
+    for label, counters in (("terminal_usage", terminal_usage), ("partial_usage", partial_usage)):
+        if counters is not None and not isinstance(counters, dict):
+            raise CapacityReservationError([label + " must be an object of raw counters"])
+        if isinstance(counters, dict) and not _jsonable(counters):
+            raise CapacityReservationError([label + " must be JSON serializable"])
+
+    result = {"conversion": None, "usage_fractions": None, "terminal_id": None,
+              "partial_id": None, "superseded": False, "conflict": False}
+
+    def upsert(kind, counters):
+        existing = db.execute("""SELECT * FROM usage_observations
+            WHERE attempt_id=? AND session_identity=? AND kind=?""",
+            (attempt_id, session_identity, kind)).fetchone()
+        if existing is not None:
+            if kind == "terminal-cumulative":
+                # terminal cumulative counters are immutable provider evidence:
+                # identical reapplication is the no-op the spec requires; a
+                # conflicting rewrite is evidence corruption, never silent truth
+                if json.loads(existing["counters"]) != counters:
+                    result["conflict"] = True
+                return existing["id"], False
+            if json.loads(existing["counters"]) != counters:
+                db.execute("""UPDATE usage_observations SET counters=?, observed_ts=?
+                    WHERE id=? AND superseded_by IS NULL""",
+                    (_canonical_json(counters), now, existing["id"]))
+            return existing["id"], False
+        row_id = "uso-" + uuid.uuid4().hex[:16]
+        db.execute("""INSERT INTO usage_observations
+            (id, attempt_id, integration, quota_group, session_identity, kind,
+             counters, conversion, normalized, observed_ts, superseded_by, created_ts)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (row_id, attempt_id, integration, quota_group, session_identity, kind,
+             _canonical_json(counters), "pending", None, now, None, now))
+        return row_id, True
+
+    def work():
+        if isinstance(partial_usage, dict) and partial_usage:
+            result["partial_id"], _ = upsert("partial", partial_usage)
+        terminal_id = None
+        if isinstance(terminal_usage, dict) and terminal_usage:
+            terminal_id, _ = upsert("terminal-cumulative", terminal_usage)
+            result["terminal_id"] = terminal_id
+            # cumulative supersedes partial: the partial row stays as raw
+            # evidence but is excluded from normalized accounting
+            partial_row = db.execute("""SELECT * FROM usage_observations
+                WHERE attempt_id=? AND session_identity=? AND kind='partial'
+                  AND superseded_by IS NULL""", (attempt_id, session_identity)).fetchone()
+            if partial_row is not None:
+                db.execute("UPDATE usage_observations SET superseded_by=? WHERE id=?",
+                           (terminal_id, partial_row["id"]))
+                result["superseded"] = True
+
+        # normalization consumes only the authoritative counters: terminal
+        # cumulative when present, otherwise the latest partial — never both
+        authoritative = None
+        authoritative_id = None
+        if terminal_id is not None and isinstance(terminal_usage, dict):
+            authoritative = terminal_usage
+            authoritative_id = terminal_id
+        elif result["partial_id"] is not None and isinstance(partial_usage, dict):
+            authoritative = partial_usage
+            authoritative_id = result["partial_id"]
+        if authoritative is None:
+            return result
+
+        if result["conflict"]:
+            # conflicting terminal counters are evidence corruption: the
+            # durable row keeps its original counters and whatever conversion
+            # the first application decided, so normalizing from the
+            # conflicting input would write inconsistent evidence. Report the
+            # durable state but return no fractions — the estimate stands.
+            durable = db.execute("SELECT conversion FROM usage_observations WHERE id=?",
+                                 (authoritative_id,)).fetchone()
+            result["conversion"] = durable["conversion"] if durable is not None else None
+            result["usage_fractions"] = None
+            return result
+
+        windows = [r["window"] for r in db.execute(
+            "SELECT DISTINCT window FROM capacity_reservations WHERE attempt_id=?",
+            (attempt_id,)).fetchall()]
+        weights = (capacity_policy or {}).get("cost_weights") or {}
+        conversion_cfg = ((((capacity_policy or {}).get("quota_conversion_units_per_window") or {})
+                           .get(integration) or {}).get(quota_group) or {})
+        units = weighted_usage_units(authoritative, weights)
+        fractions = usage_window_fractions(units, conversion_cfg, windows)
+        if fractions is not None and units > 0:
+            normalized = {"weighted_units": units, "fractions": fractions,
+                          "source_counters": authoritative}
+            db.execute("""UPDATE usage_observations SET conversion='normalized', normalized=?
+                WHERE id=?""", (_canonical_json(normalized), authoritative_id))
+            result["conversion"] = "normalized"
+            result["usage_fractions"] = fractions
+        else:
+            db.execute("""UPDATE usage_observations SET conversion='unconverted'
+                WHERE id=? AND conversion='pending'""", (authoritative_id,))
+            result["conversion"] = "unconverted"
+        return result
+
+    return _write_transaction(db, work)
+
+
 def reconcile_attempt_reservations(db, attempt_id, terminal, zero_usage=False,
                                    proof=None, terminal_ts=None, now=None,
                                    probe_cache=None, usage_fractions=None):

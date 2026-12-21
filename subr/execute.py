@@ -1798,6 +1798,36 @@ def capacity_operator_summary(db):
     }
 
 
+def usage_accounting_for_close(db, attempt_id, usage, partial_usage, conversation_id,
+                               pol, now):
+    """Record raw usage observations for a closing metered attempt exactly once.
+
+    Returns (usage_fractions, evidence_patch): the normalized fractions for
+    reservation reconciliation and the accounting summary for close evidence.
+    Both None when no counters exist or the attempt is unmetered — absence of
+    evidence is never zero cost, the reservation estimate simply stands."""
+    admission_row = db.execute("""SELECT * FROM capacity_admissions
+        WHERE attempt_id=? AND status='final'
+        ORDER BY version DESC LIMIT 1""", (attempt_id,)).fetchone()
+    if admission_row is None or not (usage or partial_usage):
+        return None, None
+    result = CAP.record_usage_observations(
+        db, attempt_id, admission_row["integration"], admission_row["quota_group"],
+        conversation_id or "unknown-session",
+        terminal_usage=usage,
+        partial_usage=partial_usage if isinstance(partial_usage, dict) else None,
+        capacity_policy=(pol or {}).get("capacity") if isinstance(pol, dict) else None,
+        now=now)
+    patch = {"usage_accounting": {
+        "conversion": result.get("conversion"),
+        "superseded": result.get("superseded"),
+        "conflict": result.get("conflict"),
+        "terminal_id": result.get("terminal_id"),
+        "partial_id": result.get("partial_id"),
+    }}
+    return result.get("usage_fractions"), patch
+
+
 def close_terminal_outcome(db, task_id, row, outcome, pin, grace, probe_cache=None,
                            checkout=None, pol=None, now=None):
     """Close a proven-terminal artifactless attempt and decide what follows.
@@ -1830,8 +1860,19 @@ def close_terminal_outcome(db, task_id, row, outcome, pin, grace, probe_cache=No
     # task with no pending attempt, and the next resume would silently dispatch
     # a replacement worker outside the bounded failover machinery.
     with TS.write_transaction(db):
+        # --- usage accounting (ws5): persist raw counters keyed by attempt
+        # plus provider session identity before reconciliation, so normalized
+        # actuals can replace the admission estimate exactly once. Terminal
+        # cumulative counters supersede partials; unknown conversion remains
+        # visible unconverted evidence rather than zero cost.
+        usage_fractions, usage_patch = usage_accounting_for_close(
+            db, row["id"], usage, outcome.get("partial_usage"),
+            outcome.get("conversation_id"), pol, now)
+        if usage_patch:
+            evidence.update(usage_patch)
         finish_terminal_attempt(db, row["id"], status, usage=usage, evidence=evidence,
-                                terminal_ts=outcome.get("terminal_ts"), probe_cache=probe_cache)
+                                terminal_ts=outcome.get("terminal_ts"), probe_cache=probe_cache,
+                                usage_fractions=usage_fractions)
         fresh = TS.get_task(db, task_id)
         if not exhausted_close:
             TS.transition(db, task_id, fresh["version"], "coordinator", status,
@@ -2109,8 +2150,37 @@ def resume(db, task, checkout, inventory, pol, launcher, root=None, now=None,
                               {"detail": cp_detail}, state="blocked", owner=None,
                               next_action="human review required: read-only phase modified the checkout")
             return "integrity-violation", cp_detail
+        # --- usage accounting (ws5) for the success path: extraction is
+        # best-effort additive evidence — a scan failure degrades to the
+        # reservation estimate standing (conservative), never wedges the close.
+        success_usage = None
+        success_partial = None
+        success_conversation = None
+        try:
+            if row["agent"] == "antigravity":
+                stream_path = ((evidence.get("receipt") or {}).get("runtime_pin") or {}).get("stream_log")
+                if isinstance(stream_path, str) and os.path.isfile(stream_path):
+                    scan = terminalmod.scan_agy_stream(stream_path)
+                    if isinstance(scan.get("usage"), dict):
+                        success_usage = scan["usage"]
+                    success_partial = scan.get("partial_usage")
+                    success_conversation = scan.get("conversation_id")
+            elif row["agent"] == "devin":
+                session = terminalmod.devin_session_probe(
+                    evidence.get("receipt") or {}, evidence)
+                if isinstance(session, dict) and isinstance(session.get("usage"), dict):
+                    success_usage = session["usage"]
+                    success_conversation = session.get("session_id")
+        except Exception:
+            success_usage = success_partial = success_conversation = None
+        success_fractions, success_patch = usage_accounting_for_close(
+            db, row["id"], success_usage, success_partial, success_conversation, pol, now)
+        close_evidence = dict(success_patch) if success_patch else None
         finish_terminal_attempt(db, row["id"], artifact["status"],
-                                    probe_cache=quota_probe_cache)
+                                usage=success_usage if isinstance(success_usage, dict) else None,
+                                evidence=close_evidence,
+                                probe_cache=quota_probe_cache,
+                                usage_fractions=success_fractions)
         fresh = TS.get_task(db, task_id)
         action, detail = reconcile(db, fresh, artifact, pol)
         task = TS.get_task(db, task_id)

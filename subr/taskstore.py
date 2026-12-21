@@ -15,7 +15,7 @@ import time
 import uuid
 from contextlib import closing
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 ACTIVE_STATES = {"planned", "researching", "planning", "implementing", "validating",
                  "reviewing", "correcting", "diagnosing"}
@@ -236,8 +236,31 @@ def migrate_1_to_2(db):
         FOREIGN KEY (replacement_attempt_id) REFERENCES attempts(id))""")
 
 
+def migrate_2_to_3(db):
+    """Add provider usage observations: raw counters keyed by attempt/session."""
+    db.execute("""CREATE TABLE usage_observations (
+        id TEXT PRIMARY KEY,
+        attempt_id TEXT NOT NULL,
+        integration TEXT NOT NULL,
+        quota_group TEXT,
+        session_identity TEXT NOT NULL,
+        kind TEXT NOT NULL CHECK (kind IN ('partial','terminal-cumulative')),
+        counters TEXT NOT NULL,
+        conversion TEXT NOT NULL CHECK (conversion IN ('pending','normalized','unconverted')),
+        normalized TEXT,
+        observed_ts REAL NOT NULL,
+        superseded_by TEXT,
+        created_ts REAL NOT NULL,
+        UNIQUE (attempt_id, session_identity, kind),
+        CHECK (superseded_by IS NULL OR superseded_by != id),
+        FOREIGN KEY (attempt_id) REFERENCES attempts(id))""")
+    db.execute("""CREATE INDEX idx_usage_observations_attempt
+        ON usage_observations(attempt_id)""")
+
+
 MIGRATIONS = {
     2: migrate_1_to_2,
+    3: migrate_2_to_3,
 }
 
 
