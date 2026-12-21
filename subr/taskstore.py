@@ -15,7 +15,7 @@ import time
 import uuid
 from contextlib import closing
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 
 ACTIVE_STATES = {"planned", "researching", "planning", "implementing", "validating",
                  "reviewing", "correcting", "diagnosing"}
@@ -283,10 +283,81 @@ def migrate_3_to_4(db):
         ON review_coverage(task_id, created_ts)""")
 
 
+def migrate_4_to_5(db):
+    """Add orchestrator memory: scope hierarchy, canonical lesson rows,
+    promotion records and configurable retention. Memory is advisory only —
+    no row here ever authorizes actions, proves completion or replaces
+    checkpoints."""
+    db.execute("""CREATE TABLE workspaces (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL UNIQUE,
+        created_ts REAL NOT NULL)""")
+    # one workspace per repository at most: membership rows are insert-only
+    # so the row itself is the recorded action (actor, rationale, timestamp)
+    db.execute("""CREATE TABLE workspace_members (
+        workspace_id TEXT NOT NULL,
+        repo_id TEXT NOT NULL UNIQUE,
+        actor TEXT,
+        rationale TEXT,
+        created_ts REAL NOT NULL,
+        PRIMARY KEY (workspace_id, repo_id),
+        FOREIGN KEY (workspace_id) REFERENCES workspaces(id),
+        FOREIGN KEY (repo_id) REFERENCES repositories(id))""")
+    db.execute("""CREATE TABLE lessons (
+        id TEXT PRIMARY KEY,
+        scope TEXT NOT NULL CHECK (scope IN ('task','repository','workspace','global')),
+        scope_key TEXT NOT NULL,
+        repo_id TEXT,
+        task_id TEXT,
+        phase TEXT,
+        revision TEXT,
+        kind TEXT NOT NULL,
+        content TEXT NOT NULL,
+        evidence_ref TEXT,
+        status TEXT NOT NULL CHECK (status IN ('candidate','active','withdrawn','superseded')),
+        supersedes TEXT,
+        created_ts REAL NOT NULL,
+        withdrawn_ts REAL,
+        version INTEGER NOT NULL DEFAULT 1,
+        FOREIGN KEY (repo_id) REFERENCES repositories(id),
+        FOREIGN KEY (task_id) REFERENCES tasks(id))""")
+    db.execute("""CREATE INDEX idx_lessons_scope
+        ON lessons(scope, scope_key, status)""")
+    db.execute("""CREATE INDEX idx_lessons_task
+        ON lessons(task_id, created_ts)""")
+    # promotion rows are the complete decision record: proposals, approvals,
+    # rejections (rejection memory — the same lesson is never re-proposed) and
+    # withdrawals all live here with actor, rationale and timestamps
+    db.execute("""CREATE TABLE promotions (
+        id TEXT PRIMARY KEY,
+        lesson_id TEXT NOT NULL,
+        from_scope TEXT NOT NULL,
+        to_scope TEXT NOT NULL,
+        status TEXT NOT NULL CHECK (status IN ('proposed','approved','rejected','withdrawn')),
+        actor TEXT,
+        rationale TEXT,
+        created_ts REAL NOT NULL,
+        decided_ts REAL,
+        FOREIGN KEY (lesson_id) REFERENCES lessons(id))""")
+    db.execute("""CREATE INDEX idx_promotions_lesson
+        ON promotions(lesson_id, created_ts)""")
+    db.execute("""CREATE TABLE retention_config (
+        scope TEXT NOT NULL,
+        artifact_type TEXT NOT NULL,
+        retention_days REAL,
+        updated_ts REAL NOT NULL,
+        PRIMARY KEY (scope, artifact_type))""")
+    # seeded defaults: transient artifacts expire 30 days after archival per
+    # the spec; the wildcard row is the fallback when no exact (scope, type)
+    # row exists. retention_days NULL means never expires.
+    db.execute("""INSERT INTO retention_config VALUES ('*', 'transient', 30, 0)""")
+
+
 MIGRATIONS = {
     2: migrate_1_to_2,
     3: migrate_2_to_3,
     4: migrate_3_to_4,
+    5: migrate_4_to_5,
 }
 
 
