@@ -632,6 +632,63 @@ class TestBoundaryValidationRegression(unittest.TestCase):
         self.assertFalse(enabled["ok"])
 
 
+class TestRound2PolishRegression(unittest.TestCase):
+    """Round-2 approve-with-findings polish: resource hygiene, message
+    coherence, v4-mapped classification, null-config survival."""
+
+    def test_ipv4_mapped_ipv6_evaluates_as_the_v4_it_is(self):
+        self.assertFalse(HS._host_is_local("::ffff:8.8.8.8"),
+                         "a public v4 in v6 wrapping is still public")
+        self.assertTrue(HS._host_is_local("::ffff:127.0.0.1"),
+                        "v4-mapped loopback is loopback")
+        problems = HS.validate_config({"base_url": "http://[::ffff:8.8.8.8]:8888",
+                                       "llm_provider": "ollama", "embeddings_provider": "local",
+                                       "timeout_seconds": 5})
+        self.assertTrue(problems, "the mapped public address never validates as local")
+
+    def test_attestation_detail_never_contradicts_its_failure(self):
+        cfg = {"orchestration": {"hindsight": {
+            "enabled": True, "base_url": "http://127.0.0.1:8888",
+            "llm_provider": "openai", "timeout_seconds": 5}}}
+        report = HS.verification_report(cfg)
+        att = [c for c in report["checks"] if c["name"] == "inference-attestation"][0]
+        self.assertFalse(att["ok"])
+        self.assertIn("NOT in the local-only", att["detail"],
+                      "a failing check must not print 'is local-only' next to its FAIL")
+        # control: a local provider keeps the affirmative wording and passes
+        cfg["orchestration"]["hindsight"]["llm_provider"] = "ollama"
+        report2 = HS.verification_report(cfg)
+        att2 = [c for c in report2["checks"] if c["name"] == "inference-attestation"][0]
+        self.assertIn("is local-only", att2["detail"])
+
+    def test_null_orchestration_section_never_crashes(self):
+        report = HS.verification_report({"orchestration": None})
+        self.assertFalse(report["ok"], "hand-edited null sections degrade to a report, not a traceback")
+        self.assertIsNone(HS.load_hindsight_config({"orchestration": None}))
+
+    def test_httperror_responses_are_closed(self):
+        # the leak was visible as ResourceWarnings on routine 404s — after the
+        # fix the response object is closed before the HindsightError escapes
+        closed = []
+        original_close = None
+        import urllib.error
+        original_close = urllib.error.HTTPError.close
+
+        def spy_close(self):
+            closed.append(True)
+            return original_close(self)
+
+        body = b"not found"
+        raw = (b"HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\n"
+               b"Content-Length: " + str(len(body)).encode() + b"\r\n\r\n" + body)
+        with patch.object(urllib.error.HTTPError, "close", spy_close):
+            with _OneShotServer(raw) as srv:
+                client = HS.HindsightClient(f"http://127.0.0.1:{srv.port}", timeout_seconds=5)
+                with self.assertRaises(HS.HindsightError):
+                    client.health()
+        self.assertTrue(closed, "the error response stream is closed before re-raising")
+
+
 class TestUnionRecallRegression(HindsightCase):
     """F2: the local chain always runs — remote augments, never replaces."""
 

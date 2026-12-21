@@ -82,7 +82,7 @@ def load_hindsight_config(cfg):
     absent or disabled. Enablement is strict: config json carries real
     booleans, and a truthy string like 'false' must never activate a data
     boundary by accident."""
-    hcfg = (cfg or {}).get("orchestration", {}).get("hindsight")
+    hcfg = ((cfg or {}).get("orchestration") or {}).get("hindsight")
     if not isinstance(hcfg, dict) or hcfg.get("enabled") is not True:
         return None
     return _normalize_hindsight_config(hcfg)
@@ -105,6 +105,10 @@ def _host_is_local(host):
         # a bare hostname is unverifiable without resolution, and resolving it
         # here would both leak and trust dns — refused, not resolved-and-hoped
         return False
+    if getattr(addr, "ipv4_mapped", None) is not None:
+        # ::ffff:8.8.8.8 is the public v4 it maps to, whatever v6 wrapping says —
+        # and older python point releases misclassified the mapped forms
+        addr = addr.ipv4_mapped
     return addr.is_loopback or addr.is_private or addr.is_link_local
 
 
@@ -216,15 +220,20 @@ class HindsightClient:
     def _request(self, method, path, payload=None):
         url = f"{self.base_url}{path}"
         body = json.dumps(payload).encode("utf-8") if payload is not None else None
-        req = urllib.request.Request(url, data=body, method=method)
-        if body is not None:
-            req.add_header("Content-Type", "application/json")
         try:
+            req = urllib.request.Request(url, data=body, method=method)
+            if body is not None:
+                req.add_header("Content-Type", "application/json")
             with self._opener.open(req, timeout=self.timeout) as resp:
                 raw = resp.read()
         except urllib.error.HTTPError as exc:
-            raise HindsightError("http", f"{method} {path}: status {exc.code}",
-                                 status=exc.code) from exc
+            # the error object owns the response stream — close it before
+            # re-raising or every routine 404 (a never-written bank is normal
+            # operation) leaks a socket until garbage collection
+            detail = f"{method} {path}: status {exc.code}"
+            status = exc.code
+            exc.close()
+            raise HindsightError("http", detail, status=status) from exc
         except urllib.error.URLError as exc:
             reason = str(getattr(exc, "reason", exc))
             kind = "timeout" if "timed out" in reason.lower() else "connection"
@@ -354,7 +363,7 @@ def verification_report(cfg, client=None):
     # flips enabled — a report that required the flag first would make
     # enabling a blind act, which is backwards. 'enabled' is its own check so
     # the report says exactly what stands between the declaration and duty
-    raw = (cfg or {}).get("orchestration", {}).get("hindsight")
+    raw = ((cfg or {}).get("orchestration") or {}).get("hindsight")
     if not isinstance(raw, dict):
         check("configured", False, "orchestration.hindsight is absent — nothing to verify")
         return report
@@ -381,10 +390,15 @@ def verification_report(cfg, client=None):
     check("bank-isolation", boundary_ok,
           "separate banks per scope instance, derived deterministically from scope keys; "
           "no tags are ever written or queried — widening through tags is structurally impossible")
-    check("inference-attestation", boundary_ok and hcfg["llm_provider"] in LOCAL_LLM_PROVIDERS,
-          f"operator-declared llm_provider={hcfg['llm_provider']!r} is local-only; the service "
-          "never discloses its real provider through the API, so this declaration is the "
-          "attestation — verify the service environment matches it")
+    provider_local = hcfg["llm_provider"] in LOCAL_LLM_PROVIDERS
+    attestation_detail = (
+        f"operator-declared llm_provider={hcfg['llm_provider']!r} is local-only; the service "
+        "never discloses its real provider through the API, so this declaration is the "
+        "attestation — verify the service environment matches it" if provider_local else
+        f"operator-declared llm_provider={hcfg['llm_provider']!r} is NOT in the local-only "
+        f"allowlist ({', '.join(sorted(LOCAL_LLM_PROVIDERS))}) — the declaration is the "
+        "attestation the boundary stands on, and this one attests to non-local inference")
+    check("inference-attestation", boundary_ok and provider_local, attestation_detail)
     report["ok"] = bool(report["checks"]) and all(c["ok"] for c in report["checks"])
     return report
 
