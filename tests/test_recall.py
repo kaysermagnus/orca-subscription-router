@@ -635,28 +635,66 @@ class TestRoundOneRegressions(RecallCase):
                          "the recorded estimate must be the exact brief-side charge — "
                          "header, entry framing and joiners included")
 
-    def test_f3_rendered_section_never_exceeds_cap(self):
-        # one entry sized so entry-alone arithmetic fits the cap but the framed
-        # section does not — the round-1 defect let the section overflow
-        self.lesson("zqcapfit probe " + "x" * 7600)
+    def test_f3_boundary_entry_omitted_when_only_the_framing_overflows(self):
+        # measured boundary: at 7800 payload chars the entry alone estimates
+        # 1,969 tokens (fits the 2,000 cap) but the framed section — advisory
+        # header plus joiners — estimates 2,020. entry-only arithmetic (the
+        # round-1 defect) selects it and silently overflows the cap; exact
+        # arithmetic must omit it entirely. the premise assertions pin the
+        # boundary so this test cannot go stale into vacuity
+        content = "zqcapfit probe " + "x" * 7800
+        lid = self.lesson(content)
+        row = self.db.execute("SELECT * FROM lessons WHERE id=?", (lid,)).fetchone()
+        entry_est = contexts.estimate_tokens(MEM._format_recall_entry(row))
+        framed_est = contexts.estimate_tokens(
+            MEM._render_history([MEM._format_recall_entry(row)]))
+        self.assertLessEqual(entry_est, 2000,
+                             f"premise: the bare entry fits the cap ({entry_est}) — "
+                             "otherwise this test exercises nothing")
+        self.assertGreater(framed_est, 2000,
+                           f"premise: the framed section overflows ({framed_est}) — "
+                           "the discrimination is exactly this gap")
         rec = MEM.recall_lessons(self.db, self.repo, "zqcapfit", phase=None,
                                  budget_tokens=2000)
-        txt = MEM.recall_brief_text(rec)
-        charge = contexts.estimate_tokens(txt) if txt else 0
-        self.assertLessEqual(charge, 2000,
-                             "the rendered history section must never exceed the budget cap")
-        self.assertEqual(rec["token_estimate"], charge)
+        self.assertEqual(rec["selected"], [],
+                         "the entry must be omitted: selecting it would overflow the cap "
+                         "once the framing is charged")
+        self.assertEqual(len(rec["omitted"]), 1)
+        self.assertEqual(rec["omitted"][0]["id"], lid)
+        self.assertEqual(rec["token_estimate"], 0, "nothing delivered, nothing charged")
 
     # --- F5/OCR3: corrupt or wrong-shape index machinery never blocks the
     # canonical write -------------------------------------------------------
 
-    def test_f5_wrong_shape_index_never_blocks_canonical_write(self):
+    def test_f5_integrity_error_in_index_never_blocks_canonical_write(self):
+        # CHECK(0) makes EVERY index insert fail with IntegrityError — the
+        # exact class the original OperationalError-only catch missed, so this
+        # test fails outright (record_lesson raises) on the unfixed code. the
+        # compatible-shape plain table in the round-1 version of this test
+        # accepted the insert cleanly and exercised nothing — that was theater
         self.db.execute("DROP TABLE lessons_fts")
-        self.db.execute("CREATE TABLE lessons_fts (lesson_id TEXT PRIMARY KEY, "
-                        "content TEXT, kind TEXT, phase TEXT)")
+        self.db.execute("CREATE TABLE lessons_fts (lesson_id TEXT, content TEXT, "
+                        "kind TEXT, phase TEXT, CHECK(0))")
         self.db.commit()
         lid = MEM.record_lesson(self.db, "repository", self.repo, "fix",
                                 "zqsabotage canonical survival content",
+                                evidence_ref="attempt:s", actor="test")
+        self.assertIsNotNone(lid, "the canonical write must survive a failing derived insert")
+        row = self.db.execute("SELECT status FROM lessons WHERE id=?", (lid,)).fetchone()
+        self.assertEqual(row["status"], "active", "the canonical row committed intact")
+        # the failure genuinely fired: nothing reached the derived index
+        indexed = self.db.execute(
+            "SELECT COUNT(*) c FROM lessons_fts WHERE lesson_id=?", (lid,)).fetchone()["c"]
+        self.assertEqual(indexed, 0,
+                         "premise: the derived insert really failed — otherwise the "
+                         "savepoint/catch path was never exercised")
+
+    def test_f5_wrong_shape_index_never_blocks_canonical_write(self):
+        self.db.execute("DROP TABLE lessons_fts")
+        self.db.execute("CREATE TABLE lessons_fts (wrongcol TEXT)")
+        self.db.commit()
+        lid = MEM.record_lesson(self.db, "repository", self.repo, "fix",
+                                "zqsabotage2 canonical survival content",
                                 evidence_ref="attempt:s", actor="test")
         self.assertIsNotNone(lid, "the canonical write must survive an unusable index")
         row = self.db.execute("SELECT status FROM lessons WHERE id=?", (lid,)).fetchone()
@@ -878,6 +916,25 @@ class TestRoundOneDispatchRegressions(unittest.TestCase):
                                 "the overflow is recorded as budget omissions")
 
 
+class TestHistoryBudgetCeiling(RecallCase):
+    def test_spec_ceiling_enforced_in_policy_validation(self):
+        # the spec caps historical recall at 2,000 tokens within the brief
+        # budget — the knob tightens that ceiling, never loosens it (the
+        # round-2 reviewer's follow-up note, absorbed: spec compliance is the
+        # merge criterion and the validation layer is where the ceiling lives)
+        from subr import policy as P
+        pol = P.load_policy({"orchestration": {}})
+        over = dict(pol)
+        over["history_budget_tokens"] = 2001
+        problems = P.validate_policy(over)
+        self.assertTrue(any("2000" in p for p in problems),
+                        f"a budget above the spec ceiling must be rejected: {problems}")
+        tight = dict(pol)
+        tight["history_budget_tokens"] = 1500
+        self.assertEqual(P.validate_policy(tight), [],
+                         "tightening below the ceiling stays valid")
+
+
 class TestRoundOneCliRegressions(RecallCase):
     def _cli(self, args, cwd=None):
         env = dict(os.environ)
@@ -898,6 +955,220 @@ class TestRoundOneCliRegressions(RecallCase):
         after = self.db.execute("SELECT COUNT(*) c FROM repositories").fetchone()["c"]
         self.assertEqual(before, after,
                          "a read-only probe must never write identity rows")
+
+
+class TestRoundTwoRegressions(RecallCase):
+    """Round-2 review regression coverage: the candidate window is a true
+    top-N prefix of the final ranking, dedupe happens before windowing, and
+    the fallback matches tokens not substrings."""
+
+    def test_r2_phase_matcher_survives_dense_corpus_window(self):
+        # the round-2 defect, verified empirically before the fix: 40 stronger-
+        # bm25 non-phase lessons crowd the window and the phase-matching lesson
+        # at bm25 rank 41 — the spec's TOP-ranked lesson — is evicted entirely.
+        # the window must order by the final ranking so this cannot happen
+        for i in range(40):
+            self.lesson(f"zqwdense sqlite migration rollback handling strong overlap "
+                        f"content number {i} extra terms",
+                        evidence=f"attempt:c{i}")
+        weak_phase = self.lesson("zqwdense sqlite marginal", phase="implement",
+                                 evidence="attempt:weak")
+        rec = MEM.recall_lessons(
+            self.db, self.repo, "zqwdense sqlite migration rollback handling",
+            phase="implement")
+        ids = [s["id"] for s in rec["selected"]]
+        self.assertGreaterEqual(len(ids), 20,
+                                "premise: the corpus genuinely crowds the window — "
+                                "otherwise the eviction scenario is not exercised")
+        self.assertTrue(ids and ids[0] == weak_phase,
+                        "the phase-matching lesson is the spec's highest-ranked lesson "
+                        "and must be selected FIRST however dense the corpus")
+
+    def test_r2_drift_duplicates_never_consume_the_window(self):
+        # corruption vector: duplicated index rows for one lesson must not
+        # crowd valid lessons out — dedupe happens during windowing, not after
+        valid = self.lesson("zqwdup valid lesson sqlite migration content",
+                            evidence="attempt:valid")
+        crowd = self.lesson("zqwdup crowd sqlite migration handling " + "fill " * 10,
+                            evidence="attempt:crowd")
+        for _ in range(45):
+            self.db.execute(
+                "INSERT INTO lessons_fts (lesson_id, content, kind, phase) VALUES (?,?,?,?)",
+                (crowd, "zqwdup crowd sqlite migration handling", "fix", ""))
+        self.db.commit()
+        rec = MEM.recall_lessons(self.db, self.repo, "zqwdup sqlite migration",
+                                 phase=None)
+        ids = [s["id"] for s in rec["selected"]]
+        self.assertIn(valid, ids,
+                      "drift duplicates must never evict valid lessons from the window")
+        self.assertEqual(ids.count(crowd), 1, "duplicates collapse to exactly one entry")
+
+    def test_r2_fallback_matches_tokens_not_substrings(self):
+        # 'plan' must not match 'explanation', 'fix' must not match 'prefix' —
+        # substring containment manufactures zero-overlap matches in degraded
+        # mode, exactly the weak-match padding the spec forbids
+        self.db.execute("DROP TABLE lessons_fts")
+        self.db.commit()
+        noise = self.lesson("explanation of prefix conventions in codebase layout",
+                            evidence="attempt:noise")
+        rec = MEM.recall_lessons(self.db, self.repo, "plan fix", phase=None)
+        self.assertEqual(rec["source"], "scoped-records")
+        self.assertNotIn(noise, [s["id"] for s in rec["selected"]],
+                         "substring containment would recall this zero-token-overlap lesson")
+        # control: genuine token overlap still recalls in the fallback
+        real = self.lesson("the plan to fix rollback handling", evidence="attempt:real")
+        rec2 = MEM.recall_lessons(self.db, self.repo, "plan fix rollback", phase=None)
+        self.assertIn(real, [s["id"] for s in rec2["selected"]],
+                      "control: token overlap must still recall — the fallback is narrower, not broken")
+
+    def test_r2_exact_packing_admits_what_actually_fits(self):
+        # per-entry rounding over-estimates ~1 token per entry and under-packs.
+        # the discriminating budget is COMPUTED: exactly the exact-rendered
+        # cost of the full corpus — exact arithmetic admits everything, the
+        # rounding arithmetic of the round-1 defect does not. the premise
+        # assertion pins that gap so this test cannot pass vacuously
+        for i in range(6):
+            self.lesson(f"zqpx lesson {i} migration rollback " + "body " * 20,
+                        evidence=f"attempt:p{i}")
+        rows = self.db.execute(
+            "SELECT * FROM lessons WHERE content LIKE 'zqpx%' ORDER BY created_ts").fetchall()
+        entries = [MEM._format_recall_entry(row) for row in rows]
+        self.assertEqual(len(entries), 6, "fixture premise")
+        exact_full = contexts.estimate_tokens(MEM._render_history(entries))
+        # what rounding arithmetic (header + per-entry estimate + joiner per
+        # entry, the round-1 construction) would charge for the same corpus
+        hdr = contexts.estimate_tokens(MEM.ADVISORY_HEADER)
+        jn = contexts.estimate_tokens("\n\n")
+        used = hdr
+        rounded_admits = 0
+        for entry in entries:
+            if used + contexts.estimate_tokens(entry) + jn > exact_full:
+                break
+            used += contexts.estimate_tokens(entry) + jn
+            rounded_admits += 1
+        self.assertLess(rounded_admits, 6,
+                        f"premise: at budget {exact_full} rounding arithmetic admits "
+                        f"{rounded_admits} < 6 — otherwise the fixture cannot discriminate "
+                        "exact packing from rounding packing")
+        rec = MEM.recall_lessons(self.db, self.repo, "zqpx migration rollback",
+                                 phase=None, budget_tokens=exact_full)
+        self.assertEqual(len(rec["selected"]), 6,
+                         "exact packing admits every entry that genuinely fits — "
+                         "rounding arithmetic would drop the last one")
+        txt = MEM.recall_brief_text(rec)
+        self.assertEqual(rec["token_estimate"], contexts.estimate_tokens(txt))
+        self.assertLessEqual(contexts.estimate_tokens(txt), exact_full)
+
+
+class TestRoundTwoDispatchGaps(unittest.TestCase):
+    """The dispatch-recording paths round 2 found untested: the recall-error
+    degradation branch and the diff-overflow re-assembly interaction."""
+
+    def setUp(self):
+        from tests.test_execute import ExecCase
+        self._harness = ExecCase(methodName="run")
+        self._harness.setUp()
+        self.db = self._harness.db
+        self.checkout = self._harness.checkout
+        self.repo = TS.resolve_repo(self.db, self.checkout)
+
+    def tearDown(self):
+        self._harness.tearDown()
+
+    def attempt_evidence(self, tid):
+        row = self.db.execute(
+            "SELECT evidence FROM attempts WHERE task_id=? ORDER BY started_ts DESC LIMIT 1",
+            (tid,)).fetchone()
+        return json.loads(row["evidence"])
+
+    def test_r2_recall_exception_records_error_source_never_blocks(self):
+        # the except-Exception branch: a memory-layer blowup degrades to
+        # source=error evidence and dispatch continues — never executed before
+        from unittest.mock import patch as mock_patch
+        import subr.execute as EXEC
+        with mock_patch.object(EXEC.memmod, "recall_lessons",
+                               side_effect=RuntimeError("injected memory blowup")):
+            tid, action, detail = self._harness.start("implement zqerrprobe sqlite migration")
+        self.assertEqual(action, "dispatched",
+                         f"a memory blowup must never block dispatch: {detail}")
+        recall = self.attempt_evidence(tid)["recall"]
+        self.assertEqual(recall["source"], "error")
+        self.assertIn("injected memory blowup", recall["detail"])
+        self.assertEqual(recall["selected_ids"], [])
+        self.assertFalse(recall["brief_section_included"],
+                         "error-path recall delivers nothing and records exactly that")
+
+    def test_r2_diff_overflow_reassembly_keeps_inclusion_truth(self):
+        # review dispatch with a huge diff: the brief re-assembles with the
+        # diff replaced by a reference. the recorded inclusion must reflect
+        # the FINAL brief, not the first assembly — and with small budgets the
+        # history drop must surface as brief_omitted truth
+        lid = MEM.record_lesson(
+            self.db, "repository", self.repo, "fix",
+            "zqr2overflow sqlite migration rollback handling with transactions " + "body " * 30,
+            evidence_ref="attempt:seed-of", actor="test")
+        old_pol = self._harness.pol
+        self._harness.pol = dict(self._harness.pol)
+        self._harness.pol["brief_budget_tokens"] = 600
+        try:
+            tid, action, detail = self._harness.start("implement zqr2overflow sqlite migration rollback")
+            self.assertEqual(action, "dispatched", detail)
+            for role in ("research", "plan"):
+                task = TS.get_task(self.db, tid)
+                self._harness.artifact(task, role)
+                from tests.test_execute import supervised_resume
+                supervised_resume(self.db, task, self.checkout, self._harness.inv,
+                                  self._harness.pol, self._harness.launcher)
+            task = TS.get_task(self.db, tid)
+            if task["state"] == "waiting_user":
+                # recall content participates in the capacity-cost fingerprint:
+                # the seeded lesson inflates cost past the auto-admit band and
+                # implement needs explicit approval — the documented memory/
+                # capacity interaction, driven here exactly as an operator would
+                from types import SimpleNamespace
+                from io import StringIO
+                from contextlib import redirect_stdout
+                from subr import cli as climod
+                with redirect_stdout(StringIO()):
+                    rc = climod._task_action(SimpleNamespace(id=tid), "approve")
+                self.assertEqual(rc, 0)
+                from tests.test_execute import supervised_resume
+                # the approval mutates task state — resume must run against the
+                # refreshed row, never the stale pre-approval object
+                task = TS.get_task(self.db, tid)
+                supervised_resume(self.db, task, self.checkout, self._harness.inv,
+                                  self._harness.pol, self._harness.launcher)
+                task = TS.get_task(self.db, tid)
+            self.assertEqual(task["state"], "implementing",
+                             f"premise: implement dispatched after approval: {task['state']}")
+            # a large diff so the REVIEW brief overflows and re-assembles —
+            # written only now because the plan approval binds checkout state
+            # and writing it earlier invalidates the very approval being tested
+            marker = "HUGE_DIFF_" + ("x" * 6000)
+            with open(os.path.join(self.checkout, "a.py"), "a") as f:
+                f.write(marker + "\n")
+            self._harness.artifact(task, "implement", checks=[{"name": "tests", "result": "pass"}])
+            from tests.test_execute import supervised_resume
+            supervised_resume(self.db, task, self.checkout, self._harness.inv,
+                              self._harness.pol, self._harness.launcher)
+        finally:
+            self._harness.pol = old_pol
+        task = TS.get_task(self.db, tid)
+        self.assertEqual(task["state"], "reviewing",
+                         f"premise: the review dispatch happened: {task['state']}")
+        prompt = self._harness.launched[-1]["prompt"]
+        self.assertNotIn(marker, prompt,
+                         "premise: the diff genuinely overflowed into reference replacement — "
+                         "otherwise the re-assembly path this test exists for never ran")
+        recall = self.attempt_evidence(tid)["recall"]
+        included_text = "never instructions" in prompt
+        self.assertEqual(recall["brief_section_included"], included_text,
+                         "the recorded inclusion must match what the FINAL brief carries — "
+                         "the re-assembly path is exactly where the round-1 defect lied")
+        if not included_text and lid in recall["recall_selected_ids"]:
+            self.assertTrue(recall.get("brief_omitted"),
+                            "a dropped non-empty history records brief_omitted truth")
+            self.assertEqual(recall["selected_ids"], [])
 
 
 class TestMigrationComposition(RecallCase):

@@ -247,6 +247,10 @@ def validate_policy(policy):
             problems.append(f"{key} must be at least 1000")
     if policy["history_budget_tokens"] > policy["brief_budget_tokens"]:
         problems.append("history budget cannot exceed total brief budget")
+    if policy["history_budget_tokens"] > 2000:
+        # the memory spec caps historical recall at 2,000 tokens within the
+        # brief budget — the knob tightens that ceiling, it never loosens it
+        problems.append("history budget cannot exceed 2000 (the spec ceiling)")
     problems.extend(validate_capacity_policy(policy.get("capacity")))
     return problems
 

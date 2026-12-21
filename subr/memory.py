@@ -999,15 +999,47 @@ def recall_lessons(db, repo_id, query_text, phase=None, task_id=None,
 
     if source == "fts5":
         scope_sql, scope_params = _scope_filter_sql(applicable)
+        # NULL never compares equal, so a missing query phase simply never
+        # boosts — exactly _phase_matches' empty-guard, expressed in SQL.
+        # the ordering mirrors _recall_sort_key exactly, so streaming rows in
+        # this order and keeping the first RECALL_CANDIDATE_LIMIT DISTINCT
+        # VERIFIED lessons yields a true top-N prefix of the final ranking —
+        # a bm25-only window would let a dense corpus evict the spec's primary
+        # axis, and duplicates or corrupt rows must never consume the window
+        # either. bm25 cannot aggregate inside GROUP BY (fts5 auxiliary
+        # functions are iteration-scoped), so dedupe happens in the stream
         try:
-            rows = db.execute(
+            cursor = db.execute(
                 f"""SELECT l.*, bm25(lessons_fts) AS score FROM lessons_fts
                     JOIN lessons l ON l.id = lessons_fts.lesson_id
                     WHERE lessons_fts MATCH ?
-                      AND l.status='active' AND l.evidence_ref IS NOT NULL AND l.evidence_ref != ''
+                      AND l.status='active' AND l.evidence_ref IS NOT NULL AND TRIM(l.evidence_ref) != ''
                       AND ({scope_sql})
-                    ORDER BY score LIMIT ?""",
-                [_fts5_match_query(terms)] + scope_params + [RECALL_CANDIDATE_LIMIT]).fetchall()
+                    ORDER BY (CASE WHEN LOWER(TRIM(COALESCE(l.phase,''))) = LOWER(TRIM(?))
+                                   THEN 0 ELSE 1 END),
+                             score,
+                             (CASE l.scope WHEN 'task' THEN 0 WHEN 'repository' THEN 1
+                                           WHEN 'workspace' THEN 2 ELSE 3 END),
+                             -l.created_ts, l.id""",
+                # binding order follows textual appearance: the MATCH query,
+                # the scope-filter disjuncts, then the ORDER BY phase comparison
+                [_fts5_match_query(terms)] + scope_params
+                + [phase if phase and str(phase).strip() else None])
+            rows = []
+            seen_window = set()
+            for candidate_row in cursor:
+                if candidate_row["id"] in seen_window:
+                    continue  # drift duplicate — never consumes the window
+                seen_window.add(candidate_row["id"])
+                stream_reason = _verify_candidate(candidate_row, applicable, repo_id=repo_id)
+                if stream_reason is not None:
+                    # corruption-class exclusion: never consumes the window,
+                    # but always recorded — degraded input is evidence
+                    excluded.append({"id": candidate_row["id"], "reason": stream_reason})
+                    continue
+                rows.append(candidate_row)
+                if len(rows) >= RECALL_CANDIDATE_LIMIT:
+                    break
         except sqlite3.Error:
             # a corrupt or unqueryable index degrades recall; it never blocks it.
             # narrowed to database errors deliberately: a programming error in
@@ -1015,21 +1047,11 @@ def recall_lessons(db, repo_id, query_text, phase=None, task_id=None,
             rows = None
             source = "scoped-records"
         if rows is not None:
-            verified = []
-            seen_ids = set()
-            for row in rows:
-                # index drift can duplicate ids across shadow-table damage —
-                # the canonical row decides once, never twice
-                if row["id"] in seen_ids:
-                    continue
-                seen_ids.add(row["id"])
-                reason = _verify_candidate(row, applicable, repo_id=repo_id)
-                if reason is not None:
-                    excluded.append({"id": row["id"], "reason": reason})
-                    continue
-                verified.append(row)
-            verified.sort(key=lambda row: _recall_sort_key(row, row["score"], phase))
-            ordered = verified
+            # rows arrive deduplicated, verified and already in exact ranking
+            # order from the stream — the sort is a cheap deterministic
+            # guarantee against sql/python ordering drift, not a necessity
+            rows.sort(key=lambda row: _recall_sort_key(row, row["score"], phase))
+            ordered = rows
 
     if source == "scoped-records":
         # fallback without FTS5: scoped local records, boolean term overlap —
@@ -1045,7 +1067,12 @@ def recall_lessons(db, repo_id, query_text, phase=None, task_id=None,
                 # does — degraded recall is not degraded evidence
                 excluded.append({"id": row["id"], "reason": reason})
                 continue
-            haystack = row["content"].lower()
+            # token overlap, never substring containment: 'plan' must not match
+            # 'explanation' — degraded retrieval approximates fts5 token
+            # semantics rather than manufacturing weak matches the no-padding
+            # rule exists to prevent
+            haystack = {token.strip("_").lower()
+                        for token in re.findall(r"\w+", row["content"])}
             hits = sum(1 for term in terms if term in haystack)
             if hits == 0:
                 continue
@@ -1060,19 +1087,20 @@ def recall_lessons(db, repo_id, query_text, phase=None, task_id=None,
     # of the section the brief is charged for — the spec cap binds the whole
     # history section, not just the lesson bodies inside it
     if ordered:
-        header_cost = estimate_tokens(ADVISORY_HEADER)
-        joiner_cost = estimate_tokens("\n\n")
-        used = header_cost
         entries = []
         for row in ordered:
             entry = _format_recall_entry(row)
-            cost = estimate_tokens(entry) + joiner_cost
-            if used + cost > budget_tokens:
+            # exact arithmetic through the single render path: the question is
+            # whether the section WITH this entry still fits — per-entry
+            # rounding would accumulate phantom tokens and under-pack tight
+            # budgets while claiming exactness it does not have
+            candidate = estimate_tokens(
+                _render_history([text for _, text in entries] + [entry]))
+            if candidate > budget_tokens:
                 result["omitted"].append({"id": row["id"], "reason": "history budget exhausted",
                                           "estimated_tokens": estimate_tokens(entry)})
                 continue
             entries.append((row, entry))
-            used += cost
         rendered = _render_history([entry for _, entry in entries])
         for row, entry in entries:
             result["selected"].append({
