@@ -2,7 +2,11 @@
 
 ## Purpose
 
-TBD - created by archiving change add-phase-orchestration. Update Purpose after archive.
+Multi-phase orchestrated execution: an explainable, non-executing preview
+decomposes work into phases assigned across model tiers by a deterministic
+impact rubric — cheap capable workers by default, frontier subscriptions
+conserved by quota bands for planning, review and escalation, with every
+assignment explainable and every preview immutable once created.
 
 ## Requirements
 

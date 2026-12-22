@@ -2,7 +2,11 @@
 
 ## Purpose
 
-TBD - created by archiving change add-phase-orchestration. Update Purpose after archive.
+Durable, resumable task execution: tasks survive coordinator restarts through
+verified checkpoints, workers report only through bound result artifacts,
+read-only phases are enforced rather than trusted, launches carry pinned-model
+evidence, and failure loops converge through bounded diagnosis and correction
+rather than retrying forever.
 
 ## Requirements
 

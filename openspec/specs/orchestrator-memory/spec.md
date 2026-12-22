@@ -123,11 +123,12 @@ action SHALL be recorded with timestamp and rationale.
 
 ### Requirement: Optional Hindsight integration
 Hindsight SHALL be disabled by default. When enabled, the coordinator SHALL
-use a configured local service with bounded calls and local inference only,
-with separate banks per scope. It SHALL fall back to repository-scoped SQLite
-FTS5 and project documents on timeout, error or invalid response. Without
-FTS5 it SHALL use scoped local records. Preview and planning SHALL NOT retain
-or publish memories.
+use a configured local service with bounded calls, local inference only, and
+separate banks per scope. The local FTS5 chain SHALL always run (or scoped
+records without it); the remote index augments rather than replaces it, since
+task-scope lessons never publish. Failure of the service SHALL degrade
+augmentation all-or-nothing with the outage recorded. Preview and planning
+SHALL NOT retain or publish memories.
 
 #### Scenario: Memory service unavailable during handoff
 - **WHEN** Hindsight times out but the authoritative checkpoint is valid

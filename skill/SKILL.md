@@ -183,6 +183,10 @@ chain with the degradation recorded — execution never notices.
 - The memory spec's scope-conflict scenario is only partially implemented:
   recall ranking prefers narrower scopes on relevance ties, but conflicting
   cross-scope lessons are not detected and the brief does not note conflicts.
+  The stale-provider scenario is likewise unimplemented: lesson verification
+  never compares recalled content against the live subscription catalog, so a
+  lesson contradicting current provider behavior is not excluded on those
+  grounds. Both gaps are tracked in issue #32.
 - Cross-worktree resume does not yet verify replication of uncommitted changes;
   resume in the same checkout.
 - Read-only enforcement currently depends on macOS `/usr/bin/sandbox-exec`;
