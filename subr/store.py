@@ -25,8 +25,15 @@ def limits_path():
 
 
 def load_config():
-    """Config = repo config/subscriptions.json overlaid by .state/limits.json."""
-    cfg_path = os.path.join(REPO_ROOT, "config", "subscriptions.json")
+    """Config = repo config/subscriptions.json overlaid by .state/limits.json.
+
+    SUBR_CONFIG_PATH replaces the base config path entirely when set — the
+    machine-local answer for operator state that must never be committed, and
+    the test suite's hermeticity boundary: tests point it at a fixture so no
+    test ever consults the operator's real enablement state. The limits
+    overlay applies uniformly either way, since it is machine state too."""
+    cfg_path = (os.environ.get("SUBR_CONFIG_PATH")
+                or os.path.join(REPO_ROOT, "config", "subscriptions.json"))
     with open(cfg_path) as f:
         cfg = json.load(f)
     overrides = {}

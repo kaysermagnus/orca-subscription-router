@@ -93,6 +93,14 @@ class HindsightCase(unittest.TestCase):
         self.tmp = tempfile.mkdtemp()
         self._old = os.environ.get("SUBR_HOME")
         os.environ["SUBR_HOME"] = self.tmp
+        self._old_cfg = os.environ.get("SUBR_CONFIG_PATH")
+        fixture = os.path.join(self.tmp, "test-config.json")
+        with open(fixture, "w") as fh:
+            json.dump({"subscriptions": {}}, fh)
+        # hermeticity boundary: no test ever consults the operator's real
+        # config — subprocess CLI tests inherit this env, in-process cli reads
+        # it at call time. hindsight absent means no adapter, no live service
+        os.environ["SUBR_CONFIG_PATH"] = fixture
         self.db = TS.connect()
         self.checkout = tempfile.mkdtemp()
         self.repo = TS.resolve_repo(self.db, self.checkout)
@@ -104,6 +112,10 @@ class HindsightCase(unittest.TestCase):
             os.environ.pop("SUBR_HOME", None)
         else:
             os.environ["SUBR_HOME"] = self._old
+        if self._old_cfg is None:
+            os.environ.pop("SUBR_CONFIG_PATH", None)
+        else:
+            os.environ["SUBR_CONFIG_PATH"] = self._old_cfg
 
     def adapter(self, client=None, **over):
         return HS.adapter_from_policy(
@@ -1265,8 +1277,15 @@ class TestHindsightCli(HindsightCase):
         return code, out.getvalue(), err.getvalue()
 
     def test_status_reports_unverified_when_disabled(self):
-        code, out, _ = self._run_cli(["memory", "hindsight", "status"])
-        self.assertEqual(code, 1, "an unconfigured adapter is not verified — fail closed reporting")
+        disabled_cfg = {"orchestration": {"hindsight": {
+            "enabled": False, "llm_provider": "ollama",
+            "base_url": "http://127.0.0.1:8888", "timeout_seconds": 5}},
+            "subscriptions": {}}
+        # premise controlled explicitly: the disabled declaration, not inherited
+        # absence — the suite must pass under any operator enablement state
+        with patch("subr.cli.store.load_config", return_value=disabled_cfg):
+            code, out, _ = self._run_cli(["memory", "hindsight", "status"])
+        self.assertEqual(code, 1, "a disabled adapter is not verified — fail closed reporting")
         self.assertIn("NOT verified", out)
 
     def test_status_verifies_with_enabled_config_and_live_service(self):
@@ -1322,7 +1341,12 @@ class TestHindsightCli(HindsightCase):
 
 
     def test_publish_refuses_when_disabled(self):
-        code, _, err = self._run_cli(["memory", "hindsight", "publish"])
+        disabled_cfg = {"orchestration": {"hindsight": {
+            "enabled": False, "llm_provider": "ollama",
+            "base_url": "http://127.0.0.1:8888", "timeout_seconds": 5}},
+            "subscriptions": {}}
+        with patch("subr.cli.store.load_config", return_value=disabled_cfg):
+            code, _, err = self._run_cli(["memory", "hindsight", "publish"])
         self.assertEqual(code, 2)
         self.assertIn("not enabled", err)
         self.assertEqual(self.fake.writes(), [])

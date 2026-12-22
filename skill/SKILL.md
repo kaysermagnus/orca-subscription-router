@@ -176,10 +176,16 @@ is no silent redaction path, only explicit per-case exclusion after review.
 ### Optional Hindsight mirror
 
 Disabled by default; the stdlib-only SQLite path is the complete acceptance
-path. When a local Hindsight service runs (local inference only, e.g.
-`HINDSIGHT_API_LLM_PROVIDER=ollama`), opt in through
+path. When a local Hindsight service runs, opt in through
 `orchestration.hindsight` in config: `enabled`, `base_url`,
-`llm_provider`, `embeddings_provider`, `timeout_seconds`. The boundary is
+`llm_provider`, `embeddings_provider`, `timeout_seconds`. Inference is
+optional, verified: with `HINDSIGHT_API_LLM_PROVIDER=none` the service runs
+chunks mode — retain consumes zero LLM tokens, recall keeps semantic search
+(embeddings and the reranker are small local models, not LLM inference), and
+extraction/observations/reflect are unused by this integration. Chunk-mode
+units are typed `world`, so the adapter's types filter passes them.
+`SUBR_CONFIG_PATH` overrides the base config path for machine-local state
+that must never be committed. The boundary is
 enforced at runtime no matter what the flag says — non-local hosts,
 userinfo/query/fragment in the URL, or non-local declared providers refuse
 activation. `subr memory hindsight status` verifies boundary, attestation
