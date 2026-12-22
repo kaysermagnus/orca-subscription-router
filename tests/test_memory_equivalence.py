@@ -42,7 +42,6 @@ from unittest.mock import patch
 
 from subr import memory as MEM
 from subr import contexts
-from subr import execute as EX
 from subr import taskstore as TS
 
 from tests.test_execute import ExecCase, supervised_resume
@@ -167,6 +166,18 @@ class TestMemoryInertEquivalence(unittest.TestCase):
                              "when the recall layer is down")
             self.assertEqual(a["brief"], b["brief"],
                              f"{role}#{i}: byte-identical worker-facing brief across memory states")
+        # launcher-level parity: the brief comparisons cover content; this
+        # covers the dispatch itself — memory state never changes which
+        # agent/model runs, in what order, or under what read-only constraint
+        self.assertEqual(len(hA.launched), len(capA),
+                         "driver premise: one launch per worker-dispatched phase in run A")
+        self.assertEqual(len(hB.launched), len(capB),
+                         "driver premise: one launch per worker-dispatched phase in run B")
+        dispatchA = [(l["agent"], l["model"], l["metadata"].get("read_only")) for l in hA.launched]
+        dispatchB = [(l["agent"], l["model"], l["metadata"].get("read_only")) for l in hB.launched]
+        self.assertEqual(dispatchA, dispatchB,
+                         "memory state never changes the workforce itself — same agents, same "
+                         "models, same order, same constraints")
 
     def test_inert_memory_records_honest_empty_recall_observability(self):
         # the additive evidence distinction: recall RAN and reported empty —
@@ -210,6 +221,8 @@ class TestMemoryInertEquivalence(unittest.TestCase):
         # nothing. the lesson shares the task text's distinctive content terms.
         hC, tidC, capC, finalC = self.drive(seed_lesson=True)
         hA, tidA, capA, finalA = self.drive()
+        self.assertEqual(finalC, "complete", f"driver premise: seeded run completes ({finalC})")
+        self.assertEqual(finalA, "complete", f"driver premise: empty run completes ({finalA})")
         self.assertEqual(self.roles(capC), self.roles(capA),
                          "control premise: both runs drive the identical dispatch sequence")
         differing, history_roles = [], []
@@ -224,10 +237,25 @@ class TestMemoryInertEquivalence(unittest.TestCase):
         self.assertEqual(sorted(differing), sorted(history_roles),
                          "every byte difference is exactly the history channel — nothing else "
                          "in the pipeline can see memory at all")
-        for i, c in enumerate(capC):
-            if "history" in c["keys"]:
-                self.assertIn("zqequiv probe feature lifecycle verified lesson", c["brief"],
-                              f"{c['role']}#{i}: the delivered content is the lesson, through the brief")
+        for i, (c, a) in enumerate(zip(capC, capA)):
+            if "history" not in c["keys"]:
+                continue
+            role = c["role"]
+            self.assertIn("zqequiv probe feature lifecycle verified lesson", c["brief"],
+                          f"{role}#{i}: the delivered content is the lesson, through the brief")
+            # non-history byte invariance, exact rather than role-name-level:
+            # stripping the trailing history section must reproduce the
+            # memory-free brief byte for byte, and the evidence keys must
+            # differ by the history key alone
+            stripped = c["brief"].partition("\n\n## history\n")[0]
+            self.assertNotEqual(stripped, c["brief"],
+                                f"{role}#{i}: strip premise — the history section header is "
+                                "present in the rendered brief, or the partition proves nothing")
+            self.assertEqual(stripped, a["brief"],
+                             f"{role}#{i}: everything outside the history section is "
+                             "byte-identical to the memory-free brief")
+            self.assertEqual([k for k in c["keys"] if k != "history"], a["keys"],
+                             f"{role}#{i}: the evidence-key shape differs by the history key alone")
 
 
 if __name__ == "__main__":

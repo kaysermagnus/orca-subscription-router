@@ -136,9 +136,10 @@ enforced at runtime no matter what the flag says — non-local hosts,
 userinfo/query/fragment in the URL, or non-local declared providers refuse
 activation. `subr memory hindsight status` verifies boundary, attestation
 and reachability; `subr memory hindsight publish` reconciles the mirror.
-Publication is idempotent (same lesson ID) and runs after task completion
-and after memory-mutating commands — never during planning or preview, which
-never retain or publish. Withdrawal cleanup covers every bank a copy reached. A healthy service
+Publication is idempotent (same lesson ID) and runs after task completion,
+after `subr abandon` (which consolidates first), and after memory-mutating
+commands — never during planning or preview, which never retain or publish.
+Withdrawal cleanup covers every bank a copy reached. A healthy service
 augments recall (source `fts5+hindsight`); an outage degrades to the local
 chain with the degradation recorded — execution never notices.
 
