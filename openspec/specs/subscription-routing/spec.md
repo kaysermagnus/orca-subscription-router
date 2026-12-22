@@ -2,7 +2,10 @@
 
 ## Purpose
 
-TBD - created by archiving change add-subscription-router. Update Purpose after archive.
+Routing tasks across AI subscriptions the operator already pays for — never
+paid API keys — with per-subscription window state, capability-based fallback
+to local models or an explicit block when nothing is eligible, and a spend
+ledger recording what each decision cost.
 
 ## Requirements
 

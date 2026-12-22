@@ -38,12 +38,13 @@ jobs:
         with:
           node-version: "22"
       - run: npm install -g @fission-ai/openspec@2.2.0
-      - name: validate every unarchived change
+      - name: validate every unarchived change and canonical spec
         run: |
           failed=0
-          for d in openspec/changes/*/; do
+          for d in openspec/changes/*/ openspec/specs/*/; do
             id=$(basename "$d")
             [ "$id" = "archive" ] && continue
+            [ -d "$d" ] || continue
             echo "validating: $id"
             openspec validate "$id" --strict || failed=1
           done

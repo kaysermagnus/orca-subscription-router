@@ -3,7 +3,7 @@
 ## Verification commands
 
 - Tests: `python3 -m unittest discover -s tests` (stdlib only, no pytest)
-- Spec validation: `openspec validate add-phase-orchestration --strict` and `openspec validate add-orchestrator-memory --strict`
+- Spec validation: `openspec validate <change-id> --strict` per active change, or the hook's loop over `openspec/changes/*/` (excluding `archive/`) and `openspec/specs/*/` — canonical specs validate as `openspec validate <capability> --strict`, e.g. `orchestrator-memory`
 - CLI smoke: `bin/subr status`, `bin/subr plan --task "..." --json`
 
 ## Pre-push pipeline

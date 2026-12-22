@@ -2,7 +2,11 @@
 
 ## Purpose
 
-TBD - created by archiving change add-capacity-aware-failover. Update Purpose after archive.
+Capacity-governed dispatch: every metered launch admits against probed
+shared-quota evidence with serialized, cost-aware reservations that reconcile
+exactly-once — usage is never dropped and never double-counted — while
+observed exhaustion quarantines groups honestly and read-only phases fail
+over safely instead of dying with the quota.
 
 ## Requirements
 

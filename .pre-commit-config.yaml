@@ -43,8 +43,8 @@ repos:
         stages: [pre-push]
 
       - id: openspec-strict
-        name: OpenSpec strict validation of both changes
-        entry: sh -c 'failed=0; for d in openspec/changes/*/; do id=$(basename "$d"); [ "$id" = archive ] && continue; openspec validate "$id" --strict || failed=1; done; exit $failed'
+        name: OpenSpec strict validation of changes and canonical specs
+        entry: sh -c 'failed=0; for d in openspec/changes/*/ openspec/specs/*/; do id=$(basename "$d"); [ "$id" = archive ] && continue; [ -d "$d" ] || continue; openspec validate "$id" --strict || failed=1; done; exit $failed'
         language: system
         pass_filenames: false
         always_run: true

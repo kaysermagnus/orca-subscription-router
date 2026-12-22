@@ -184,12 +184,16 @@ and the frontier escalation rule.
 Behavioral contracts live in OpenSpec, validated strictly in CI-equivalent
 hooks:
 
-- `openspec/changes/add-phase-orchestration/` — routing, task continuity,
-  supervised execution
-- `openspec/changes/add-capacity-aware-failover/` — capacity admission,
+- `openspec/specs/subscription-routing/` — window state, capability-based
+  routing with safe fallback, spend ledger
+- `openspec/specs/phase-routing/` — explainable non-executing preview,
+  impact rubric, phase planning
+- `openspec/specs/task-continuity/` — durable task ownership, verified
+  checkpoints, validation/escalation/completion
+- `openspec/specs/capacity-aware-failover/` — capacity admission,
   failover safety, usage accounting, review conservation
-- `openspec/changes/add-orchestrator-memory/` — four-scope memory hierarchy,
-  consolidation, optional Hindsight (specification complete, unimplemented)
+- `openspec/specs/orchestrator-memory/` — four-scope memory hierarchy,
+  consolidation, bounded recall, optional local-only Hindsight mirror
 
 ## Execution safety gates
 
