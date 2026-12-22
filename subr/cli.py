@@ -987,12 +987,16 @@ def main(argv=None):
     mp = memsub.add_parser("associate-workspace",
                            help="bind this checkout's repository to a workspace (recorded, insert-only)")
     mp.add_argument("name")
-    mp.add_argument("--note", help="rationale recorded with the association")
+    mp.add_argument("--note", required=True,
+                    help="rationale recorded with the association (required — the "
+                         "isolation-boundary decision is the audit trail)")
     mp.add_argument("--actor")
     mp = memsub.add_parser("associate-clone",
                            help="bind a separate clone checkout to this repository's identity")
     mp.add_argument("path", help="path to the other clone's checkout")
-    mp.add_argument("--note", help="rationale recorded with the association")
+    mp.add_argument("--note", required=True,
+                    help="rationale recorded with the association (required — binding "
+                         "durable identity is an audit-trailed decision)")
     mp.add_argument("--actor")
     mp = memsub.add_parser("record", help="record a lesson (secret-scanned; evidence-backed lessons are verified at recording)")
     mp.add_argument("scope", choices=["task", "repository", "workspace", "global"])

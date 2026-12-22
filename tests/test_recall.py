@@ -238,14 +238,14 @@ class TestVerificationFirst(RecallCase):
         self.assertNotIn(foreign, ids, "repository isolation holds under recall")
 
     def test_cross_workspace_isolation_and_own_workspace_sharing(self):
-        own_id = MEM.associate_workspace(self.db, self.repo, "ws-own", actor="test")["workspace_id"]
+        own_id = MEM.associate_workspace(self.db, self.repo, "ws-own", actor="test", rationale="test fixture association")["workspace_id"]
         own = MEM.record_lesson(self.db, "workspace", own_id, "fix",
                                 "zqverif workspace shared probe",
                                 evidence_ref="attempt:w", actor="test")
         # a second repo in a DIFFERENT workspace with a matching lesson
         other_checkout = tempfile.mkdtemp()
         other_repo = TS.resolve_repo(self.db, other_checkout)
-        other_id = MEM.associate_workspace(self.db, other_repo, "ws-other", actor="test")["workspace_id"]
+        other_id = MEM.associate_workspace(self.db, other_repo, "ws-other", actor="test", rationale="test fixture association")["workspace_id"]
         foreign = MEM.record_lesson(self.db, "workspace", other_id, "fix",
                                     "zqverif workspace shared probe foreign copy",
                                     evidence_ref="attempt:f", actor="test")

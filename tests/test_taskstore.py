@@ -232,7 +232,7 @@ class TestIdentity(StoreCase):
         # clone inside another dir still has its own .git; associate explicitly
         canonical = TS.resolve_repo(self.db, origin)
         from subr import memory as MEM
-        MEM.associate_clone(self.db, clone, canonical)  # before any independent resolution
+        MEM.associate_clone(self.db, clone, canonical, rationale="test fixture")  # before any independent resolution
         self.assertEqual(TS.resolve_repo(self.db, clone), canonical)
 
     def test_association_conflict_after_independent_registration(self):
@@ -246,7 +246,7 @@ class TestIdentity(StoreCase):
         TS.resolve_repo(self.db, clone)  # clone independently registered first
         from subr import memory as MEM
         with self.assertRaises(MEM.MemoryError):
-            MEM.associate_clone(self.db, clone, canonical)
+            MEM.associate_clone(self.db, clone, canonical, rationale="test fixture")
 
 
 

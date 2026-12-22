@@ -797,37 +797,51 @@ def dispatch(db, task, checkout, inventory, pol, launcher, root=None, now=None,
     # never authorizes anything — a recall failure degrades the brief (no
     # history section) and records the degradation, never blocks dispatch
     recall_meta = None
+    if pol.get("recall_enabled") is not True:
+        # the operator rollback knob: recall is fully off — no retrieval, no
+        # history section, and the dispatch evidence says so honestly rather
+        # than looking like an empty memory. strict `is True`: a malformed
+        # config value disables rather than half-applying, and validation
+        # surfaces the shape problem at plan time. memory is advisory, so
+        # execution is unaffected — exactly the design's rollback promise
+        recall_meta = {"source": "disabled",
+                       "detail": "recall disabled by operator configuration "
+                                 "(orchestration.recall_enabled) — the brief carries "
+                                 "no history; retention and consolidation are unaffected",
+                       "recall_selected_ids": [], "recall_omitted_ids": [],
+                       "token_estimate": 0}
     try:
-        recall = memmod.recall_lessons(
-            db, task["repo_id"], task["request"], phase=role, task_id=task_id,
-            budget_tokens=pol["history_budget_tokens"],
-            hindsight=hsmod.adapter_from_policy(pol))
-        history_text = memmod.recall_brief_text(recall)
-        if history_text:
-            evidence = dict(evidence)
-            evidence["history"] = history_text
-        recall_meta = {
-            "source": recall["source"],
-            "terms": recall["terms"],
-            "token_estimate": recall["token_estimate"],
-            "budget": recall["budget"],
-            "recall_selected_ids": [s["id"] for s in recall["selected"]],
-            "recall_omitted_ids": [o["id"] for o in recall["omitted"]],
-        }
-        if recall.get("excluded"):
-            # bounded evidence: exclusions persist inside attempt evidence per
-            # dispatch forever, and a large memory could make every foreign
-            # lesson an entry. the count preserves completeness; the cap
-            # preserves the evidence store
-            recall_meta["excluded"] = recall["excluded"][:20]
-            recall_meta["excluded_count"] = len(recall["excluded"])
-        if recall.get("detail"):
-            recall_meta["detail"] = recall["detail"]
-        if recall.get("degraded"):
-            # the outage is evidence: degraded recall is reported, never
-            # silently absorbed — dispatch continues either way because memory
-            # is advisory and the local chain is always available
-            recall_meta["degraded"] = recall["degraded"]
+        if recall_meta is None:
+            recall = memmod.recall_lessons(
+                db, task["repo_id"], task["request"], phase=role, task_id=task_id,
+                budget_tokens=pol["history_budget_tokens"],
+                hindsight=hsmod.adapter_from_policy(pol))
+            history_text = memmod.recall_brief_text(recall)
+            if history_text:
+                evidence = dict(evidence)
+                evidence["history"] = history_text
+            recall_meta = {
+                "source": recall["source"],
+                "terms": recall["terms"],
+                "token_estimate": recall["token_estimate"],
+                "budget": recall["budget"],
+                "recall_selected_ids": [s["id"] for s in recall["selected"]],
+                "recall_omitted_ids": [o["id"] for o in recall["omitted"]],
+            }
+            if recall.get("excluded"):
+                # bounded evidence: exclusions persist inside attempt evidence per
+                # dispatch forever, and a large memory could make every foreign
+                # lesson an entry. the count preserves completeness; the cap
+                # preserves the evidence store
+                recall_meta["excluded"] = recall["excluded"][:20]
+                recall_meta["excluded_count"] = len(recall["excluded"])
+            if recall.get("detail"):
+                recall_meta["detail"] = recall["detail"]
+            if recall.get("degraded"):
+                # the outage is evidence: degraded recall is reported, never
+                # silently absorbed — dispatch continues either way because memory
+                # is advisory and the local chain is always available
+                recall_meta["degraded"] = recall["degraded"]
     except Exception as exc:
         # deliberately broad, same contract as consolidation: the degradation
         # IS the report — a broken memory layer must never break execution
@@ -894,6 +908,14 @@ def dispatch(db, task, checkout, inventory, pol, launcher, root=None, now=None,
                 recall_meta["recall_omitted_ids"] = (recall_meta["recall_omitted_ids"]
                                                      + recall_meta["recall_selected_ids"])
                 recall_meta["token_estimate"] = 0
+    if "history" in brief["omissions"] and "history" in cost_evidence:
+        # capacity honesty: a dropped section never reaches the worker, so the
+        # admission charge must not include it. the recall evidence above is
+        # already truthful about delivery; this is the matching arithmetic —
+        # conservative overestimation is still dishonest accounting when the
+        # section simply does not exist for the worker
+        cost_evidence = {key: value for key, value in cost_evidence.items()
+                         if key != "history"}
     prompt = write_instructions(inst_path, brief["text"], target, role, read_only,
                                 task_id=task_id, attempt_id=attempt_id, phase=role)
 

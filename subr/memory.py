@@ -96,6 +96,12 @@ def associate_workspace(db, repo_id, name, actor=None, rationale=None, now=None)
     no unbind path in this surface by design; cross-workspace sharing must
     never become casual."""
     now = time.time() if now is None else now
+    if not _nonempty_str(rationale):
+        # the spec binds every memory-management action to carry rationale —
+        # an isolation-boundary decision recorded reasonless is an audit hole,
+        # and uniform enforcement beats deciding which paths "matter"
+        raise MemoryError("workspace association requires rationale — the recorded "
+                          "decision is the audit trail for the isolation boundary")
 
     def work():
         if not _nonempty_str(repo_id):
@@ -142,6 +148,9 @@ def associate_clone(db, path, repo_id, actor=None, rationale=None, now=None):
         raise MemoryError(
             f"repository {repo_id!r} is not git-backed — binding a git clone to a non-git "
             "identity is meaningless, and the insert-only alias could never be undone")
+    if not _nonempty_str(rationale):
+        raise MemoryError("clone association requires rationale — binding durable identity "
+                          "across checkouts is an audit-trailed decision, never casual")
     _check_path(path)
     common = git_common_dir(path) if os.path.isdir(path) else None
     if not common:

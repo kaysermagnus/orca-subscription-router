@@ -42,6 +42,7 @@ from unittest.mock import patch
 
 from subr import memory as MEM
 from subr import contexts
+from subr import policy as P
 from subr import taskstore as TS
 
 from tests.test_execute import ExecCase, supervised_resume
@@ -256,6 +257,101 @@ class TestMemoryInertEquivalence(unittest.TestCase):
                              "byte-identical to the memory-free brief")
             self.assertEqual([k for k in c["keys"] if k != "history"], a["keys"],
                              f"{role}#{i}: the evidence-key shape differs by the history key alone")
+
+
+class TestRecallDisableKnob(unittest.TestCase):
+    """Issue #32 gap 2: design.md promised 'rollback means disabling recall' but
+    shipped no mechanism — the operator knob now gates retrieval entirely while
+    execution, retention and evidence-honesty continue unchanged."""
+
+    def setUp(self):
+        self._harnesses = []
+
+    def tearDown(self):
+        for h in reversed(self._harnesses):
+            h.tearDown()
+        self._harnesses.clear()
+
+    def harness(self):
+        h = ExecCase(methodName="run")
+        h.setUp()
+        self._harnesses.append(h)
+        return h
+
+    def test_disabled_recall_skips_retrieval_and_says_so(self):
+        h = self.harness()
+        h.pol["recall_enabled"] = False
+        repo = TS.resolve_repo(h.db, h.checkout)
+        MEM.record_lesson(
+            h.db, "repository", repo, "fix",
+            "zqdisable probe lesson that must never reach the brief while disabled",
+            evidence_ref="attempt:seed-disable", actor="test")
+        calls = []
+        real_recall = MEM.recall_lessons
+        def spy(*a, **kw):
+            calls.append(1)
+            return real_recall(*a, **kw)
+        with patch.object(MEM, "recall_lessons", side_effect=spy):
+            tid, captures, final = drive_lifecycle(h)
+        self.assertEqual(final, "complete",
+                         "driver premise: recall-disabled execution completes normally — "
+                         "memory never authorizes anything")
+        self.assertEqual(calls, [],
+                         "retrieval never runs while disabled — the gate is structural, "
+                         "not a post-hoc filter")
+        self.assertEqual([c["role"] for c in captures],
+                         ["research", "plan", "implement", "review"],
+                         "driver premise: the fixture exercises the full matrix")
+        for c in captures:
+            self.assertNotIn("history", c["keys"],
+                             f"{c['role']}: no history section exists while disabled")
+            self.assertNotIn("zqdisable", c["brief"],
+                             f"{c['role']}: the seeded lesson never reaches the worker")
+        metas = [m for m in recall_meta_rows(h.db, tid) if m is not None]
+        self.assertTrue(metas, "premise: dispatches record recall evidence")
+        for m in metas:
+            self.assertEqual(m["source"], "disabled",
+                             "the evidence says disabled honestly — never a fake empty memory")
+            self.assertEqual(m["recall_selected_ids"], [])
+
+    def test_malformed_knob_disables_fail_closed(self):
+        # a config typo ("false" the string) must not half-apply memory: the
+        # strict gate treats anything but literal True as disabled, and policy
+        # validation names the shape problem for the operator
+        h = self.harness()
+        h.pol["recall_enabled"] = "false"  # what validation flags; the gate still protects
+        repo = TS.resolve_repo(h.db, h.checkout)
+        # the seeded lesson MUST be recallable in principle — otherwise a loose
+        # truthy gate would pass this test vacuously (truthy string -> recall
+        # runs -> but nothing matches anyway). discrimination is the point
+        MEM.record_lesson(
+            h.db, "repository", repo, "fix",
+            "zqequiv probe feature lifecycle verified lesson for the probe feature",
+            evidence_ref="attempt:seed-malformed", actor="test")
+        tid, captures, final = drive_lifecycle(h)
+        self.assertEqual(final, "complete")
+        for c in captures:
+            self.assertNotIn("history", c["keys"])
+        problems = P.validate_policy(h.pol)
+        self.assertTrue(any("recall_enabled" in p for p in problems),
+                        "validation must name the malformed knob, not silently coerce it")
+
+    def test_enabled_default_recalls_normally(self):
+        # control: absent the knob the shipped behavior is unchanged — the probe
+        # lesson DOES reach recall evidence when it matches the query
+        h = self.harness()
+        self.assertIs(h.pol["recall_enabled"], True, "driver premise: default is enabled")
+        repo = TS.resolve_repo(h.db, h.checkout)
+        # content terms must overlap the task request for a real recall hit
+        MEM.record_lesson(
+            h.db, "repository", repo, "fix",
+            "zqequiv probe feature lifecycle verified lesson for the probe feature",
+            evidence_ref="attempt:seed-control", actor="test")
+        tid, captures, final = drive_lifecycle(h)
+        self.assertEqual(final, "complete")
+        metas = [m for m in recall_meta_rows(h.db, tid) if m is not None]
+        self.assertTrue(any(m["source"] != "disabled" for m in metas),
+                        "control: enabled recall uses real retrieval sources")
 
 
 if __name__ == "__main__":

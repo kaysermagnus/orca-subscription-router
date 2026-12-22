@@ -313,7 +313,7 @@ class TestPromotionWorkflow(ConsolidationCase):
         """Spec scenario: consolidation identifies a reusable lesson — it stays
         in repository scope as a candidate until the user approves."""
         les = self._verified_repo_lesson()
-        MEM.associate_workspace(self.db, self.repo, "ws", actor="test")
+        MEM.associate_workspace(self.db, self.repo, "ws", actor="test", rationale="test fixture association")
         row = self.db.execute("SELECT scope FROM lessons WHERE id=?", (les,)).fetchone()
         self.assertEqual(row["scope"], "repository",
                          "no automatic upward movement beyond repository")
@@ -328,7 +328,7 @@ class TestPromotionWorkflow(ConsolidationCase):
 
     def test_promotion_decision_requires_rationale(self):
         les = self._verified_repo_lesson()
-        MEM.associate_workspace(self.db, self.repo, "ws", actor="test")
+        MEM.associate_workspace(self.db, self.repo, "ws", actor="test", rationale="test fixture association")
         prop = MEM.propose_promotion(self.db, les, "workspace", actor="test")
         with self.assertRaisesRegex(MEM.MemoryError, "rationale"):
             MEM.decide_promotion(self.db, prop["promotion_id"], True, actor="user", rationale=None)
@@ -338,7 +338,7 @@ class TestPromotionWorkflow(ConsolidationCase):
         lesson again — even when re-retention minted a new row id, because
         the memory keys on content."""
         les = self._verified_repo_lesson()
-        MEM.associate_workspace(self.db, self.repo, "ws", actor="test")
+        MEM.associate_workspace(self.db, self.repo, "ws", actor="test", rationale="test fixture association")
         prop = MEM.propose_promotion(self.db, les, "workspace", actor="test")
         MEM.decide_promotion(self.db, prop["promotion_id"], False,
                              actor="user", rationale="project-specific")
@@ -362,7 +362,7 @@ class TestPromotionWorkflow(ConsolidationCase):
         """Spec scenario: a promoted lesson proves wrong — withdrawal excludes
         it in every scope it reached, and the propagation is recorded."""
         les = self._verified_repo_lesson()
-        MEM.associate_workspace(self.db, self.repo, "ws", actor="test")
+        MEM.associate_workspace(self.db, self.repo, "ws", actor="test", rationale="test fixture association")
         prop = MEM.propose_promotion(self.db, les, "workspace", actor="test")
         MEM.decide_promotion(self.db, prop["promotion_id"], True,
                              actor="user", rationale="reusable")
@@ -402,7 +402,7 @@ class TestPromotionWorkflow(ConsolidationCase):
         row = self.db.execute("SELECT status FROM lessons WHERE id=?", (les,)).fetchone()
         self.assertEqual(row["status"], "candidate",
                          "evidenceless lessons are born candidates — the fixture premise")
-        MEM.associate_workspace(self.db, self.repo, "ws", actor="test")
+        MEM.associate_workspace(self.db, self.repo, "ws", actor="test", rationale="test fixture association")
         with self.assertRaisesRegex(MEM.MemoryError, "not active"):
             MEM.propose_promotion(self.db, les, "workspace", actor="test")
         # positive control: the same content WITH evidence is born active and proposes
@@ -415,7 +415,7 @@ class TestPromotionWorkflow(ConsolidationCase):
 
     def test_withdrawn_lesson_promotion_refused(self):
         les = self._verified_repo_lesson()
-        MEM.associate_workspace(self.db, self.repo, "ws", actor="test")
+        MEM.associate_workspace(self.db, self.repo, "ws", actor="test", rationale="test fixture association")
         MEM.withdraw_lesson(self.db, les, actor="user", rationale="wrong")
         with self.assertRaisesRegex(MEM.MemoryError, "withdrawn"):
             MEM.propose_promotion(self.db, les, "workspace", actor="test")
@@ -424,7 +424,7 @@ class TestPromotionWorkflow(ConsolidationCase):
         """F4: approving the proposal of a since-withdrawn lesson must not
         resurrect it — the decision refuses, it does not replay stale state."""
         les = self._verified_repo_lesson()
-        MEM.associate_workspace(self.db, self.repo, "ws", actor="test")
+        MEM.associate_workspace(self.db, self.repo, "ws", actor="test", rationale="test fixture association")
         prop = MEM.propose_promotion(self.db, les, "workspace", actor="test")
         MEM.withdraw_lesson(self.db, les, actor="user", rationale="proved wrong")
         with self.assertRaisesRegex(MEM.MemoryError, "withdrawn"):
@@ -444,7 +444,7 @@ class TestPromotionWorkflow(ConsolidationCase):
             "UPDATE lessons SET content=? WHERE id=?",
             ("use password=hunter2hunter2hunter2 in the config", les))
         self.db.commit()
-        MEM.associate_workspace(self.db, self.repo, "ws", actor="test")
+        MEM.associate_workspace(self.db, self.repo, "ws", actor="test", rationale="test fixture association")
         prop = MEM.propose_promotion(self.db, les, "workspace", actor="test")
         with self.assertRaises(MEM.SecretDetectionError):
             MEM.decide_promotion(self.db, prop["promotion_id"], True,
@@ -458,7 +458,7 @@ class TestPromotionWorkflow(ConsolidationCase):
         and target — the lesson's current scope is the wrong answer for every
         earlier hop, and unkeyed rows forget which workspace they close."""
         les = self._verified_repo_lesson()
-        MEM.associate_workspace(self.db, self.repo, "ws", actor="test")
+        MEM.associate_workspace(self.db, self.repo, "ws", actor="test", rationale="test fixture association")
         p1 = MEM.propose_promotion(self.db, les, "workspace", actor="test")
         MEM.decide_promotion(self.db, p1["promotion_id"], True, actor="user", rationale="reusable")
         p2 = MEM.propose_promotion(self.db, les, "global", actor="test")
@@ -483,7 +483,7 @@ class TestPromotionWorkflow(ConsolidationCase):
         """round-2: approve re-verifies active status — a candidate decision
         refuses even when the proposal somehow exists."""
         les = self._verified_repo_lesson()
-        MEM.associate_workspace(self.db, self.repo, "ws", actor="test")
+        MEM.associate_workspace(self.db, self.repo, "ws", actor="test", rationale="test fixture association")
         prop = MEM.propose_promotion(self.db, les, "workspace", actor="test")
         # demote directly — no public path does this; the guard is defense in depth
         self.db.execute("UPDATE lessons SET status='candidate' WHERE id=?", (les,))
@@ -499,7 +499,7 @@ class TestPromotionWorkflow(ConsolidationCase):
 
     def test_approve_refuses_evidenceless_lesson(self):
         les = self._verified_repo_lesson()
-        MEM.associate_workspace(self.db, self.repo, "ws", actor="test")
+        MEM.associate_workspace(self.db, self.repo, "ws", actor="test", rationale="test fixture association")
         prop = MEM.propose_promotion(self.db, les, "workspace", actor="test")
         self.db.execute("UPDATE lessons SET evidence_ref=NULL WHERE id=?", (les,))
         self.db.commit()
@@ -513,7 +513,7 @@ class TestPromotionWorkflow(ConsolidationCase):
         the decision row must carry the target even for rows proposed before
         the column existed."""
         les = self._verified_repo_lesson()
-        MEM.associate_workspace(self.db, self.repo, "ws", actor="test")
+        MEM.associate_workspace(self.db, self.repo, "ws", actor="test", rationale="test fixture association")
         prop = MEM.propose_promotion(self.db, les, "workspace", actor="test")
         # simulate the legacy row state: target_key stripped post-proposal
         self.db.execute("UPDATE promotions SET target_key=NULL WHERE id=?", (prop["promotion_id"],))
@@ -541,7 +541,7 @@ class TestPromotionWorkflow(ConsolidationCase):
         honest path. currently unreachable through the public surface (nothing
         else moves scope post-proposal), so the test drives the drift directly."""
         les = self._verified_repo_lesson()
-        MEM.associate_workspace(self.db, self.repo, "ws", actor="test")
+        MEM.associate_workspace(self.db, self.repo, "ws", actor="test", rationale="test fixture association")
         prop = MEM.propose_promotion(self.db, les, "workspace", actor="test")
         # drift: the lesson is no longer at the scope the proposal assumed
         self.db.execute("UPDATE lessons SET scope='workspace', scope_key='ws' WHERE id=?", (les,))
@@ -559,7 +559,7 @@ class TestPromotionWorkflow(ConsolidationCase):
         memory working says nothing about cross-workspace leakage."""
         # ws-alpha: the same content is rejected
         les_a = self._verified_repo_lesson()
-        MEM.associate_workspace(self.db, self.repo, "ws-alpha", actor="test")
+        MEM.associate_workspace(self.db, self.repo, "ws-alpha", actor="test", rationale="test fixture association")
         prop = MEM.propose_promotion(self.db, les_a, "workspace", actor="test")
         MEM.decide_promotion(self.db, prop["promotion_id"], False,
                              actor="user", rationale="not for this workspace")
@@ -570,7 +570,7 @@ class TestPromotionWorkflow(ConsolidationCase):
         # content — alpha's decision must not bind beta's independent judgment
         checkout_b = tempfile.mkdtemp()
         repo_b = TS.resolve_repo(self.db, checkout_b)
-        MEM.associate_workspace(self.db, repo_b, "ws-beta", actor="test")
+        MEM.associate_workspace(self.db, repo_b, "ws-beta", actor="test", rationale="test fixture association")
         tid_b = TS.create_task(self.db, repo_b, "beta task")
         TS.record_attempt(self.db, tid_b, f"att-{tid_b}", "implement", "implementer",
                           "devin", "swe", evidence={"stream": "x"})
@@ -603,13 +603,13 @@ class TestPromotionWorkflow(ConsolidationCase):
         self.assertEqual(old["status"], "withdrawn",
                          "the withdrawn row stays withdrawn — history never rewrites")
         # proposing a withdrawn lesson is refused outright
-        MEM.associate_workspace(self.db, self.repo, "ws", actor="test")
+        MEM.associate_workspace(self.db, self.repo, "ws", actor="test", rationale="test fixture association")
         with self.assertRaisesRegex(MEM.MemoryError, "withdrawn"):
             MEM.propose_promotion(self.db, les, "workspace", actor="test")
 
     def test_one_scope_upward_only(self):
         les = self._verified_repo_lesson()
-        MEM.associate_workspace(self.db, self.repo, "ws", actor="test")
+        MEM.associate_workspace(self.db, self.repo, "ws", actor="test", rationale="test fixture association")
         with self.assertRaisesRegex(MEM.MemoryError, "one scope upward"):
             MEM.propose_promotion(self.db, les, "global", actor="test")
 
@@ -833,7 +833,7 @@ class TestCliSurface(ConsolidationCase):
         r = self._cli(["record", "repository", self.repo, "convention", "decidable content",
                        "--evidence", "operator-review:1"])
         lid = r.stdout.split()[1]
-        MEM.associate_workspace(self.db, self.repo, "ws", actor="test")
+        MEM.associate_workspace(self.db, self.repo, "ws", actor="test", rationale="test fixture association")
         prop = MEM.propose_promotion(self.db, lid, "workspace", actor="test")
         pid = prop["promotion_id"]
         # no flag at all: refuse, and nothing is decided
