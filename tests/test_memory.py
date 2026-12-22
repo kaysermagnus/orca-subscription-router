@@ -249,7 +249,7 @@ class TestWorkspaceAssociation(MemoryCase):
         self.assertEqual(row["rationale"], "initial")
         self.assertEqual(row["created_ts"], 100.0,
                          "the association is recorded with its timestamp")
-        again = MEM.associate_workspace(self.db, repo, "personal", actor="test", now=200.0)
+        again = MEM.associate_workspace(self.db, repo, "personal", actor="test", now=200.0, rationale="test fixture association")
         self.assertFalse(again["changed"],
                          "same-workspace re-association is an idempotent no-op")
         count = self.db.execute("SELECT COUNT(*) c FROM workspace_members").fetchone()["c"]
@@ -257,27 +257,70 @@ class TestWorkspaceAssociation(MemoryCase):
 
     def test_rebinding_across_workspaces_refused(self):
         repo = TS.resolve_repo(self.db, self.tmp)
-        MEM.associate_workspace(self.db, repo, "personal", actor="test")
+        MEM.associate_workspace(self.db, repo, "personal", actor="test", rationale="test fixture association")
         with self.assertRaisesRegex(MEM.MemoryError, "already associated"):
-            MEM.associate_workspace(self.db, repo, "work", actor="test")
+            MEM.associate_workspace(self.db, repo, "work", actor="test", rationale="test fixture association")
         ws = MEM.resolve_workspace(self.db, repo)
         self.assertEqual(ws["name"], "personal",
                          "the original binding survives the refused rebind")
 
     def test_unknown_repository_refused(self):
         with self.assertRaisesRegex(MEM.MemoryError, "unknown repository"):
-            MEM.associate_workspace(self.db, "no-such-repo", "personal", actor="test")
+            MEM.associate_workspace(self.db, "no-such-repo", "personal", actor="test", rationale="test fixture association")
 
     def test_association_is_atomic_on_refusal(self):
         repo = TS.resolve_repo(self.db, self.tmp)
-        MEM.associate_workspace(self.db, repo, "personal", actor="test")
+        MEM.associate_workspace(self.db, repo, "personal", actor="test", rationale="test fixture association")
         # a refused rebind must not leave the new workspace row behind —
         # creation and membership are one atomic unit
         with self.assertRaises(MEM.MemoryError):
-            MEM.associate_workspace(self.db, repo, "work", actor="test")
+            MEM.associate_workspace(self.db, repo, "work", actor="test", rationale="test fixture association")
         orphan = self.db.execute("SELECT * FROM workspaces WHERE name='work'").fetchone()
         self.assertIsNone(orphan,
                           "the refused association must roll back workspace creation too")
+
+
+class TestAssociationRationaleRequired(MemoryCase):
+    """Spec: every memory-management action is recorded with timestamp and
+    rationale — the associations were the holdout surfaces accepting NULL."""
+
+    def test_workspace_association_refuses_missing_rationale(self):
+        repo = TS.resolve_repo(self.db, self.tmp)
+        for bad in (None, "", "   "):
+            with self.assertRaises(MEM.MemoryError) as cm:
+                MEM.associate_workspace(self.db, repo, "personal",
+                                        actor="test", rationale=bad)
+            self.assertIn("rationale", str(cm.exception),
+                          "the refusal must name the missing rationale, not fail incidentally")
+        # and the refusal is total — no membership row exists afterwards
+        self.assertIsNone(MEM.resolve_workspace(self.db, repo))
+
+    def test_workspace_idempotent_path_also_requires_rationale(self):
+        repo = TS.resolve_repo(self.db, self.tmp)
+        MEM.associate_workspace(self.db, repo, "personal", actor="test", rationale="initial")
+        # even though re-association is a recorded no-op, the uniform contract holds:
+        # the operator never has to reason about which paths 'count'
+        with self.assertRaises(MEM.MemoryError):
+            MEM.associate_workspace(self.db, repo, "personal", actor="test")
+
+    def test_clone_association_refuses_missing_rationale(self):
+        main_checkout = git_repo(os.path.join(self.tmp, "proj"))
+        clone = git_repo(os.path.join(self.tmp, "proj-clone"))
+        repo = TS.resolve_repo(self.db, main_checkout)
+        with self.assertRaises(MEM.MemoryError) as cm:
+            MEM.associate_clone(self.db, clone, repo, actor="test", rationale=None)
+        self.assertIn("rationale", str(cm.exception))
+        row = self.db.execute("SELECT COUNT(*) c FROM repo_aliases").fetchone()
+        self.assertEqual(row["c"], 0, "a refused association leaves zero trace")
+
+    def test_rationale_is_recorded_with_the_association(self):
+        repo = TS.resolve_repo(self.db, self.tmp)
+        MEM.associate_workspace(self.db, repo, "personal",
+                                actor="test", rationale="grouping side projects")
+        row = self.db.execute("SELECT * FROM workspace_members WHERE repo_id=?",
+                              (repo,)).fetchone()
+        self.assertEqual(row["rationale"], "grouping side projects")
+        self.assertIsNotNone(row["created_ts"])
 
 
 class TestCloneAssociation(MemoryCase):
@@ -308,7 +351,7 @@ class TestCloneAssociation(MemoryCase):
                        cwd=main_checkout, check=True, capture_output=True)
         # no alias needed: git worktrees share the common dir inherently
         self.assertEqual(TS.resolve_repo(self.db, worktree, register=False), repo)
-        outcome = MEM.associate_clone(self.db, worktree, repo, actor="test")
+        outcome = MEM.associate_clone(self.db, worktree, repo, actor="test", rationale="test fixture association")
         self.assertFalse(outcome["changed"],
                          "worktrees need no alias — association is a reported no-op")
         count = self.db.execute("SELECT COUNT(*) c FROM repo_aliases").fetchone()["c"]
@@ -321,7 +364,7 @@ class TestCloneAssociation(MemoryCase):
         repo_b = TS.resolve_repo(self.db, second)  # registers second independently
         self.assertNotEqual(repo_a, repo_b)
         with self.assertRaisesRegex(MEM.MemoryError, "already registered"):
-            MEM.associate_clone(self.db, second, repo_a, actor="test")
+            MEM.associate_clone(self.db, second, repo_a, actor="test", rationale="test fixture association")
         # the original independent registration survives
         self.assertEqual(TS.resolve_repo(self.db, second, register=False), repo_b)
 
@@ -331,9 +374,9 @@ class TestCloneAssociation(MemoryCase):
         clone = git_repo(os.path.join(self.tmp, "three"))
         repo_a = TS.resolve_repo(self.db, first)
         repo_b = TS.resolve_repo(self.db, second)
-        MEM.associate_clone(self.db, clone, repo_a, actor="test")
+        MEM.associate_clone(self.db, clone, repo_a, actor="test", rationale="test fixture association")
         with self.assertRaisesRegex(MEM.MemoryError, "already aliased"):
-            MEM.associate_clone(self.db, clone, repo_b, actor="test")
+            MEM.associate_clone(self.db, clone, repo_b, actor="test", rationale="test fixture association")
         self.assertEqual(TS.resolve_repo(self.db, clone, register=False), repo_a)
 
     def test_non_git_path_refused(self):
@@ -342,7 +385,7 @@ class TestCloneAssociation(MemoryCase):
         plain = os.path.join(self.tmp, "not-a-repo")
         os.makedirs(plain, exist_ok=True)
         with self.assertRaisesRegex(MEM.MemoryError, "not a git checkout"):
-            MEM.associate_clone(self.db, plain, repo, actor="test")
+            MEM.associate_clone(self.db, plain, repo, actor="test", rationale="test fixture association")
 
     def test_non_git_target_identity_refused(self):
         """A path-keyed repository (registered outside git) must never become
@@ -351,7 +394,7 @@ class TestCloneAssociation(MemoryCase):
         repo = TS.resolve_repo(self.db, self.tmp)  # non-git → path: identity
         clone = git_repo(os.path.join(self.tmp, "clone"))
         with self.assertRaisesRegex(MEM.MemoryError, "not git-backed"):
-            MEM.associate_clone(self.db, clone, repo, actor="test")
+            MEM.associate_clone(self.db, clone, repo, actor="test", rationale="test fixture association")
         count = self.db.execute("SELECT COUNT(*) c FROM repo_aliases").fetchone()["c"]
         self.assertEqual(count, 0, "the refused binding writes nothing")
 
@@ -359,8 +402,8 @@ class TestCloneAssociation(MemoryCase):
         main_checkout = git_repo(os.path.join(self.tmp, "proj"))
         clone = git_repo(os.path.join(self.tmp, "proj-clone"))
         repo = TS.resolve_repo(self.db, main_checkout)
-        MEM.associate_clone(self.db, clone, repo, actor="test")
-        again = MEM.associate_clone(self.db, clone, repo, actor="test")
+        MEM.associate_clone(self.db, clone, repo, actor="test", rationale="test fixture association")
+        again = MEM.associate_clone(self.db, clone, repo, actor="test", rationale="test fixture association")
         self.assertFalse(again["changed"])
         count = self.db.execute("SELECT COUNT(*) c FROM repo_aliases").fetchone()["c"]
         self.assertEqual(count, 1)
@@ -534,7 +577,7 @@ class TestCliAtomicity(MemoryCase):
         checkout = git_repo(os.path.join(self.tmp, "proj"))
         plain = os.path.join(self.tmp, "plain")
         os.makedirs(plain, exist_ok=True)
-        r = self._cli(["associate-clone", checkout], cwd=plain)
+        r = self._cli(["associate-clone", checkout, "--note", "test"], cwd=plain)
         self.assertEqual(r.returncode, 2)
         db = TS.connect()
         repos = db.execute("SELECT COUNT(*) c FROM repositories").fetchone()["c"]
@@ -552,9 +595,9 @@ class TestCliAtomicity(MemoryCase):
         origin = git_repo(os.path.join(base, "origin"))
         clone = os.path.join(base, "clone")
         subprocess.run(["git", "clone", "-q", origin, clone], check=True, capture_output=True)
-        r = self._cli(["associate-workspace", "mainproj"], cwd=origin)
+        r = self._cli(["associate-workspace", "mainproj", "--note", "test"], cwd=origin)
         self.assertEqual(r.returncode, 0, r.stderr)
-        r = self._cli(["associate-clone", origin], cwd=clone)
+        r = self._cli(["associate-clone", origin, "--note", "test"], cwd=clone)
         self.assertEqual(r.returncode, 2, "the swapped call must refuse")
         db = TS.connect()
         repos = db.execute("SELECT COUNT(*) c FROM repositories").fetchone()["c"]
@@ -562,7 +605,7 @@ class TestCliAtomicity(MemoryCase):
         self.assertEqual(repos, 1, f"failed command poisoned the registry ({repos} rows)")
         # the recovery path exists precisely because nothing poisoned:
         # the correct command — from the origin, passing the clone — succeeds
-        r = self._cli(["associate-clone", clone], cwd=origin)
+        r = self._cli(["associate-clone", clone, "--note", "test"], cwd=origin)
         self.assertEqual(r.returncode, 0, f"recovery bricked: {r.stderr}")
         self.assertIn("bound", r.stdout)
 
@@ -577,8 +620,8 @@ class TestWorkspaceIsolation(MemoryCase):
         repo_b = TS.resolve_repo(self.db, second)
         self.assertNotEqual(repo_a, repo_b,
                             "same-name repositories have distinct identities")
-        MEM.associate_workspace(self.db, repo_a, "workspace-a", actor="test")
-        MEM.associate_workspace(self.db, repo_b, "workspace-b", actor="test")
+        MEM.associate_workspace(self.db, repo_a, "workspace-a", actor="test", rationale="test fixture association")
+        MEM.associate_workspace(self.db, repo_b, "workspace-b", actor="test", rationale="test fixture association")
         report_a = MEM.identity_report(self.db, first)
         report_b = MEM.identity_report(self.db, second)
         self.assertEqual(report_a["workspace"]["name"], "workspace-a")
@@ -650,7 +693,7 @@ class TestMemoryCli(MemoryCase):
     def test_identity_json_output(self):
         checkout = git_repo(os.path.join(self.tmp, "proj"))
         repo = TS.resolve_repo(self.db, checkout)
-        MEM.associate_workspace(self.db, repo, "personal", actor="test")
+        MEM.associate_workspace(self.db, repo, "personal", actor="test", rationale="test fixture association")
         result = self.run_cli(["memory", "identity", "--json"], cwd=checkout)
         self.assertEqual(result.returncode, 0, result.stderr)
         report = json.loads(result.stdout)
@@ -673,7 +716,8 @@ class TestMemoryCli(MemoryCase):
         main_checkout = git_repo(os.path.join(self.tmp, "proj"))
         clone = git_repo(os.path.join(self.tmp, "clone"))
         TS.resolve_repo(self.db, main_checkout)
-        result = self.run_cli(["memory", "associate-clone", clone], cwd=main_checkout)
+        result = self.run_cli(["memory", "associate-clone", clone,
+                               "--note", "second dev machine"], cwd=main_checkout)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("bound", result.stdout)
         repo = TS.resolve_repo(self.db, main_checkout, register=False)

@@ -15,7 +15,7 @@ import time
 import uuid
 from contextlib import closing
 
-SCHEMA_VERSION = 9
+SCHEMA_VERSION = 10
 
 ACTIVE_STATES = {"planned", "researching", "planning", "implementing", "validating",
                  "reviewing", "correcting", "diagnosing"}
@@ -313,6 +313,8 @@ def migrate_4_to_5(db):
         revision TEXT,
         kind TEXT NOT NULL,
         content TEXT NOT NULL,
+        claim_key TEXT,
+        claim_value TEXT,
         evidence_ref TEXT,
         status TEXT NOT NULL CHECK (status IN ('candidate','active','withdrawn','superseded')),
         supersedes TEXT CHECK (supersedes IS NULL OR supersedes != id),
@@ -568,6 +570,22 @@ def migrate_8_to_9(db):
             updated_ts REAL NOT NULL)""")
 
 
+def migrate_9_to_10(db):
+    """Structured claims on lessons: optional machine-checkable (claim_key,
+    claim_value) metadata backing cross-scope conflict detection and stale
+    provider-fact exclusion. Nullable and additive — free-text lessons carry
+    no claims and behave exactly as before; the columns are the honest
+    mechanism because contradiction detection over free text is NLP a
+    deterministic coordinator cannot do, and a heuristic pretending otherwise
+    would be theater. Guard per the v7 lesson: intermediate builds may already
+    carry one or both columns."""
+    cols = {r["name"] for r in db.execute("PRAGMA table_info(lessons)").fetchall()}
+    if "claim_key" not in cols:
+        db.execute("ALTER TABLE lessons ADD COLUMN claim_key TEXT")
+    if "claim_value" not in cols:
+        db.execute("ALTER TABLE lessons ADD COLUMN claim_value TEXT")
+
+
 MIGRATIONS = {
     2: migrate_1_to_2,
     3: migrate_2_to_3,
@@ -577,6 +595,7 @@ MIGRATIONS = {
     7: migrate_6_to_7,
     8: migrate_7_to_8,
     9: migrate_8_to_9,
+    10: migrate_9_to_10,
 }
 
 

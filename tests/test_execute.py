@@ -196,6 +196,76 @@ class TestCapacityAdmissionDispatch(ExecCase):
             "SELECT * FROM capacity_admissions ORDER BY created_ts, version").fetchall()
         return [dict(row) for row in rows]
 
+    def plan_admission_context_tokens(self, seed_lesson=True, squeeze_budget=None):
+        """Drive to the plan dispatch and return (final context_tokens, recall meta,
+        captured history text). The fixture's mandatory plan content is ~17 tokens
+        while the seeded history section is ~90, so a budget between them drops
+        history without blocking dispatch."""
+        from unittest.mock import patch as _patch
+        from subr import contexts as CTX
+        from subr import memory as MEM
+        if seed_lesson:
+            repo = TS.resolve_repo(self.db, self.checkout)
+            MEM.record_lesson(self.db, "repository", repo, "fix",
+                "refactor reporting services verified lesson about reporting refactor work",
+                evidence_ref="attempt:seed-cost", actor="test")
+        if squeeze_budget is not None:
+            self.pol["brief_budget_tokens"] = squeeze_budget
+        caps = []
+        real = CTX.assemble_brief
+        def spy(task, role, evidence=None, **kw):
+            out = real(task, role, evidence, **kw)
+            caps.append({"role": role, "evidence": dict(evidence or {}), "brief": out})
+            return out
+        with _patch.object(CTX, "assemble_brief", spy):
+            tid = self.reach_plan()
+        final = self.db.execute(
+            "SELECT * FROM capacity_admissions WHERE status='final'").fetchone()
+        self.assertIsNotNone(final, "premise: the plan dispatch produced a final admission")
+        ce = json.loads(final["cost_estimate"])
+        ev_rows = self.db.execute(
+            "SELECT evidence FROM attempts WHERE task_id=? ORDER BY started_ts", (tid,)).fetchall()
+        recall = None
+        for r in ev_rows:
+            recall = json.loads(r["evidence"]).get("recall") or recall
+        history_text = next((c["evidence"]["history"] for c in caps
+                             if c["role"] == "plan" and "history" in c["evidence"]), None)
+        return ce.get("context_tokens"), recall, history_text, tid
+
+    def test_budget_dropped_history_is_not_charged_to_capacity(self):
+        """Issue #32 gap 3: when the brief budget drops the history section the
+        worker never receives it, so capacity must not charge its tokens. The
+        invariant is exact: the context-token delta between the ample and the
+        squeezed run equals the history text cost — never zero, never fuzzy."""
+        ample_ctx, recall_ample, history_text, _ = self.plan_admission_context_tokens()
+        self.assertIsNotNone(history_text, "premise: the seeded lesson reaches plan evidence when budget is ample")
+        self.assertTrue((recall_ample or {}).get("brief_section_included"),
+                        "premise: ample budget carries the history section")
+
+        # the squeezed run needs a fresh harness — layering a second setUp onto
+        # this instance would double-start the sandbox patch and leak the first
+        # (the exact teardown-sabotage pattern the ws5 review chain flagged)
+        other = TestCapacityAdmissionDispatch(methodName="run")
+        other.setUp()
+        try:
+            squeezed_ctx, recall_sq, history_sq, _ = other.plan_admission_context_tokens(squeeze_budget=50)
+        finally:
+            other.tearDown()
+        self.assertIsNotNone(recall_sq, "premise: recall evidence exists in the squeezed run")
+        self.assertTrue(recall_sq.get("brief_omitted"),
+                        "premise: the squeeze actually drops the history section — "
+                        "otherwise this test compares nothing")
+        self.assertFalse(recall_sq.get("brief_section_included"))
+        from subr import contexts as CTX
+        expected_delta = CTX.estimate_tokens(history_text)
+        self.assertGreater(expected_delta, 0)
+        self.assertEqual(ample_ctx - squeezed_ctx, expected_delta,
+                         "dropped history must cost exactly nothing — the worker never "
+                         "receives it; before the fix the squeezed run charged the full "
+                         "section anyway (the gap-3 overcharge)")
+        self.assertEqual(squeezed_ctx, 0,
+                         "with history the only context evidence, honest accounting is zero")
+
     def test_frontier_dispatch_supersedes_provisional_and_binds_final_to_launch(self):
         tid = self.reach_plan()
         task = TS.get_task(self.db, tid)

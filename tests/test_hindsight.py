@@ -1064,7 +1064,10 @@ class TestOutageDegradation(HindsightCase):
 
 class TestMigrationV9(HindsightCase):
     def test_fresh_database_has_publication_bookkeeping(self):
-        self.assertEqual(TS.schema_version(self.db), 9)
+        # the chain continues past v9 — assert the terminal version and the
+        # v9 artifacts, never a hardcoded intermediate version that silently
+        # invalidates when the next migration lands
+        self.assertEqual(TS.schema_version(self.db), TS.SCHEMA_VERSION)
         cols = {r["name"] for r in self.db.execute(
             "PRAGMA table_info(remote_publications)").fetchall()}
         self.assertTrue({"lesson_id", "bank", "state", "published_version",
@@ -1080,7 +1083,7 @@ class TestMigrationV9(HindsightCase):
         raw.commit()
         raw.close()
         self.db = TS.connect()
-        self.assertEqual(TS.schema_version(self.db), 9)
+        self.assertEqual(TS.schema_version(self.db), TS.SCHEMA_VERSION)
         row = self.db.execute(
             "SELECT name FROM sqlite_master WHERE name='remote_publications'").fetchone()
         self.assertIsNotNone(row, "v8 databases gain publication bookkeeping through the chain")

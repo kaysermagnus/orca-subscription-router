@@ -218,6 +218,15 @@ def load_policy(cfg):
         },
         "brief_budget_tokens": int(pol.get("brief_budget_tokens") or 14000),
         "history_budget_tokens": int(pol.get("history_budget_tokens") or 2000),
+        # the operator rollback knob the memory design promised: "rollback means
+        # disabling recall — task execution is unaffected because memory never
+        # authorizes anything". absent means enabled — the shipped default —
+        # and the knob only gates RECALL; retention and consolidation continue,
+        # so re-enabling picks the memory back up exactly where it was. the raw
+        # value is carried unconverted: bool() coercion would turn the string
+        # "false" into True — the dangerous direction for a safety knob, the
+        # operator believing memory is off while it quietly stays on
+        "recall_enabled": pol.get("recall_enabled", True),
         # the opt-in Hindsight declaration, carried raw — validation is a data-
         # boundary decision made at the adapter boundary, not a routing concern
         "hindsight": pol.get("hindsight"),
@@ -254,6 +263,11 @@ def validate_policy(policy):
         # the memory spec caps historical recall at 2,000 tokens within the
         # brief budget — the knob tightens that ceiling, it never loosens it
         problems.append("history budget cannot exceed 2000 (the spec ceiling)")
+
+    if not isinstance(policy["recall_enabled"], bool):
+        problems.append("recall_enabled must be a boolean — true or false, not "
+                        f"{policy['recall_enabled']!r}; the dispatch gate treats "
+                        "anything but literal true as disabled")
     problems.extend(validate_capacity_policy(policy.get("capacity")))
     return problems
 
