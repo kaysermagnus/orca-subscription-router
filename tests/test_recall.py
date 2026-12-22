@@ -396,6 +396,277 @@ class TestQuerySanitization(RecallCase):
         self.assertNotIn("migraci", terms, "no mutilated fragments of accented words")
 
 
+class TestMigrationV10(RecallCase):
+    """Schema v10 composition: v9 databases gain nullable claim columns through
+    the chain, existing rows carry NULL claims, and the guard tolerates
+    intermediate-build partial state."""
+
+    def test_v9_to_v10_composition(self):
+        self.db.close()
+        raw = sqlite3.connect(TS.db_path())
+        raw.execute("ALTER TABLE lessons DROP COLUMN claim_key")
+        raw.execute("ALTER TABLE lessons DROP COLUMN claim_value")
+        raw.execute("UPDATE meta SET value='9' WHERE key='schema_version'")
+        raw.execute(
+            "INSERT INTO lessons (id, scope, scope_key, kind, content, status, created_ts, version)"
+            " VALUES ('pre-v10', 'global', 'global', 'k', 'c', 'active', 1, 1)")
+        raw.commit()
+        raw.close()
+        self.db = TS.connect()
+        self.assertEqual(TS.schema_version(self.db), TS.SCHEMA_VERSION)
+        cols = {r["name"] for r in self.db.execute("PRAGMA table_info(lessons)").fetchall()}
+        self.assertTrue({"claim_key", "claim_value"} <= cols,
+                        "v9 databases gain claim columns through the chain")
+        row = self.db.execute("SELECT claim_key, claim_value FROM lessons WHERE id='pre-v10'").fetchone()
+        self.assertIsNone(row["claim_key"], "pre-existing rows carry NULL claims — "
+                          "they simply do not participate in claim machinery")
+        self.assertIsNone(row["claim_value"])
+
+    def test_partial_column_drift_is_repaired(self):
+        # intermediate builds may carry one column but not the other — the
+        # introspecting guard adds exactly what is missing
+        self.db.close()
+        raw = sqlite3.connect(TS.db_path())
+        raw.execute("ALTER TABLE lessons DROP COLUMN claim_value")
+        raw.execute("UPDATE meta SET value='9' WHERE key='schema_version'")
+        raw.commit()
+        raw.close()
+        self.db = TS.connect()
+        cols = {r["name"] for r in self.db.execute("PRAGMA table_info(lessons)").fetchall()}
+        self.assertTrue({"claim_key", "claim_value"} <= cols)
+
+
+class TestStructuredClaims(RecallCase):
+    """Schema v10 claim recording: both-or-neither, normalized storage."""
+
+    def test_claims_store_normalized(self):
+        lid = self.lesson("zqclaim probe content", claim_key="Review Model", claim_value=" Gemini  Pro ")
+        row = self.db.execute("SELECT claim_key, claim_value FROM lessons WHERE id=?", (lid,)).fetchone()
+        self.assertEqual(row["claim_key"], "review model")
+        self.assertEqual(row["claim_value"], "gemini pro")
+
+    def test_half_claims_refused(self):
+        for kw in ({"claim_key": "only-key"}, {"claim_value": "only-value"},
+                   {"claim_key": "  ", "claim_value": "v"}, {"claim_key": "k", "claim_value": " "},
+                   {"claim_key": "k"}, {"claim_value": "v"}):
+            with self.assertRaises(MEM.MemoryError, msg=f"half-claim {kw} must refuse"):
+                self.lesson("zqclaim half probe content", **kw)
+
+    def test_lessons_without_claims_unchanged(self):
+        lid = self.lesson("zqclaim plain probe content")
+        row = self.db.execute("SELECT claim_key, claim_value FROM lessons WHERE id=?", (lid,)).fetchone()
+        self.assertIsNone(row["claim_key"])
+        self.assertIsNone(row["claim_value"])
+
+
+class TestScopeConflictDetection(RecallCase):
+    """Issue #32 gap 1 — spec scenario: a global routing preference contradicting
+    an active repository convention; the repository controls within its boundary
+    and the brief notes the conflict. Detection is mechanical over structured
+    claims — never free-text NLP."""
+
+    def seed_conflict(self, repo_value="claude", global_value="gemini"):
+        g = self.lesson("zqwfx review routing probe content prefers a model",
+                        scope="global", key="global",
+                        claim_key="review model", claim_value=global_value)
+        r = self.lesson("zqwfx review routing probe content prefers a model",
+                        claim_key="review model", claim_value=repo_value)
+        return g, r
+
+    def recall(self):
+        return MEM.recall_lessons(self.db, self.repo, "zqwfx review routing probe", phase="review")
+
+    def test_conflict_detected_annotated_and_controlling(self):
+        g, r = self.seed_conflict()
+        rec = self.recall()
+        conflicts = rec.get("conflicts") or []
+        self.assertEqual(len(conflicts), 1, "exactly one claim conflicts")
+        c = conflicts[0]
+        self.assertEqual(c["claim_key"], "review model")
+        self.assertEqual(c["controlling_scope"], "repository",
+                         "the narrower scope controls within its boundary")
+        self.assertEqual(c["controlling_id"], r)
+        self.assertEqual(c["contested_ids"], [g])
+        text = MEM.recall_brief_text(rec)
+        self.assertIn("conflict:", text, "the brief notes the conflict per spec")
+        self.assertIn(r, text, "the note names the controlling lesson")
+        self.assertIn("narrower scope controls", text)
+
+    def test_agreement_is_not_a_conflict(self):
+        self.seed_conflict(repo_value="gemini", global_value="gemini")
+        rec = self.recall()
+        self.assertFalse(rec.get("conflicts"),
+                         "same claim value at different scopes is corroboration, not conflict")
+        text = MEM.recall_brief_text(rec) or ""
+        self.assertNotIn("conflict:", text)
+
+    def test_normalization_does_not_manufacture_or_hide_conflicts(self):
+        # case/whitespace differences are the same assertion — no false conflict
+        self.lesson("zqwfx review routing probe content prefers a model", scope="global", key="global",
+                    claim_key="Review Model", claim_value="  Gemini ")
+        self.lesson("zqwfx review routing probe content prefers a model",
+                    claim_key="review model", claim_value="gemini")
+        rec = self.recall()
+        self.assertFalse(rec.get("conflicts"))
+
+    def test_bare_lessons_do_not_participate(self):
+        # free-text lessons about the same subject with obviously opposed
+        # directives produce NO detection — the honest boundary of the
+        # mechanism, documented rather than papered over with fake NLP
+        self.lesson("zqwfx review routing probe always use gemini", scope="global", key="global")
+        self.lesson("zqwfx review routing probe never use gemini here")
+        rec = self.recall()
+        self.assertFalse(rec.get("conflicts"),
+                         "claimless lessons cannot contradict mechanically — non-participation "
+                         "is the honest design, not a detection failure")
+
+    def test_intra_scope_disagreement_is_not_a_scope_conflict(self):
+        self.lesson("zqwfx review routing probe content", claim_key="review model", claim_value="claude")
+        self.lesson("zqwfx review routing probe content", claim_key="review model", claim_value="gemini")
+        rec = self.recall()
+        self.assertFalse(rec.get("conflicts"),
+                         "same-scope disagreement is operator noise the scope hierarchy says nothing about")
+
+    def test_task_scope_controls_over_repository(self):
+        tid = self._task()
+        t = self.lesson("zqwfx review routing probe content", scope="task",
+                        key=tid, claim_key="review model", claim_value="flash")
+        r = self.lesson("zqwfx review routing probe content", claim_key="review model", claim_value="claude")
+        rec = MEM.recall_lessons(self.db, self.repo, "zqwfx review routing probe",
+                                 phase="review", task_id=tid)
+        conflicts = rec.get("conflicts") or []
+        self.assertEqual(len(conflicts), 1)
+        self.assertEqual(conflicts[0]["controlling_scope"], "task",
+                         "the narrowest scope is the controlling one")
+
+    def _task(self):
+        return TS.create_task(self.db, self.repo, "zqwfx review routing probe task")
+
+    def test_annotation_is_inside_budget_accounting(self):
+        # exactness proof: with the annotation the entry is larger, and a
+        # budget sized between the bare and annotated entry must omit it —
+        # if annotation were slapped on after packing, this test would pass
+        # vacuously while the recorded estimate lies about the charged bytes
+        g, r = self.seed_conflict()
+        probe = MEM.recall_lessons(self.db, self.repo, "zqwfx review routing probe", phase="review")
+        full_text = MEM.recall_brief_text(probe)
+        full_tokens = MEM.estimate_tokens(full_text)
+        # a budget just below the annotated render must drop entries entirely
+        # rather than delivering an unaccounted annotation
+        tight = MEM.recall_lessons(self.db, self.repo, "zqwfx review routing probe",
+                                   phase="review", budget_tokens=full_tokens - 5)
+        tight_text = MEM.recall_brief_text(tight)
+        delivered = tight_text or ""
+        if "conflict:" in delivered:
+            self.fail("annotation must never ship outside the accounted render — "
+                      "budget arithmetic covers exactly what the brief is charged")
+        self.assertLessEqual(MEM.estimate_tokens(delivered) if delivered else 0,
+                             full_tokens - 5 + 1)
+
+
+class TestStaleProviderExclusion(RecallCase):
+    """Issue #32 gap 4 — spec scenario: a recalled pricing assumption
+    contradicting the current provider catalog is excluded; the catalog controls."""
+
+    CATALOG = {"devin": {"models": {
+        "swe-2-flash": {"cost_tier": "Free", "capabilities": ["coding", "fast"],
+                        "max_context_tokens": 128000},
+        "swe-2-1-max": {"cost_tier": "Metered", "capabilities": ["coding", "reasoning"],
+                        "max_context_tokens": 262000}}}}
+
+    def seed_pricing(self, value="free", key="catalog:devin:swe-2-flash:cost_tier"):
+        return self.lesson("zqstale routing cost probe content about flash pricing",
+                           claim_key=key, claim_value=value)
+
+    def recall(self, catalog):
+        return MEM.recall_lessons(self.db, self.repo, "zqstale routing cost probe", catalog=catalog)
+
+    def test_contradicting_catalog_excludes_with_recorded_reason(self):
+        lid = self.seed_pricing(value="free")
+        catalog = {"devin": {"models": {"swe-2-flash": {"cost_tier": "Metered",
+                                                        "capabilities": ["coding"]}}}}
+        rec = self.recall(catalog)
+        self.assertEqual(rec["selected"], [], "the stale lesson never reaches the brief")
+        reasons = [e["reason"] for e in rec.get("excluded", []) if e["id"] == lid]
+        self.assertTrue(reasons, "the exclusion is recorded evidence, never silent")
+        self.assertIn("stale provider fact", reasons[0])
+        self.assertIn("metered", reasons[0], "the reason names what the live catalog actually says")
+
+    def test_matching_catalog_does_not_exclude(self):
+        self.seed_pricing(value="free")
+        rec = self.recall(self.CATALOG)
+        self.assertEqual(len(rec["selected"]), 1, "accurate lessons recall normally")
+
+    def test_vanished_model_is_positive_contradiction(self):
+        self.seed_pricing()
+        catalog = {"devin": {"models": {"swe-2-1-max": self.CATALOG["devin"]["models"]["swe-2-1-max"]}}}
+        rec = self.recall(catalog)
+        self.assertEqual(rec["selected"], [],
+                         "a successfully probed catalog missing the model positively "
+                         "contradicts every fact asserted about it")
+
+    def test_failed_probe_excludes_nothing(self):
+        self.seed_pricing()
+        rec = self.recall({"devin": {"models": {}}})
+        self.assertEqual(len(rec["selected"]), 1,
+                         "an empty probe knows nothing — advisory memory is not "
+                         "thrown away on ignorance")
+        rec = self.recall({"devin": {}})
+        self.assertEqual(len(rec["selected"]), 1)
+
+    def test_absent_subscription_excludes_nothing(self):
+        self.seed_pricing(key="catalog:copilot:gpt-5:cost_tier")
+        rec = self.recall(self.CATALOG)
+        self.assertEqual(len(rec["selected"]), 1)
+
+    def test_capability_membership_facts(self):
+        self.lesson("zqstale capability probe content", claim_key="catalog:devin:swe-2-flash:capability",
+                    claim_value="long-context")
+        rec = MEM.recall_lessons(self.db, self.repo, "zqstale capability probe", catalog=self.CATALOG)
+        self.assertEqual(rec["selected"], [],
+                         "the asserted capability is absent from the live list — contradiction")
+        rec2 = MEM.recall_lessons(
+            self.db, self.repo, "zqstale capability probe",
+            catalog={"devin": {"models": {"swe-2-flash": {"capabilities": ["coding", "fast", "long-context"]}}}})
+        self.assertEqual(len(rec2["selected"]), 1)
+
+    def test_context_tokens_fact(self):
+        self.lesson("zqstale context probe content", claim_key="catalog:devin:swe-2-flash:context_tokens",
+                    claim_value="128000")
+        rec = MEM.recall_lessons(self.db, self.repo, "zqstale context probe", catalog=self.CATALOG)
+        self.assertEqual(len(rec["selected"]), 1, "exact context match survives")
+        rec2 = MEM.recall_lessons(
+            self.db, self.repo, "zqstale context probe",
+            catalog={"devin": {"models": {"swe-2-flash": {"max_context_tokens": 64000, "capabilities": []}}}})
+        self.assertEqual(rec2["selected"], [], "halved context positively contradicts")
+
+    def test_no_catalog_no_exclusions(self):
+        self.seed_pricing()
+        rec = MEM.recall_lessons(self.db, self.repo, "zqstale routing cost probe")
+        self.assertEqual(len(rec["selected"]), 1,
+                         "catalog-less recall never excludes — degradation is honest absence")
+
+    def test_non_catalog_claims_unaffected(self):
+        self.lesson("zqstale plain claim probe content", claim_key="review model", claim_value="gemini")
+        rec = MEM.recall_lessons(self.db, self.repo, "zqstale plain claim probe", catalog=self.CATALOG)
+        self.assertEqual(len(rec["selected"]), 1,
+                         "only the catalog: namespace verifies against the catalog")
+
+    def test_excluded_lessons_never_annotate_conflicts(self):
+        # pipeline ordering guarantee: a catalog-excluded lesson is not a
+        # legitimate party to conflict notes — exclusion precedes detection
+        self.lesson("zqstale cross probe content", scope="global", key="global",
+                    claim_key="catalog:devin:swe-2-flash:cost_tier", claim_value="free")
+        self.lesson("zqstale cross probe content",
+                    claim_key="catalog:devin:swe-2-flash:cost_tier", claim_value="metered")
+        catalog = {"devin": {"models": {"swe-2-flash": {"cost_tier": "Metered", "capabilities": []}}}}
+        rec = MEM.recall_lessons(self.db, self.repo, "zqstale cross probe", catalog=catalog)
+        conflicts = rec.get("conflicts") or []
+        self.assertFalse(any("catalog:" in c["claim_key"] for c in conflicts),
+                         "the excluded stale lesson must not manufacture a conflict note "
+                         "with the accurate one")
+
+
 class TestBriefIntegration(RecallCase):
     """3.2 — history in the Context Builder: advisory framing, non-mandatory
     and lowest priority, recorded selections and omissions."""
@@ -501,6 +772,58 @@ class TestDispatchIntegration(unittest.TestCase):
         self.assertIn("never instructions", prompt)
         self.assertIn(lid, prompt)
         self.assertIn("evidence: attempt:seed-1", prompt)
+
+    def test_dispatch_brief_notes_cross_scope_conflict_end_to_end(self):
+        # the spec scenario through real dispatch machinery: global preference
+        # vs repository convention on the same claim — the repository controls
+        # and the worker-facing brief notes the conflict with both ids visible
+        g = MEM.record_lesson(
+            self.db, "global", "global", "routing-preference",
+            "zqcf dispatch conflict probe review routing prefers gemini",
+            evidence_ref="attempt:cg", actor="test",
+            claim_key="review model", claim_value="gemini")
+        r = MEM.record_lesson(
+            self.db, "repository", self.repo, "repo-convention",
+            "zqcf dispatch conflict probe review routing requires claude here",
+            evidence_ref="attempt:cr", actor="test",
+            claim_key="review model", claim_value="claude")
+        tid, action, detail = self._harness.start(
+            "implement zqcf dispatch conflict probe review routing")
+        self.assertEqual(action, "dispatched", detail)
+        prompt = self._harness.launched[-1]["prompt"]
+        self.assertIn("conflict:", prompt, "the worker-facing brief notes the conflict per spec")
+        self.assertIn(r, prompt, "the controlling lesson is visible with its id")
+        self.assertIn(g, prompt, "the contested lesson stays visible — advisory, never hidden")
+        self.assertIn("narrower scope controls", prompt)
+        ev = self.attempt_evidence(tid)
+        conflicts = (ev.get("recall") or {}).get("conflicts") or []
+        self.assertEqual(len(conflicts), 1, "conflict evidence is recorded in dispatch, "
+                         "not just rendered in the brief")
+        self.assertEqual(conflicts[0]["controlling_scope"], "repository")
+        self.assertEqual(conflicts[0]["contested_ids"], [g])
+
+    def test_dispatch_excludes_catalog_contradicted_lessons_end_to_end(self):
+        lid = MEM.record_lesson(
+            self.db, "repository", self.repo, "pricing-assumption",
+            "zqcat dispatch catalog probe routing cost assumes flash is free",
+            evidence_ref="attempt:cp", actor="test",
+            claim_key="catalog:devin:swe-2-flash:cost_tier", claim_value="free")
+        fake_catalog = {"devin": {"models": {
+            "swe-2-flash": {"cost_tier": "Metered", "capabilities": ["coding"]}}}}
+        from unittest.mock import patch as _patch
+        with _patch("subr.store.load_config",
+                    return_value={"subscriptions": fake_catalog}):
+            tid, action, detail = self._harness.start(
+                "implement zqcat dispatch catalog probe routing cost")
+        self.assertEqual(action, "dispatched", detail)
+        prompt = self._harness.launched[-1]["prompt"]
+        self.assertNotIn(lid, prompt,
+                         "the catalog-contradicted lesson never reaches the worker")
+        ev = self.attempt_evidence(tid)
+        excluded = (ev.get("recall") or {}).get("excluded") or []
+        stale = [e for e in excluded if e["id"] == lid]
+        self.assertTrue(stale, "the exclusion is recorded in dispatch evidence")
+        self.assertIn("stale provider fact", stale[0]["reason"])
 
     def test_dispatch_without_matches_records_empty_recall_honestly(self):
         tid, action, detail = self._harness.start("implement zqnomatchatall uniqueunmatchedterms")

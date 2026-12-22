@@ -82,7 +82,10 @@ retries or degrades execution silently — degradation is recorded evidence.
 subr memory identity            # how this checkout resolves repo identity
 subr memory record repository <scope-key> fix "verified lesson text" --evidence attempt:<id>
                                 # record a lesson — evidence-backed means verified at
-                                # recording; everything is secret-scanned first
+                                # recording; everything is secret-scanned first.
+                                # --claim-key K --claim-value V attach a machine-checkable
+                                # claim (both-or-neither, normalized): enables conflict
+                                # detection and catalog verification
 subr memory recall "query text" [--phase implement] [--json]
                                 # read-only probe of bounded recall
 subr memory consolidate <task-id>           # archive a terminal task (idempotent)
@@ -93,8 +96,10 @@ subr memory withdraw <lesson-id> --note "<rationale>"
 subr memory retention <scope> <artifact-type> <days|never>
 subr memory sweep               # clean up expired transient artifacts
 subr memory rebuild-index       # repair the derived FTS5 index from canonical rows
-subr memory associate-workspace <workspace> --note "<rationale>"
-subr memory associate-clone <path>          # bind a separate clone to this repo identity
+subr memory associate-workspace <workspace> --note "<rationale>"   # --note required
+subr memory associate-clone <path> --note "<rationale>"
+                                # bind a separate clone to this repo identity — --note
+                                # required: durable identity binding is audit-trailed
 subr memory exclude-secret <pattern-class> <content-file> --note "<rationale>"
                                 # per-case false-positive exclusion — the note is
                                 # required: the review decision is the record
@@ -114,6 +119,36 @@ Workspace/global promotion is never automatic — consolidation promotes
 verified task-scoped lessons to repository scope only; anything wider is a
 manual `memory propose` followed by an explicit `memory decide`, and every
 decision is recorded with timestamp and rationale.
+
+### Claims, conflicts and stale facts
+
+Lessons may carry a machine-checkable claim (`--claim-key`/`--claim-value`,
+normalized case-insensitively). Two mechanisms consume claims, both
+deliberately mechanical — a deterministic coordinator cannot detect
+free-text contradiction, and a heuristic pretending otherwise would be
+theater:
+
+- **Cross-scope conflicts**: two recalled lessons asserting the same claim
+  key with different values at different scopes conflict. The narrower scope
+  controls within its boundary, both lessons stay visible as advisory data,
+  and the brief annotates the contested entries naming the controlling
+  lesson — memory never authorizes anything, the note informs the worker.
+- **Stale provider facts**: claims in the `catalog:<subscription>:<model>:<fact>`
+  namespace (facts: `cost_tier`, `context_tokens`, `capability`) verify
+  against the current catalog in config/subscriptions.json at recall time.
+  Positive contradiction — a mismatched fact, or a model missing from a
+  successfully probed subscription — excludes the lesson with the exclusion
+  recorded. A failed probe or absent subscription knows nothing and excludes
+  nothing: advisory memory is never thrown away on ignorance.
+
+### Disabling recall
+
+`orchestration.recall_enabled: false` in config is the rollback knob the
+memory design promised: retrieval never runs, briefs carry no history, and
+attempt evidence records `source: disabled` honestly. Retention and
+consolidation are unaffected — re-enabling picks memory up where it was.
+The value must be a real boolean; anything but literal `true` disables,
+and policy validation names malformed values.
 
 ### Retention
 
@@ -180,16 +215,13 @@ chain with the degradation recorded — execution never notices.
 
 ## Current limitations (v1)
 
-- The memory spec's scope-conflict scenario is only partially implemented:
-  recall ranking prefers narrower scopes on relevance ties, but conflicting
-  cross-scope lessons are not detected and the brief does not note conflicts.
-  The stale-provider scenario is likewise unimplemented: lesson verification
-  never compares recalled content against the live subscription catalog, so a
-  lesson contradicting current provider behavior is not excluded on those
-  grounds. Separately, associate-workspace and associate-clone accept an
-  omitted --note (recording a NULL rationale) despite the canonical spec's
-  SHALL that every memory-management action carry rationale. All three gaps
-  are tracked in issue #32.
+- Memory contradiction detection is mechanical over structured claims by
+  design: lessons without claim metadata cannot conflict or be catalog-verified.
+  Free-text contradiction is undetectable in a deterministic coordinator —
+  the honest boundary, documented in the canonical spec. Catalog verification
+  covers the operator-maintained catalog of record in config/subscriptions.json;
+  live-only probed catalogs (devin free models) are never persisted and
+  therefore do not participate.
 - Cross-worktree resume does not yet verify replication of uncommitted changes;
   resume in the same checkout.
 - Read-only enforcement currently depends on macOS `/usr/bin/sandbox-exec`;

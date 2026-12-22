@@ -812,10 +812,19 @@ def dispatch(db, task, checkout, inventory, pol, launcher, root=None, now=None,
                        "token_estimate": 0}
     try:
         if recall_meta is None:
+            # the stale-provider exclusion needs the current provider catalog —
+            # the operator-maintained catalog of record in config/subscriptions.
+            # a read failure degrades to no-exclusion rather than blocking
+            # recall, and never invents contradiction evidence it does not have
+            try:
+                from subr import store  # local import per this module's circular-guard pattern
+                catalog = store.load_config().get("subscriptions")
+            except Exception:
+                catalog = None
             recall = memmod.recall_lessons(
                 db, task["repo_id"], task["request"], phase=role, task_id=task_id,
                 budget_tokens=pol["history_budget_tokens"],
-                hindsight=hsmod.adapter_from_policy(pol))
+                hindsight=hsmod.adapter_from_policy(pol), catalog=catalog)
             history_text = memmod.recall_brief_text(recall)
             if history_text:
                 evidence = dict(evidence)
@@ -835,6 +844,11 @@ def dispatch(db, task, checkout, inventory, pol, launcher, root=None, now=None,
                 # preserves the evidence store
                 recall_meta["excluded"] = recall["excluded"][:20]
                 recall_meta["excluded_count"] = len(recall["excluded"])
+            if recall.get("conflicts"):
+                # cross-scope conflicts are dispatch evidence exactly like
+                # exclusions: the brief notes them inline, and the record shows
+                # which scope controlled without text-scraping the brief
+                recall_meta["conflicts"] = recall["conflicts"]
             if recall.get("detail"):
                 recall_meta["detail"] = recall["detail"]
             if recall.get("degraded"):

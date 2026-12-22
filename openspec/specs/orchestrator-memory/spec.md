@@ -16,13 +16,15 @@ workspace and global scopes. Workspace scope is shared only across explicitly
 associated repositories. Global scope holds user preferences and approved
 general lessons. Retrieval SHALL default to the narrowest applicable scopes.
 When scopes conflict, the narrower scope controls within its boundary.
+Conflict detection is mechanical over optional structured claims;
+free-text contradiction is undetectable by design.
 
 #### Scenario: Workspace isolation
 - **WHEN** two repositories belong to different workspaces and neither has an explicit association
 - **THEN** neither workspace knowledge nor repository lessons cross the boundary through local search or Hindsight
 
 #### Scenario: Scope conflict
-- **WHEN** a global routing preference contradicts an active repository convention
+- **WHEN** a global routing preference and an active repository convention record the same normalized claim key with differing claim values
 - **THEN** the repository convention controls work in that repository and the brief notes the conflict
 
 ### Requirement: Repository isolation
@@ -63,8 +65,8 @@ unverifiable lessons SHALL be excluded even if an index returns them.
 - **THEN** the attempt stays in task history and only the verified lesson becomes eligible for future recall
 
 #### Scenario: Stale provider behavior
-- **WHEN** a recalled pricing assumption contradicts the current provider catalog
-- **THEN** the live catalog controls routing and the conflicting lesson is excluded
+- **WHEN** a recalled pricing assumption carries a catalog claim the current provider catalog positively contradicts
+- **THEN** the live catalog controls routing and the conflicting lesson is excluded with the exclusion recorded
 
 ### Requirement: Fail-closed secret protection
 Before any retention or publication the coordinator SHALL scan content for

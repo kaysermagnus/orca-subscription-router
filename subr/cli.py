@@ -631,7 +631,8 @@ def cmd_memory(args):
         if args.memory_cmd == "record":
             lid = memmod.record_lesson(
                 db, args.scope, args.scope_key, args.kind, args.content,
-                evidence_ref=args.evidence_ref, actor=actor, rationale=rationale)
+                evidence_ref=args.evidence_ref, actor=actor, rationale=rationale,
+                claim_key=args.claim_key, claim_value=args.claim_value)
             row = db.execute("SELECT status FROM lessons WHERE id=?", (lid,)).fetchone()
             print(f"lesson {lid} recorded as {row['status']} in {args.scope} scope")
             if adapter is not None:
@@ -711,9 +712,13 @@ def cmd_memory(args):
             # register=False: a read-only probe never writes identity rows —
             # an unregistered checkout simply recalls global scope only
             repo_id = taskstore.resolve_repo(db, os.getcwd(), register=False)
+            try:
+                probe_catalog = store.load_config().get("subscriptions")
+            except Exception:
+                probe_catalog = None
             recall = memmod.recall_lessons(
                 db, repo_id, args.query, phase=args.phase, budget_tokens=args.budget,
-                hindsight=adapter)
+                hindsight=adapter, catalog=probe_catalog)
             if args.json:
                 print(json.dumps({k: v for k, v in recall.items() if k != "selected"}
                                  | {"selected": [{kk: vv for kk, vv in s.items() if kk != "text"}
@@ -1008,6 +1013,12 @@ def main(argv=None):
                          "lessons are verified (active) at recording; without it "
                          "the lesson stays a candidate")
     mp.add_argument("--note", help="rationale recorded with the action")
+    mp.add_argument("--claim-key",
+                    help="machine-checkable claim subject (normalized); with --claim-value "
+                         "enables cross-scope conflict detection and catalog verification")
+    mp.add_argument("--claim-value",
+                    help="the asserted fact for the claim subject (normalized, compared "
+                         "case-insensitively); both-or-neither with --claim-key")
     mp.add_argument("--actor")
     mp = memsub.add_parser("consolidate", help="consolidate a terminal task (idempotent)")
     mp.add_argument("task_id")

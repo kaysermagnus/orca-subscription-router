@@ -36,6 +36,18 @@ class MemoryError(RuntimeError):
     conflicting durable evidence. Memory failures never degrade silently."""
 
 
+def normalize_claim(text):
+    """Canonical form for machine-checkable claims: lowercase, stripped, internal
+    whitespace collapsed. Comparison is normalization-insensitive by design —
+    'Free' and 'free' are the same fact — so trivially different formatting of
+    the same assertion can never manufacture a false conflict or dodge a real
+    catalog contradiction. Documented trade-off: case-SENSITIVE subjects
+    (exact filesystem paths) are not claim material."""
+    if not isinstance(text, str):
+        return ""
+    return re.sub(r"\s+", " ", text.strip().lower())
+
+
 def _nonempty_str(value):
     return isinstance(value, str) and bool(value.strip())
 
@@ -372,7 +384,7 @@ def record_secret_exclusion(db, content, pattern_class, actor=None, rationale=No
 
 def record_lesson(db, scope, scope_key, kind, content, repo_id=None, task_id=None,
                   phase=None, revision=None, evidence_ref=None, actor=None,
-                  rationale=None, now=None):
+                  rationale=None, claim_key=None, claim_value=None, now=None):
     """Write a canonical lesson row: scope-validated, secret-scanned, content-hashed.
 
     The scan runs before anything persists — detection refuses the write entirely;
@@ -410,15 +422,26 @@ def record_lesson(db, scope, scope_key, kind, content, repo_id=None, task_id=Non
                 raise MemoryError(
                     f"repo_id {repo_id!r} contradicts the task's repository {task_row['repo_id']!r}")
             repo_id = task_row["repo_id"]
+    # structured claims are both-or-neither: a claim is an assertion, and a
+    # key without its value (or the inverse) is incoherent metadata nothing
+    # may act on — conflict detection and catalog verification only ever
+    # consume complete normalized pairs
+    nkey = normalize_claim(claim_key) if claim_key is not None else ""
+    nvalue = normalize_claim(claim_value) if claim_value is not None else ""
+    if bool(nkey) != bool(nvalue):
+        raise MemoryError("claims are both-or-neither: claim_key and claim_value "
+                          "must both be present and non-empty after normalization")
     check_secrets_or_raise(db, content)
     lid = new_lesson_id()
     with write_transaction(db):
         db.execute(
             """INSERT INTO lessons
                 (id, scope, scope_key, repo_id, task_id, phase, revision, kind, content,
+                 claim_key, claim_value,
                  evidence_ref, status, created_ts, content_hash, actor, rationale)
-                VALUES (?,?,?,?,?,?,?,?,?,?, ?, ?, ?, ?, ?)""",
+                VALUES (?,?,?,?,?,?,?,?,?,?, ?, ?, ?, ?, ?, ?, ?)""",
             (lid, scope, scope_key, repo_id, task_id, phase, revision, kind, content,
+             nkey or None, nvalue or None,
              evidence_ref,
              # evidence is the verification, uniformly: a lesson carrying its
              # evidence reference is born active whether the operator or the
@@ -983,8 +1006,124 @@ def _scope_filter_sql(applicable):
     return " OR ".join(disjuncts), params
 
 
+def catalog_fact(catalog, claim_key):
+    """Project a `catalog:` claim key against the synced provider catalog.
+
+    Key shape: catalog:<subscription>:<model>:<fact> where fact is one of
+    cost_tier, context_tokens, capability. The assertion lives in the lesson's
+    claim_value: equality for cost_tier/context_tokens, membership for
+    capability ('model X has capability Y' asserts the capability name).
+
+    Returns (status, actual): status is 'match', 'contradiction' or 'unknown'.
+    Only POSITIVE contradiction excludes — a subscription whose probe failed
+    or is absent entirely knows nothing, and memory is advisory: excluding on
+    absence-of-evidence would throw away lessons nobody contradicted. A model
+    missing from a successfully probed subscription IS positive evidence: the
+    provider no longer offers what the lesson assumes."""
+    parts = (claim_key or "").split(":")
+    if len(parts) != 4 or parts[0] != "catalog" or not all(parts[1:]):
+        return ("unknown", None)
+    _tag, sub, model, fact = parts
+    # claim keys are normalized lowercase while catalog keys are operator-written
+    # and probe-written strings with no case contract — the lookup normalizes
+    # its side too rather than pretending the case-correlation is guaranteed
+    lowered = {str(k).lower(): v for k, v in (catalog or {}).items()}
+    sub_cfg = lowered.get(sub)
+    if not isinstance(sub_cfg, dict):
+        return ("unknown", None)
+    models = sub_cfg.get("models")
+    if not models:
+        return ("unknown", None)  # probe failed or never ran — knows nothing
+    entry = {str(k).lower(): v for k, v in models.items()}.get(model)
+    if entry is None:
+        # the subscription probed fine and the model is not there — the lesson's
+        # premise is positively gone regardless of which fact it asserted
+        return ("contradiction", f"model {model} no longer exists in the {sub} catalog")
+    if not isinstance(entry, dict):
+        return ("unknown", None)
+    if fact == "cost_tier":
+        actual = normalize_claim(str(entry.get("cost_tier") or ""))
+    elif fact == "context_tokens":
+        raw = entry.get("max_context_tokens")
+        actual = normalize_claim(str(raw)) if raw else ""
+    elif fact == "capability":
+        # membership facts carry no single actual — the contradiction test is
+        # whether the asserted capability is absent from the live list
+        return ("unknown", None) if not entry.get("capabilities") else ("capability", entry["capabilities"])
+    else:
+        return ("unknown", None)
+    return ("fact", actual) if actual else ("unknown", None)
+
+
+def catalog_contradiction(catalog, claim_key, claim_value):
+    """The stale-provider test: positive contradiction evidence or None.
+
+    'capability' claims contradict when the asserted capability is absent from
+    the model's live capability list; equality facts contradict on mismatch."""
+    status, actual = catalog_fact(catalog, claim_key)
+    if status == "contradiction":
+        return actual  # model-absent positive evidence, already a detail string
+    if status == "capability":
+        if normalize_claim(claim_value) not in {normalize_claim(str(c)) for c in actual}:
+            model = claim_key.split(":")[2]
+            return (f"model {model} capabilities are now {sorted(actual)} — "
+                    f"the lesson asserts {claim_value!r}")
+        return None
+    if status == "fact" and actual != normalize_claim(claim_value):
+        fact = claim_key.split(":")[3]
+        return f"the live catalog says {fact} is {actual!r} — the lesson asserts {claim_value!r}"
+    return None
+
+
+def detect_scope_conflicts(rows):
+    """Cross-scope claim conflicts over verified recall candidates.
+
+    The mechanism is deliberately mechanical: two lessons conflict when they
+    carry the same normalized claim_key with differing normalized claim_values
+    at DIFFERENT scopes. Anything weaker — token overlap, negation cues,
+    free-text similarity — would be NLP pretending to run in a deterministic
+    coordinator, and a detector that mostly cannot detect is theater. Lessons
+    without complete claims simply do not participate; the spec scenario's
+    routing preferences and repository conventions are exactly the directive
+    class operators record claims on.
+
+    The narrower scope controls within its boundary, so the narrowest claimant
+    is the controlling lesson. Agreement (same value) is never a conflict, and
+    intra-scope disagreement is operator noise outside this contract — the
+    scope hierarchy says nothing about it."""
+    by_key = {}
+    for row in rows:
+        key = row["claim_key"] if "claim_key" in row.keys() else None
+        value = row["claim_value"] if "claim_value" in row.keys() else None
+        if not key or not value:
+            continue
+        by_key.setdefault(key, []).append(row)
+    conflicts = []
+    for key, claimants in sorted(by_key.items()):
+        scopes = {row["scope"] for row in claimants}
+        values = {row["claim_value"] for row in claimants}
+        if len(scopes) < 2 or len(values) < 2:
+            continue
+        ordered = sorted(claimants, key=lambda row: (scope_rank(row["scope"]), row["created_ts"], row["id"]))
+        controlling = ordered[0]
+        contested = [row for row in ordered[1:]
+                     if row["scope"] != controlling["scope"]
+                     and row["claim_value"] != controlling["claim_value"]]
+        if not contested:
+            continue
+        conflicts.append({
+            "claim_key": key,
+            "controlling_id": controlling["id"],
+            "controlling_scope": controlling["scope"],
+            "controlling_value": controlling["claim_value"],
+            "contested_ids": [row["id"] for row in contested],
+            "contested": contested,
+        })
+    return conflicts
+
+
 def recall_lessons(db, repo_id, query_text, phase=None, task_id=None,
-                   budget_tokens=RECALL_BUDGET_TOKENS, hindsight=None):
+                   budget_tokens=RECALL_BUDGET_TOKENS, hindsight=None, catalog=None):
     """Ranked, bounded recall over the applicable scopes.
 
     Returns a dict with selected entries, omissions, the retrieval source and
@@ -1152,6 +1291,50 @@ def recall_lessons(db, repo_id, query_text, phase=None, task_id=None,
         excluded.append({"id": row["id"], "reason": "beyond the bounded candidate "
                          "window — lower-ranked than verified peers"})
 
+    # stale-provider exclusion: a lesson whose machine-checkable catalog claim
+    # is positively contradicted by the live synced catalog never reaches the
+    # brief — the catalog controls, exactly as the spec scenario requires. only
+    # positive contradiction excludes: a failed probe or absent subscription
+    # knows nothing, and advisory memory is not thrown away on ignorance.
+    # exclusion precedes conflict detection because the excluded lesson is
+    # not a legitimate party to any conflict note either
+    if catalog is not None and ordered:
+        survivors = []
+        for row in ordered:
+            key = row["claim_key"] if "claim_key" in row.keys() else None
+            if key and key.startswith("catalog:"):
+                contradiction = catalog_contradiction(catalog, key, row["claim_value"] or "")
+                if contradiction is not None:
+                    excluded.append({"id": row["id"],
+                                     "reason": f"stale provider fact — {contradiction}; "
+                                               "the live catalog controls over recalled lessons"})
+                    continue
+            survivors.append(row)
+        ordered = survivors
+
+    # cross-scope conflict detection runs over the verified candidates BEFORE
+    # packing: the spec requires the brief to note conflicts, so annotation is
+    # part of the entry text itself — which means it is also part of what the
+    # budget accounting measures, exactly like every other rendered byte.
+    # detection never filters anyone out: both lessons stay visible advisory
+    # data, the annotation carries the control relationship, and memory still
+    # never authorizes anything — the worker verifies through evidence refs
+    conflicts = detect_scope_conflicts(ordered)
+    annotations = {}
+    for conflict in conflicts:
+        note = (f"(conflict: {conflict['controlling_scope']}-scope lesson "
+                f"{conflict['controlling_id']} asserts this claim as "
+                f"{conflict['controlling_value']!r} — the narrower scope controls "
+                "within its boundary)")
+        for row in conflict["contested"]:
+            annotations[row["id"]] = note
+    if conflicts:
+        result["conflicts"] = [
+            {"claim_key": c["claim_key"], "controlling_id": c["controlling_id"],
+             "controlling_scope": c["controlling_scope"],
+             "contested_ids": c["contested_ids"]}
+            for c in conflicts]
+
     # bounded packing: the highest-ranked lessons that fit are selected;
     # everything else is a recorded omission, never silent loss. accounting
     # includes the advisory header and paragraph joiners because they are part
@@ -1161,6 +1344,8 @@ def recall_lessons(db, repo_id, query_text, phase=None, task_id=None,
         entries = []
         for row in ordered:
             entry = _format_recall_entry(row)
+            if row["id"] in annotations:
+                entry = entry + "\n" + annotations[row["id"]]
             # exact arithmetic through the single render path: the question is
             # whether the section WITH this entry still fits — per-entry
             # rounding would accumulate phantom tokens and under-pack tight
