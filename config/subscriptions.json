@@ -312,11 +312,11 @@
       "critical": "max"
     },
     "hindsight": {
-      "enabled": false,
-      "_comment": "OPT-IN Hindsight memory mirror — disabled by default. Before enabling: run a local Hindsight service with LOCAL inference only (e.g. HINDSIGHT_API_LLM_PROVIDER=ollama), set llm_provider below to match, then verify with 'subr memory hindsight status'. Memory content never leaves local infrastructure: non-local base_url or providers are refused at runtime no matter what this flag says.",
+      "enabled": true,
+      "_comment": "OPT-IN Hindsight memory mirror. Runs against the docker container hindsight (ghcr.io/vectorize-io/hindsight, HINDSIGHT_API_LLM_PROVIDER=none — inference-free chunks mode, verified: extraction/reflect unnecessary for this integration, embeddings+reranker local in-image). llm_provider 'none' matches that service. Memory content never leaves local infrastructure: non-local base_url or providers are refused at runtime no matter what this flag says.",
       "base_url": "http://127.0.0.1:8888",
       "timeout_seconds": 5,
-      "llm_provider": "ollama",
+      "llm_provider": "none",
       "embeddings_provider": "local"
     }
   }

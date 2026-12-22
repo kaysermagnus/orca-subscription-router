@@ -6,6 +6,7 @@ rejection memory surviving id minting, fail-closed secret detection with
 per-case exclusion, immutable expiry stamps against later policy changes, and
 non-expiry of outcomes, decisions and evidence references.
 """
+import json
 import os
 import subprocess
 import sys
@@ -25,6 +26,14 @@ class ConsolidationCase(unittest.TestCase):
         self.tmp = tempfile.mkdtemp()
         self._old = os.environ.get("SUBR_HOME")
         os.environ["SUBR_HOME"] = self.tmp
+        self._old_cfg = os.environ.get("SUBR_CONFIG_PATH")
+        fixture = os.path.join(self.tmp, "test-config.json")
+        with open(fixture, "w") as fh:
+            json.dump({"subscriptions": {}}, fh)
+        # hermeticity boundary: no test ever consults the operator's real
+        # config — subprocess CLI tests inherit this env, in-process cli reads
+        # it at call time. hindsight absent means no adapter, no live service
+        os.environ["SUBR_CONFIG_PATH"] = fixture
         self.db = TS.connect()
         self.checkout = tempfile.mkdtemp()
         self.repo = TS.resolve_repo(self.db, self.checkout)
@@ -36,6 +45,10 @@ class ConsolidationCase(unittest.TestCase):
             os.environ.pop("SUBR_HOME", None)
         else:
             os.environ["SUBR_HOME"] = self._old
+        if self._old_cfg is None:
+            os.environ.pop("SUBR_CONFIG_PATH", None)
+        else:
+            os.environ["SUBR_CONFIG_PATH"] = self._old_cfg
 
     def make_task(self, complete=True):
         tid = TS.create_task(self.db, self.repo, "test task")
