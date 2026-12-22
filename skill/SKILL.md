@@ -69,6 +69,80 @@ critical→frontier A plans, SWE Max implements, frontier B reviews (different
 vendor family — same family through different providers does not count).
 Critical edits wait for `subr approve`.
 
+## Orchestrator memory
+
+The coordinator remembers verified lessons across tasks — advisory context
+for future briefs, never instructions and never authorization. The local
+SQLite row is canonical; the FTS5 index and any Hindsight copy are derived
+and rebuildable. Memory is invisible when it has nothing to say: empty or
+unavailable recall produces byte-identical worker briefs and never blocks,
+retries or degrades execution silently — degradation is recorded evidence.
+
+```sh
+subr memory identity            # how this checkout resolves repo identity
+subr memory record repository <scope-key> fix "verified lesson text" --evidence attempt:<id>
+                                # record a lesson — evidence-backed means verified at
+                                # recording; everything is secret-scanned first
+subr memory recall "query text" [--phase implement] [--json]
+                                # read-only probe of bounded recall
+subr memory consolidate <task-id>           # archive a terminal task (idempotent)
+subr memory propose <lesson-id> workspace|global --note "<rationale>"
+subr memory decide <promotion-id> --approve|--reject --note "<rationale>"
+subr memory withdraw <lesson-id> --note "<rationale>"
+                                # excludes the lesson in every scope it reached
+subr memory retention <scope> <artifact-type> <days|never>
+subr memory sweep               # clean up expired transient artifacts
+subr memory rebuild-index       # repair the derived FTS5 index from canonical rows
+subr memory associate-workspace <workspace> --note "<rationale>"
+subr memory associate-clone <path>          # bind a separate clone to this repo identity
+subr memory exclude-secret <pattern-class> <content-file> --note "<rationale>"
+                                # per-case false-positive exclusion — the note is
+                                # required: the review decision is the record
+```
+
+### Scopes and isolation
+
+`task < repository < workspace < global` — recall ranks narrower scopes
+first when relevance ties, since specificity is relevance. Repository identity follows the shared git common directory, so
+worktrees of one repository share tasks and lessons automatically; separate
+clones bind to the same identity only through `memory associate-clone`.
+Workspace scope is shared only across repositories explicitly bound with
+`memory associate-workspace` — cross-workspace isolation is structural:
+foreign, unscoped or withdrawn rows cannot recall even if an index returns
+them, because every candidate is re-verified against the canonical row.
+Workspace/global promotion is never automatic — consolidation promotes
+verified task-scoped lessons to repository scope only; anything wider is a
+manual `memory propose` followed by an explicit `memory decide`, and every
+decision is recorded with timestamp and rationale.
+
+### Retention
+
+Retention is configured per (scope, artifact-type) with `memory retention`;
+the wildcard fallback seeds transient artifacts at 30 days. `expires_at` is
+stamped immutably at archival time — tightening policy later never rewrites
+existing stamps, only future archives. Task outcomes, decisions, evidence
+references and promoted lessons never expire. Retention refusal is
+fail-closed: secret detection blocks retention entirely and reports — there
+is no silent redaction path, only explicit per-case exclusion after review.
+
+### Optional Hindsight mirror
+
+Disabled by default; the stdlib-only SQLite path is the complete acceptance
+path. When a local Hindsight service runs (local inference only, e.g.
+`HINDSIGHT_API_LLM_PROVIDER=ollama`), opt in through
+`orchestration.hindsight` in config: `enabled`, `base_url`,
+`llm_provider`, `embeddings_provider`, `timeout_seconds`. The boundary is
+enforced at runtime no matter what the flag says — non-local hosts,
+userinfo/query/fragment in the URL, or non-local declared providers refuse
+activation. `subr memory hindsight status` verifies boundary, attestation
+and reachability; `subr memory hindsight publish` reconciles the mirror.
+Publication is idempotent (same lesson ID) and runs after task completion,
+after `subr abandon` (which consolidates first), and after memory-mutating
+commands — never during planning or preview, which never retain or publish.
+Withdrawal cleanup covers every bank a copy reached. A healthy service
+augments recall (source `fts5+hindsight`); an outage degrades to the local
+chain with the degradation recorded — execution never notices.
+
 ## Capacity semantics operators see
 
 - `deferred` with "quarantined" means a quota group died of observed
@@ -106,6 +180,9 @@ Critical edits wait for `subr approve`.
 
 ## Current limitations (v1)
 
+- The memory spec's scope-conflict scenario is only partially implemented:
+  recall ranking prefers narrower scopes on relevance ties, but conflicting
+  cross-scope lessons are not detected and the brief does not note conflicts.
 - Cross-worktree resume does not yet verify replication of uncommitted changes;
   resume in the same checkout.
 - Read-only enforcement currently depends on macOS `/usr/bin/sandbox-exec`;
