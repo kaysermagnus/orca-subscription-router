@@ -627,13 +627,13 @@ def _scan_lesson_text(db, les):
     evidence-written — and scan patterns evolve, so the defense-in-depth
     re-scan at promotion/consolidation covers them uniformly."""
     check_secrets_or_raise(db, les["content"])
-    if "claim_key" in les.keys():
-        # each field independently: both-or-neither is enforced at the write
-        # path, but a scan that assumes it would miss direct-write corruption
-        if les["claim_key"]:
-            check_secrets_or_raise(db, les["claim_key"])
-        if les["claim_value"]:
-            check_secrets_or_raise(db, les["claim_value"])
+    # each field independently, key-presence included: both-or-neither is
+    # enforced at the write path, but a scan that assumes it would miss
+    # direct-write corruption or pre-migration row shapes
+    if "claim_key" in les.keys() and les["claim_key"]:
+        check_secrets_or_raise(db, les["claim_key"])
+    if "claim_value" in les.keys() and les["claim_value"]:
+        check_secrets_or_raise(db, les["claim_value"])
 
 
 def propose_promotion(db, lesson_id, to_scope, actor=None, rationale=None, now=None):

@@ -926,6 +926,11 @@ def dispatch(db, task, checkout, inventory, pol, launcher, root=None, now=None,
                 recall_meta["recall_omitted_ids"] = (recall_meta["recall_omitted_ids"]
                                                      + recall_meta["recall_selected_ids"])
                 recall_meta["token_estimate"] = 0
+                # conflict annotations live inside the dropped section too:
+                # evidence that claims them would describe a brief the worker
+                # never saw — exactly the phantom contract recall-level
+                # reconciliation enforces within the section
+                recall_meta.pop("conflicts", None)
     if "history" in brief["omissions"] and "history" in cost_evidence:
         # capacity honesty: a dropped section never reaches the worker, so the
         # admission charge must not include it. the recall evidence above is

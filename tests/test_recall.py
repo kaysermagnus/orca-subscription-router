@@ -1057,6 +1057,34 @@ class TestDispatchIntegration(unittest.TestCase):
         self.assertEqual(conflicts[0]["controlling_scope"], "repository")
         self.assertEqual(conflicts[0]["contested_ids"], [g])
 
+    def test_section_level_drop_leaves_no_phantom_conflict_evidence(self):
+        # the spec scenario squeezed: the SAME conflict fixture, but the brief
+        # budget cannot carry the history section at all — the evidence must
+        # not describe annotations the worker never saw. discrimination control
+        # is the sibling above: ample budget evidences the conflict normally
+        g = MEM.record_lesson(
+            self.db, "global", "global", "routing-preference",
+            "zqcs dispatch conflict squeeze probe review routing prefers gemini",
+            evidence_ref="attempt:cgs", actor="test",
+            claim_key="review model", claim_value="gemini")
+        r = MEM.record_lesson(
+            self.db, "repository", self.repo, "repo-convention",
+            "zqcs dispatch conflict squeeze probe review routing requires claude",
+            evidence_ref="attempt:crs", actor="test",
+            claim_key="review model", claim_value="claude")
+        self._harness.pol["brief_budget_tokens"] = 60  # mandatory sections barely fit
+        tid, action, detail = self._harness.start(
+            "implement zqcs dispatch conflict squeeze probe review routing")
+        self.assertEqual(action, "dispatched", detail)
+        ev = self.attempt_evidence(tid)
+        recall = ev.get("recall") or {}
+        self.assertFalse(recall.get("brief_section_included"),
+                         "fixture premise: the squeezed budget dropped the history section")
+        self.assertNotIn("conflicts", recall,
+                         "no phantom: dropped-section annotations are evidence of nothing")
+        self.assertEqual(recall.get("selected_ids"), [])
+        self.assertTrue(recall.get("brief_omitted"))
+
     def test_dispatch_excludes_catalog_contradicted_lessons_end_to_end(self):
         # real-shaped inventory, no mocking: the harness inventory carries
         # verified-free SWE workers exactly as production discovery does, and
