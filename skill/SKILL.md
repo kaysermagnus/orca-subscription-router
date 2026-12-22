@@ -128,11 +128,15 @@ deliberately mechanical — a deterministic coordinator cannot detect
 free-text contradiction, and a heuristic pretending otherwise would be
 theater:
 
-- **Cross-scope conflicts**: two recalled lessons asserting the same claim
-  key with different values at different scopes conflict. The narrower scope
+- **Cross-scope conflicts**: two active lessons asserting the same claim
+  key with different values at different scopes conflict. Detection reaches
+  beyond what the query recalled — an active narrower convention joins as a
+  controlling party even when retrieval never surfaced it. The narrower scope
   controls within its boundary, both lessons stay visible as advisory data,
   and the brief annotates the contested entries naming the controlling
   lesson — memory never authorizes anything, the note informs the worker.
+  Evidence names only what the brief notes: a contested entry dropped by the
+  history budget leaves no phantom conflict metadata.
 - **Stale provider facts**: claims in the `catalog:<subscription>:<model>:<fact>`
   namespace (facts: `cost_tier`, `context_tokens`, `capability`) verify at
   recall time against the live routing inventory — the probed, refreshed

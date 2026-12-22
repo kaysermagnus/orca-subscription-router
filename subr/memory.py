@@ -627,9 +627,13 @@ def _scan_lesson_text(db, les):
     evidence-written — and scan patterns evolve, so the defense-in-depth
     re-scan at promotion/consolidation covers them uniformly."""
     check_secrets_or_raise(db, les["content"])
-    if "claim_key" in les.keys() and les["claim_key"]:
-        check_secrets_or_raise(db, les["claim_key"])
-        check_secrets_or_raise(db, les["claim_value"] or "")
+    if "claim_key" in les.keys():
+        # each field independently: both-or-neither is enforced at the write
+        # path, but a scan that assumes it would miss direct-write corruption
+        if les["claim_key"]:
+            check_secrets_or_raise(db, les["claim_key"])
+        if les["claim_value"]:
+            check_secrets_or_raise(db, les["claim_value"])
 
 
 def propose_promotion(db, lesson_id, to_scope, actor=None, rationale=None, now=None):
@@ -1126,7 +1130,12 @@ def catalog_fact(catalog, claim_key):
         return ("unknown", None)
     if fact == "cost_tier":
         raw = entry.get("cost_tier")
-        actual = normalize_claim(str(raw)) if raw is not None else ""
+        if isinstance(raw, bool) or raw is not None and not isinstance(raw, str):
+            # cost tiers are vocabulary tokens; a boolean or numeric catalog
+            # entry is malformed data, and str(True) becoming the 'fact' true
+            # would contradict real lessons over garbage
+            return ("unknown", None)
+        actual = normalize_claim(raw) if raw else ""
         # single-token equality fact: 'free'/'metered' are tokens, sentences are not
         if not actual or " " in actual:
             return ("unknown", None)
@@ -1139,14 +1148,14 @@ def catalog_fact(catalog, claim_key):
             return ("fact", str(int(raw)))
         except (TypeError, ValueError):
             return ("unknown", None)
-    if fact == "capability":
-        caps = entry.get("capabilities")
-        # membership facts carry no single actual — the contradiction test is
-        # whether the asserted capability token is absent from the live list
-        if not isinstance(caps, (list, tuple, set)) or not caps:
-            return ("unknown", None)
-        return ("capability", [str(c) for c in caps])
-    return ("unknown", None)
+    # fact == "capability" — the whitelist above guarantees one of the three
+    # branches is taken, and each returns unconditionally
+    caps = entry.get("capabilities")
+    # membership facts carry no single actual — the contradiction test is
+    # whether the asserted capability token is absent from the live list
+    if not isinstance(caps, (list, tuple, set)) or not caps:
+        return ("unknown", None)
+    return ("capability", [str(c) for c in caps])
 
 
 def catalog_contradiction(catalog, claim_key, claim_value):
@@ -1495,20 +1504,33 @@ def recall_lessons(db, repo_id, query_text, phase=None, task_id=None,
     # data, the annotation carries the control relationship, and memory still
     # never authorizes anything — the worker verifies through evidence refs
     conflicts = detect_scope_conflicts(detection_rows)
+    # only RECALLED contested rows are annotatable: the note rides inside the
+    # contested entry's brief text, and a lesson that never shipped cannot
+    # carry it. unrecalled contested parties are neither controlling (the
+    # controlling party is always the narrowest) nor annotatable, so they
+    # inform nothing — keeping them in the output would manufacture phantom
+    # conflicts metadata no brief note ever backs. conflicts with zero
+    # recalled contested rows are dropped from evidence for the same reason
+    recalled_ids = {row["id"] for row in ordered}
     annotations = {}
+    backed_conflicts = []
     for conflict in conflicts:
+        shippable = [row for row in conflict["contested"] if row["id"] in recalled_ids]
+        if not shippable:
+            continue
         note = (f"(conflict: {conflict['controlling_scope']}-scope lesson "
                 f"{conflict['controlling_id']} asserts this claim as "
                 f"{conflict['controlling_value']!r} — the narrower scope controls "
                 "within its boundary)")
-        for row in conflict["contested"]:
+        for row in shippable:
             annotations[row["id"]] = note
-    if conflicts:
-        result["conflicts"] = [
-            {"claim_key": c["claim_key"], "controlling_id": c["controlling_id"],
-             "controlling_scope": c["controlling_scope"],
-             "contested_ids": c["contested_ids"]}
-            for c in conflicts]
+        backed_conflicts.append({
+            "claim_key": conflict["claim_key"],
+            "controlling_id": conflict["controlling_id"],
+            "controlling_scope": conflict["controlling_scope"],
+            "contested_ids": [row["id"] for row in shippable]})
+    if backed_conflicts:
+        result["conflicts"] = backed_conflicts
 
     # bounded packing: the highest-ranked lessons that fit are selected;
     # everything else is a recorded omission, never silent loss. accounting
@@ -1542,6 +1564,22 @@ def recall_lessons(db, repo_id, query_text, phase=None, task_id=None,
         # the recorded estimate is exact: the estimate of the exact rendered
         # section text the brief will be charged for, header and joiners included
         result["token_estimate"] = estimate_tokens(rendered) if rendered else 0
+    if result.get("conflicts"):
+        # the evidence names what the brief notes, nothing more: budget-dropped
+        # contested entries carry no annotation, so they leave the evidence —
+        # and a conflict left with no shipped contested entry never happened
+        # as far as the worker is concerned. the recall_meta reconciliation in
+        # dispatch makes the same honesty contract for the section itself
+        shipped = {s["id"] for s in result["selected"]}
+        reconciled = []
+        for conflict in result["conflicts"]:
+            contested = [cid for cid in conflict["contested_ids"] if cid in shipped]
+            if contested:
+                reconciled.append(conflict | {"contested_ids": contested})
+        if reconciled:
+            result["conflicts"] = reconciled
+        else:
+            del result["conflicts"]
     result["source"] = source
     if excluded:
         result["excluded"] = excluded

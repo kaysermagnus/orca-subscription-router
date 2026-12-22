@@ -807,7 +807,7 @@ class TestCatalogRoundTwoRegressions(RecallCase):
         g = self.lesson("zqdp cat probe pricing notes routing cost",
                         scope="global", key="global",
                         claim_key=key, claim_value="free")
-        r = self.lesson("no lexical overlap with the probe query at all",
+        r = self.lesson("zzzz qqqq xxxx utterly disjoint vocabulary here",
                         claim_key=key, claim_value="metered")
         inv_catalog = MEM.catalog_from_inventory(
             [{"sub": "devin", "model": "swe-2-1-medium", "verified_free": True,
@@ -816,6 +816,9 @@ class TestCatalogRoundTwoRegressions(RecallCase):
                                  catalog=inv_catalog)
         self.assertIn(g, [s["id"] for s in rec["selected"]],
                       "fixture premise: the accurate global lesson recalls and survives")
+        self.assertNotIn(r, [s["id"] for s in rec["selected"]],
+                         "anti-vacuity premise: the narrower party is NOT FTS-recalled — "
+                         "otherwise this test exercises nothing about detection parties")
         for conflict in rec.get("conflicts") or []:
             self.assertNotEqual(conflict["controlling_id"], r,
                                 "a catalog-contradicted party never controls")
@@ -831,9 +834,12 @@ class TestCatalogRoundTwoRegressions(RecallCase):
         g = self.lesson("zqdp2 cat probe pricing notes routing cost",
                         scope="global", key="global",
                         claim_key=key, claim_value="free")
-        r = self.lesson("no lexical overlap with the probe query at all",
+        r = self.lesson("zzzz qqqq xxxx utterly disjoint vocabulary here",
                         claim_key=key, claim_value="metered")
         rec = MEM.recall_lessons(self.db, self.repo, "zqdp2 cat probe pricing")
+        self.assertNotIn(r, [s["id"] for s in rec["selected"]],
+                         "anti-vacuity premise: narrower party stays unrecalled — "
+                         "the conflict can only come from the detection-parties lookup")
         conflicts = rec.get("conflicts") or []
         self.assertTrue(conflicts, "control premise: without catalog filtering the "
                                    "same shape IS a conflict — the sibling discriminates")
@@ -852,6 +858,68 @@ class TestCatalogRoundTwoRegressions(RecallCase):
         with self.assertRaises(MEM.MemoryError):
             self.lesson("benign probe content zqws2",
                         claim_key="real key", claim_value="  ")
+
+
+class TestRoundThreeRegressions(RecallCase):
+    """Round-3 verification targets: phantom-free conflict output, promotion
+    re-scan coverage of claim fields, broader-party exclusion."""
+
+    def test_unrecalled_contested_party_produces_no_phantom_conflict(self):
+        # the phantom shape needs three scopes: the recalled global lesson and
+        # the unrecalled controlling task lesson AGREE (alpha), while the
+        # unrecalled repository party dissents (beta). the dissenter is the
+        # only contested party and it never ships — so the worker faces no
+        # visible conflict and the evidence must not manufacture one. pre-fix,
+        # contested_ids named the unrecalled dissenter with no note anywhere
+        tid = TS.create_task(self.db, self.repo, "zqphm sqlite migration probe task")
+        g = self.lesson("zqphm sqlite migration probe prefers alpha",
+                        scope="global", key="global", claim_key="phm model", claim_value="alpha")
+        t = self.lesson("zzzz qqqq xxxx disjoint task vocabulary",
+                        scope="task", key=tid, claim_key="phm model", claim_value="alpha")
+        r = self.lesson("zzzz qqqq xxxx disjoint repo vocabulary",
+                        claim_key="phm model", claim_value="beta")
+        rec = MEM.recall_lessons(self.db, self.repo, "zqphm sqlite migration probe", task_id=tid)
+        self.assertIn(g, [s["id"] for s in rec["selected"]], "fixture premise: global recalls")
+        self.assertNotIn(t, [s["id"] for s in rec["selected"]], "fixture premise: parties unrecalled")
+        self.assertNotIn(r, [s["id"] for s in rec["selected"]])
+        self.assertFalse(rec.get("conflicts"),
+                         "no phantom: the only contested party cannot carry the note "
+                         "and the shipped lesson agrees with the controlling scope — "
+                         "the worker faces no conflict, so none is evidenced")
+        text = MEM.recall_brief_text(rec) or ""
+        self.assertNotIn("conflict:", text)
+
+    def test_recalled_contested_party_still_annotates_after_reconciliation(self):
+        # the positive control: both parties recalled, conflict backed and annotated
+        g = self.lesson("zqphc probe routing prefers gemini globally",
+                        scope="global", key="global", claim_key="phc model", claim_value="gemini")
+        r = self.lesson("zqphc probe routing requires claude here",
+                        claim_key="phc model", claim_value="claude")
+        rec = MEM.recall_lessons(self.db, self.repo, "zqphc probe routing")
+        self.assertIn(g, [s["id"] for s in rec["selected"]], "fixture premise: both parties recall")
+        self.assertIn(r, [s["id"] for s in rec["selected"]])
+        self.assertTrue(rec.get("conflicts"), "backed conflicts survive reconciliation")
+        self.assertEqual(rec["conflicts"][0]["contested_ids"], [g])
+        self.assertEqual(rec["conflicts"][0]["controlling_id"], r)
+        text = MEM.recall_brief_text(rec) or ""
+        self.assertIn("conflict:", text, "the backed conflict is annotated in the brief")
+
+    def test_promotion_rescan_covers_claim_fields(self):
+        # a claim bearing a secret-shaped value must fail closed at the
+        # promotion re-scan exactly as content does — defense in depth for
+        # evolving patterns, covering the stored claim text uniformly
+        les = self.lesson("zqscan probe content benign",
+                          claim_key="innocent key", claim_value="innocent value")
+        MEM.associate_workspace(self.db, self.repo, "personal", actor="test",
+                                rationale="fixture workspace membership")
+        # simulate pattern evolution: direct-write a now-secret-shaped claim value
+        self.db.execute("UPDATE lessons SET claim_value=? WHERE id=?",
+                        ("ghp_" + "b2" * 30, les))
+        self.db.commit()
+        from subr.memory import decide_promotion, propose_promotion, SecretDetectionError
+        pro = propose_promotion(self.db, les, "workspace", actor="t", rationale="r")
+        with self.assertRaises(SecretDetectionError):
+            decide_promotion(self.db, pro["promotion_id"], approve=True, actor="t", rationale="r")
 
 
 class TestBriefIntegration(RecallCase):
