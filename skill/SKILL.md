@@ -186,7 +186,10 @@ chain with the degradation recorded — execution never notices.
   The stale-provider scenario is likewise unimplemented: lesson verification
   never compares recalled content against the live subscription catalog, so a
   lesson contradicting current provider behavior is not excluded on those
-  grounds. Both gaps are tracked in issue #32.
+  grounds. Separately, associate-workspace and associate-clone accept an
+  omitted --note (recording a NULL rationale) despite the canonical spec's
+  SHALL that every memory-management action carry rationale. All three gaps
+  are tracked in issue #32.
 - Cross-worktree resume does not yet verify replication of uncommitted changes;
   resume in the same checkout.
 - Read-only enforcement currently depends on macOS `/usr/bin/sandbox-exec`;
