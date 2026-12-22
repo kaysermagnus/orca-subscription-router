@@ -720,8 +720,14 @@ def cmd_memory(args):
                 probe_inv, _probe_pol, _probe_problems, _probe_meta = invmod.assemble(
                     store.load_config(), installed_only=True)
                 probe_catalog = memmod.catalog_from_inventory(probe_inv)
-            except Exception:
+            except Exception as exc:
+                # loud degradation: the probe is diagnostics — a silent skip
+                # would let the operator believe lessons were verified against
+                # the live catalog when nothing was verified at all
                 probe_catalog = None
+                print(f"warning: live catalog assembly failed ({exc}) — recall "
+                      "verification skipped; no stale-provider exclusions apply",
+                      file=sys.stderr)
             recall = memmod.recall_lessons(
                 db, repo_id, args.query, phase=args.phase, budget_tokens=args.budget,
                 hindsight=adapter, catalog=probe_catalog)

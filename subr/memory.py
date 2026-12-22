@@ -585,7 +585,7 @@ def consolidate_task(db, task_id, actor=None, now=None):
                 detail["skipped"].append({"lesson": les["id"], "reason": "no evidence reference — unverified"})
                 continue
             try:
-                check_secrets_or_raise(db, les["content"])
+                _scan_lesson_text(db, les)
             except SecretDetectionError as exc:
                 # detection refuses THIS lesson's promotion — never the whole
                 # consolidation: one secret-bearing lesson must not block the
@@ -619,6 +619,17 @@ def consolidate_task(db, task_id, actor=None, now=None):
 # --- promotion workflow: explicit upward, rejection memory, withdrawal ---------
 
 SCOPE_UP = {"task": "repository", "repository": "workspace", "workspace": "global"}
+
+
+def _scan_lesson_text(db, les):
+    """Re-scan every persisted operator-text field of a lesson row. Content is
+    the bulk but claims are operator text too — persisted, brief-injected and
+    evidence-written — and scan patterns evolve, so the defense-in-depth
+    re-scan at promotion/consolidation covers them uniformly."""
+    check_secrets_or_raise(db, les["content"])
+    if "claim_key" in les.keys() and les["claim_key"]:
+        check_secrets_or_raise(db, les["claim_key"])
+        check_secrets_or_raise(db, les["claim_value"] or "")
 
 
 def propose_promotion(db, lesson_id, to_scope, actor=None, rationale=None, now=None):
@@ -712,7 +723,7 @@ def decide_promotion(db, promotion_id, approve, actor=None, rationale=None, now=
                 f"lesson moved to {les['scope']!r} since proposal — the decision "
                 "must be re-proposed against current state, never replayed")
         if approve:
-            check_secrets_or_raise(db, les["content"])
+            _scan_lesson_text(db, les)
             scope_key = pro["target_key"] or _scope_key_for(db, pro["to_scope"], les)
             db.execute(
                 """UPDATE lessons SET scope=?, scope_key=?, status='active',
@@ -1085,6 +1096,11 @@ def catalog_fact(catalog, claim_key):
     if len(parts) != 4 or parts[0] != "catalog" or not all(parts[1:]):
         return ("unknown", None)
     _tag, sub, model, fact = parts
+    if fact not in ("cost_tier", "context_tokens", "capability"):
+        # an unknown fact name is a malformed claim, and malformed claims are
+        # ignorance — even a genuinely vanished model cannot contradict an
+        # assertion that means nothing
+        return ("unknown", None)
     if not isinstance(catalog, dict):
         return ("unknown", None)
     # claim keys are normalized lowercase while catalog keys are operator-written
@@ -1117,6 +1133,8 @@ def catalog_fact(catalog, claim_key):
         return ("fact", actual)
     if fact == "context_tokens":
         raw = entry.get("max_context_tokens")
+        if isinstance(raw, bool):
+            return ("unknown", None)  # int(True) == 1 is a type-pun, not a context window
         try:
             return ("fact", str(int(raw)))
         except (TypeError, ValueError):
@@ -1444,15 +1462,30 @@ def recall_lessons(db, repo_id, query_text, phase=None, task_id=None,
             f" AND l.claim_key IN ({placeholders})"
             f" AND ({scope_sql})",
             list(recalled_keys) + scope_params).fetchall()
+        # only NARROWER parties are legitimate detection input: control flows
+        # from narrow to broad, so a broader-or-equal unrecalled lesson can
+        # neither control a recalled claimant nor usefully be annotated — it
+        # is not shipping in the brief. including it would manufacture
+        # conflicts metadata no brief note ever backs
+        recalled_ranks = {}
+        for row in ordered:
+            if "claim_key" in row.keys() and row["claim_key"]:
+                recalled_ranks.setdefault(row["claim_key"], set()).add(scope_rank(row["scope"]))
         extras = []
         for row in extra_rows:
             if row["id"] in present:
                 continue
+            if not any(scope_rank(row["scope"]) < rank
+                       for rank in recalled_ranks.get(row["claim_key"], ())):
+                continue  # broader-or-equal parties control nothing recalled
             reason = _verify_candidate(row, applicable, repo_id=repo_id)
             if reason is not None:
                 continue  # illegitimate parties drop — detection input is not recall evidence
             extras.append(row)
-        detection_rows.extend(_catalog_filter(extras, catalog, excluded))
+        # detection-party filtering is internal mechanics, never recall
+        # evidence: the excluded list belongs to recall candidates, and a
+        # party that never was one must not pollute it with foreign ids
+        detection_rows.extend(_catalog_filter(extras, catalog, []))
 
     # cross-scope conflict detection runs over the verified candidates BEFORE
     # packing: the spec requires the brief to note conflicts, so annotation is

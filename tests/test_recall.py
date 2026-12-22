@@ -759,9 +759,9 @@ class TestCatalogRoundTwoRegressions(RecallCase):
         # two same-scope claimants disagreeing (operator noise) — the newer
         # assertion is the operator's more recent intent, matching recall order
         older = self.lesson("zqtie review model probe content older",
-                            claim_key="tiebreak model", claim_value="alpha")
+                            claim_key="tiebreak model", claim_value="alpha", now=100.0)
         newer = self.lesson("zqtie review model probe content newer",
-                            claim_key="tiebreak model", claim_value="beta")
+                            claim_key="tiebreak model", claim_value="beta", now=200.0)
         g = self.lesson("zqtie review model probe content global",
                         scope="global", key="global",
                         claim_key="tiebreak model", claim_value="alpha")
@@ -796,26 +796,48 @@ class TestCatalogRoundTwoRegressions(RecallCase):
                                "it never shipped as recall content")
 
     def test_detection_parties_respect_catalog_exclusion(self):
-        # a catalog-contradicted narrower lesson is not a legitimate control party
-        g = self.lesson("zqdp cat probe routing prefers gemini",
+        # a catalog-contradicted narrower party is not a legitimate control.
+        # both lessons carry the SAME catalog claim key on a LIVE model; the
+        # unrecalled narrower party asserts 'metered' about a verified-free
+        # worker (positive contradiction) while the recalled global party is
+        # accurate. without party-side catalog filtering the stale narrower
+        # lesson would control the conflict from beyond recall — with it, no
+        # conflict exists because only one legitimate party remains
+        key = "catalog:devin:swe-2-1-medium:cost_tier"
+        g = self.lesson("zqdp cat probe pricing notes routing cost",
                         scope="global", key="global",
-                        claim_key="review model", claim_value="gemini")
-        r = self.lesson("unrecalled narrower convention asserts claude",
-                        claim_key="review model", claim_value="claude")
-        # poison the narrower lesson with a stale catalog claim — it must not control
-        self.db.execute("UPDATE lessons SET claim_key=?, claim_value=? WHERE id=?",
-                        ("catalog:devin:swe-9-ghost:cost_tier", "free", r))
-        self.db.commit()
+                        claim_key=key, claim_value="free")
+        r = self.lesson("no lexical overlap with the probe query at all",
+                        claim_key=key, claim_value="metered")
         inv_catalog = MEM.catalog_from_inventory(
             [{"sub": "devin", "model": "swe-2-1-medium", "verified_free": True,
               "capabilities": ["coding"], "max_context_tokens": 262000}])
-        rec = MEM.recall_lessons(self.db, self.repo, "zqdp cat probe routing",
+        rec = MEM.recall_lessons(self.db, self.repo, "zqdp cat probe pricing",
                                  catalog=inv_catalog)
-        # note: the narrower lesson's claim key was overwritten, so it no longer
-        # shares the recall key — detection parties are keyed; nothing annotates.
-        # the premise being tested is narrower: catalog filtering ran over extras
-        # without crashing and detection input stayed coherent
-        self.assertIsInstance(rec.get("conflicts") or [], list)
+        self.assertIn(g, [s["id"] for s in rec["selected"]],
+                      "fixture premise: the accurate global lesson recalls and survives")
+        for conflict in rec.get("conflicts") or []:
+            self.assertNotEqual(conflict["controlling_id"], r,
+                                "a catalog-contradicted party never controls")
+        self.assertFalse(rec.get("conflicts"),
+                         "with the stale party filtered no legitimate disagreement "
+                         "remains — the accurate lesson ships unannotated")
+
+    def test_same_shape_without_catalog_does_conflict(self):
+        # discrimination control for the sibling: the identical lesson shape
+        # without a catalog produces the conflict with the narrower party
+        # controlling — proving the filtering above is what removes it
+        key = "catalog:devin:swe-2-1-medium:cost_tier"
+        g = self.lesson("zqdp2 cat probe pricing notes routing cost",
+                        scope="global", key="global",
+                        claim_key=key, claim_value="free")
+        r = self.lesson("no lexical overlap with the probe query at all",
+                        claim_key=key, claim_value="metered")
+        rec = MEM.recall_lessons(self.db, self.repo, "zqdp2 cat probe pricing")
+        conflicts = rec.get("conflicts") or []
+        self.assertTrue(conflicts, "control premise: without catalog filtering the "
+                                   "same shape IS a conflict — the sibling discriminates")
+        self.assertEqual(conflicts[0]["controlling_id"], r)
 
     def test_claim_fields_pass_secret_scanning(self):
         with self.assertRaises(MEM.MemoryError):

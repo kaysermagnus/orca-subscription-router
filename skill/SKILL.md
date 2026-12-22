@@ -228,9 +228,12 @@ chain with the degradation recorded — execution never notices.
   design: lessons without claim metadata cannot conflict or be catalog-verified.
   Free-text contradiction is undetectable in a deterministic coordinator —
   the honest boundary, documented in the canonical spec. Catalog verification
-  covers the operator-maintained catalog of record in config/subscriptions.json;
-  live-only probed catalogs (devin free models) are never persisted and
-  therefore do not participate.
+  verifies against the live routing inventory, which means `cost_tier` facts
+  exist only for verified-free SWE workers (the one place cost varies) and a
+  subscription wholly absent from the inventory — probe failed or disabled —
+  yields no evidence either way. `subr memory recall` assembles the live
+  inventory to answer honestly, so it performs the same bounded provider
+  probing `subr status` does rather than reading a file instantly.
 - Cross-worktree resume does not yet verify replication of uncommitted changes;
   resume in the same checkout.
 - Read-only enforcement currently depends on macOS `/usr/bin/sandbox-exec`;
