@@ -134,12 +134,21 @@ theater:
   and the brief annotates the contested entries naming the controlling
   lesson — memory never authorizes anything, the note informs the worker.
 - **Stale provider facts**: claims in the `catalog:<subscription>:<model>:<fact>`
-  namespace (facts: `cost_tier`, `context_tokens`, `capability`) verify
-  against the current catalog in config/subscriptions.json at recall time.
-  Positive contradiction — a mismatched fact, or a model missing from a
-  successfully probed subscription — excludes the lesson with the exclusion
-  recorded. A failed probe or absent subscription knows nothing and excludes
-  nothing: advisory memory is never thrown away on ignorance.
+  namespace (facts: `cost_tier`, `context_tokens`, `capability`) verify at
+  recall time against the live routing inventory — the probed, refreshed
+  catalog dispatch itself routes on, not the static config file (Devin models
+  and cost facts only exist after runtime discovery). Positive contradiction —
+  a mismatched fact, or a model missing from a subscription the inventory
+  carries — excludes the lesson with the exclusion recorded. A subscription
+  absent from the inventory knows nothing and excludes nothing: advisory
+  memory is never thrown away on ignorance.
+  - `cost_tier` is verifiable only where cost actually varies: verified-free
+    SWE workers carry `free`; subscription models carry no cost fact at all
+    (never contradicted either way — they are neither free nor metered).
+  - Assertion shapes are part of the evidence contract: assert the bare tier
+    token (`free`), bare integer digits (`262000`), or the bare capability
+    token (`vision`). Sentences and human forms (`1m`, `no longer free`)
+    are unverifiable — they contradict nothing, same as carrying no claim.
 
 ### Disabling recall
 

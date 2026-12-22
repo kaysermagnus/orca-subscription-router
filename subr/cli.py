@@ -712,8 +712,14 @@ def cmd_memory(args):
             # register=False: a read-only probe never writes identity rows —
             # an unregistered checkout simply recalls global scope only
             repo_id = taskstore.resolve_repo(db, os.getcwd(), register=False)
+            # the probe answers 'what would dispatch recall' — so it verifies
+            # against the same live catalog dispatch uses, derived from a real
+            # inventory assembly rather than the static file. a probe failure
+            # degrades to no-exclusion diagnostics, never blocks the read
             try:
-                probe_catalog = store.load_config().get("subscriptions")
+                probe_inv, _probe_pol, _probe_problems, _probe_meta = invmod.assemble(
+                    store.load_config(), installed_only=True)
+                probe_catalog = memmod.catalog_from_inventory(probe_inv)
             except Exception:
                 probe_catalog = None
             recall = memmod.recall_lessons(

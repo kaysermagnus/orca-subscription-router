@@ -431,7 +431,19 @@ def record_lesson(db, scope, scope_key, kind, content, repo_id=None, task_id=Non
     if bool(nkey) != bool(nvalue):
         raise MemoryError("claims are both-or-neither: claim_key and claim_value "
                           "must both be present and non-empty after normalization")
+    # a non-None claim that normalizes to nothing is a malformed write, not a
+    # claimless lesson — silently dropping it would record something other than
+    # what the operator asserted while looking like success
+    if (claim_key is not None and not nkey) or (claim_value is not None and not nvalue):
+        raise MemoryError("claim fields must be non-empty after normalization — "
+                          "omit both entirely for a claimless lesson")
     check_secrets_or_raise(db, content)
+    # claim values are persisted, injected into worker briefs through conflict
+    # annotations, and written into attempt evidence — exactly the exposure
+    # surfaces content scanning exists for, so the scan covers them uniformly
+    if nkey:
+        check_secrets_or_raise(db, claim_key)
+        check_secrets_or_raise(db, claim_value)
     lid = new_lesson_id()
     with write_transaction(db):
         db.execute(
@@ -1006,72 +1018,157 @@ def _scope_filter_sql(applicable):
     return " OR ".join(disjuncts), params
 
 
+def catalog_from_inventory(inventory):
+    """Build the recall-verification catalog from the live routing inventory.
+
+    The inventory is the system's current provider truth — probed, refreshed,
+    the same data dispatch routes on. Verifying recalled lessons against a
+    static file instead would be verification theater: the flagship case (a
+    recalled pricing assumption) is live exactly where the inventory is live.
+
+    Shape mirrors the config subscriptions mapping ({sub: {"models": {model:
+    fact-dict}}}) so catalog_fact consumes one shape regardless of source:
+
+    - capabilities and max_context_tokens carry straight through
+    - cost_tier materializes only as 'free' for verified-free SWE workers —
+      the one place cost actually varies in this system. Subscription models
+      carry no cost fact at all (unknown, never contradicts): they are neither
+      free nor metered, they are simply part of the subscription.
+    - a subscription with no inventory entries does not appear at all, which
+      catalog_fact reads as probe-unknown — never positive evidence. Model
+      absence inside a present subscription IS positive evidence: routing can
+      no longer use what the lesson assumes."""
+    catalog = {}
+    for entry in inventory or []:
+        if not isinstance(entry, dict):
+            continue
+        sub, model = entry.get("sub"), entry.get("model")
+        if not sub or not model:
+            continue
+        sub_cfg = catalog.setdefault(str(sub), {"models": {}})
+        facts = {}
+        caps = entry.get("capabilities")
+        if isinstance(caps, (list, tuple, set)):
+            facts["capabilities"] = list(caps)
+        context = entry.get("max_context_tokens")
+        if context:
+            facts["max_context_tokens"] = context
+        if entry.get("verified_free"):
+            facts["cost_tier"] = "free"
+        sub_cfg["models"][str(model)] = facts
+    return catalog
+
+
 def catalog_fact(catalog, claim_key):
-    """Project a `catalog:` claim key against the synced provider catalog.
+    """Project a `catalog:` claim key against the live provider catalog.
 
     Key shape: catalog:<subscription>:<model>:<fact> where fact is one of
     cost_tier, context_tokens, capability. The assertion lives in the lesson's
     claim_value: equality for cost_tier/context_tokens, membership for
     capability ('model X has capability Y' asserts the capability name).
 
-    Returns (status, actual): status is 'match', 'contradiction' or 'unknown'.
-    Only POSITIVE contradiction excludes — a subscription whose probe failed
-    or is absent entirely knows nothing, and memory is advisory: excluding on
-    absence-of-evidence would throw away lessons nobody contradicted. A model
-    missing from a successfully probed subscription IS positive evidence: the
-    provider no longer offers what the lesson assumes."""
+    Returns (status, actual): status is 'fact', 'capability', 'contradiction'
+    or 'unknown'. Only POSITIVE contradiction excludes — a subscription whose
+    probe failed or is absent entirely knows nothing, and memory is advisory:
+    excluding on absence-of-evidence would throw away lessons nobody
+    contradicted. A model missing from a present subscription IS positive
+    evidence: routing no longer offers what the lesson assumes.
+
+    Assertion shapes are part of the evidence contract: a claim that cannot
+    canonicalize is unverifiable, not contradicted — 'supports vision' is a
+    sentence, not a capability token, and '1m' is not an integer token count.
+    Treating unparseable assertions as contradictions would exclude TRUE
+    lessons, the exact ignorance-as-evidence inversion the design forbids.
+    Every projection step is type-guarded: a malformed catalog is ignorance,
+    never a crash — recall is advisory and must degrade, never block."""
     parts = (claim_key or "").split(":")
     if len(parts) != 4 or parts[0] != "catalog" or not all(parts[1:]):
         return ("unknown", None)
     _tag, sub, model, fact = parts
+    if not isinstance(catalog, dict):
+        return ("unknown", None)
     # claim keys are normalized lowercase while catalog keys are operator-written
     # and probe-written strings with no case contract — the lookup normalizes
     # its side too rather than pretending the case-correlation is guaranteed
-    lowered = {str(k).lower(): v for k, v in (catalog or {}).items()}
+    lowered = {str(k).lower(): v for k, v in catalog.items()}
     sub_cfg = lowered.get(sub)
     if not isinstance(sub_cfg, dict):
         return ("unknown", None)
+    if sub_cfg.get("enabled") is False:
+        # a disabled subscription says nothing about provider reality — its
+        # model map is inert configuration, neither evidence nor contradiction
+        return ("unknown", None)
     models = sub_cfg.get("models")
-    if not models:
+    if not isinstance(models, dict) or not models:
         return ("unknown", None)  # probe failed or never ran — knows nothing
     entry = {str(k).lower(): v for k, v in models.items()}.get(model)
     if entry is None:
-        # the subscription probed fine and the model is not there — the lesson's
+        # the subscription is present and the model is not there — the lesson's
         # premise is positively gone regardless of which fact it asserted
         return ("contradiction", f"model {model} no longer exists in the {sub} catalog")
     if not isinstance(entry, dict):
         return ("unknown", None)
     if fact == "cost_tier":
-        actual = normalize_claim(str(entry.get("cost_tier") or ""))
-    elif fact == "context_tokens":
+        raw = entry.get("cost_tier")
+        actual = normalize_claim(str(raw)) if raw is not None else ""
+        # single-token equality fact: 'free'/'metered' are tokens, sentences are not
+        if not actual or " " in actual:
+            return ("unknown", None)
+        return ("fact", actual)
+    if fact == "context_tokens":
         raw = entry.get("max_context_tokens")
-        actual = normalize_claim(str(raw)) if raw else ""
-    elif fact == "capability":
+        try:
+            return ("fact", str(int(raw)))
+        except (TypeError, ValueError):
+            return ("unknown", None)
+    if fact == "capability":
+        caps = entry.get("capabilities")
         # membership facts carry no single actual — the contradiction test is
-        # whether the asserted capability is absent from the live list
-        return ("unknown", None) if not entry.get("capabilities") else ("capability", entry["capabilities"])
-    else:
-        return ("unknown", None)
-    return ("fact", actual) if actual else ("unknown", None)
+        # whether the asserted capability token is absent from the live list
+        if not isinstance(caps, (list, tuple, set)) or not caps:
+            return ("unknown", None)
+        return ("capability", [str(c) for c in caps])
+    return ("unknown", None)
 
 
 def catalog_contradiction(catalog, claim_key, claim_value):
     """The stale-provider test: positive contradiction evidence or None.
 
-    'capability' claims contradict when the asserted capability is absent from
-    the model's live capability list; equality facts contradict on mismatch."""
+    'capability' claims contradict when the asserted capability token is absent
+    from the model's live capability list; equality facts contradict on
+    mismatch. Unverifiable assertion shapes — multi-word capability claims,
+    non-integer token counts — are ignorance and contradict nothing."""
+    assertion = normalize_claim(claim_value or "")
+    if not assertion:
+        return None
     status, actual = catalog_fact(catalog, claim_key)
     if status == "contradiction":
         return actual  # model-absent positive evidence, already a detail string
     if status == "capability":
-        if normalize_claim(claim_value) not in {normalize_claim(str(c)) for c in actual}:
+        if " " in assertion:
+            return None  # a sentence is not a capability token — unverifiable
+        if assertion not in {normalize_claim(c) for c in actual}:
             model = claim_key.split(":")[2]
             return (f"model {model} capabilities are now {sorted(actual)} — "
                     f"the lesson asserts {claim_value!r}")
         return None
-    if status == "fact" and actual != normalize_claim(claim_value):
+    if status == "fact":
         fact = claim_key.split(":")[3]
-        return f"the live catalog says {fact} is {actual!r} — the lesson asserts {claim_value!r}"
+        if fact == "context_tokens":
+            try:
+                parsed = str(int(assertion))
+            except (TypeError, ValueError):
+                return None  # not an integer assertion — unverifiable
+            if parsed != actual:
+                return (f"the live catalog says context_tokens is {actual!r} — "
+                        f"the lesson asserts {claim_value!r}")
+            return None
+        # cost_tier: single-token assertions only, same contract as the projection
+        if " " in assertion:
+            return None
+        if assertion != actual:
+            return (f"the live catalog says {fact} is {actual!r} — the lesson asserts "
+                    f"{claim_value!r}")
     return None
 
 
@@ -1088,9 +1185,11 @@ def detect_scope_conflicts(rows):
     class operators record claims on.
 
     The narrower scope controls within its boundary, so the narrowest claimant
-    is the controlling lesson. Agreement (same value) is never a conflict, and
-    intra-scope disagreement is operator noise outside this contract — the
-    scope hierarchy says nothing about it."""
+    is the controlling lesson — with recency breaking same-scope ties, matching
+    the recall ordering: the newer assertion is the operator's more recent
+    intent. Agreement (same value) is never a conflict, and intra-scope
+    disagreement is operator noise outside this contract — the scope hierarchy
+    says nothing about it."""
     by_key = {}
     for row in rows:
         key = row["claim_key"] if "claim_key" in row.keys() else None
@@ -1104,7 +1203,8 @@ def detect_scope_conflicts(rows):
         values = {row["claim_value"] for row in claimants}
         if len(scopes) < 2 or len(values) < 2:
             continue
-        ordered = sorted(claimants, key=lambda row: (scope_rank(row["scope"]), row["created_ts"], row["id"]))
+        ordered = sorted(claimants,
+                         key=lambda row: (scope_rank(row["scope"]), -row["created_ts"], row["id"]))
         controlling = ordered[0]
         contested = [row for row in ordered[1:]
                      if row["scope"] != controlling["scope"]
@@ -1120,6 +1220,27 @@ def detect_scope_conflicts(rows):
             "contested": contested,
         })
     return conflicts
+
+
+def _catalog_filter(rows, catalog, excluded):
+    """The stale-provider exclusion over a row list, appending exclusion
+    evidence — shared by recall candidates and conflict-detection parties so
+    both live under exactly the same catalog contract."""
+    if catalog is None or not rows:
+        return rows
+    survivors = []
+    for row in rows:
+        key = row["claim_key"] if "claim_key" in row.keys() else None
+        value = row["claim_value"] if "claim_value" in row.keys() else None
+        if key and value and key.startswith("catalog:"):
+            contradiction = catalog_contradiction(catalog, key, value)
+            if contradiction is not None:
+                excluded.append({"id": row["id"],
+                                 "reason": f"stale provider fact — {contradiction}; "
+                                           "the live catalog controls over recalled lessons"})
+                continue
+        survivors.append(row)
+    return survivors
 
 
 def recall_lessons(db, repo_id, query_text, phase=None, task_id=None,
@@ -1298,19 +1419,40 @@ def recall_lessons(db, repo_id, query_text, phase=None, task_id=None,
     # knows nothing, and advisory memory is not thrown away on ignorance.
     # exclusion precedes conflict detection because the excluded lesson is
     # not a legitimate party to any conflict note either
-    if catalog is not None and ordered:
-        survivors = []
-        for row in ordered:
-            key = row["claim_key"] if "claim_key" in row.keys() else None
-            if key and key.startswith("catalog:"):
-                contradiction = catalog_contradiction(catalog, key, row["claim_value"] or "")
-                if contradiction is not None:
-                    excluded.append({"id": row["id"],
-                                     "reason": f"stale provider fact — {contradiction}; "
-                                               "the live catalog controls over recalled lessons"})
-                    continue
-            survivors.append(row)
-        ordered = survivors
+    ordered = _catalog_filter(ordered, catalog, excluded)
+
+    # conflict detection cannot be limited to co-recalled candidates: the
+    # spec scenario is a recalled broad preference versus an ACTIVE narrower
+    # convention, and the narrower lesson often will not share query terms —
+    # a Rust codebase's 'always run claude' convention has no lexical overlap
+    # with an architecture-routing query. the claim key IS the detection
+    # index, so the lookup is mechanical and bounded: active verified lessons
+    # in applicable scopes carrying any recalled claim key join detection as
+    # parties. they never ship as recall content — they were not query-matched
+    # — but a controlling narrower convention must annotate the contested
+    # broader entries regardless of what the retrieval surfaced
+    detection_rows = list(ordered)
+    recalled_keys = sorted({row["claim_key"] for row in ordered
+                            if "claim_key" in row.keys() and row["claim_key"]})
+    if recalled_keys:
+        present = {row["id"] for row in ordered}
+        scope_sql, scope_params = _scope_filter_sql(applicable)
+        placeholders = ",".join("?" for _ in recalled_keys)
+        extra_rows = db.execute(
+            "SELECT l.* FROM lessons l WHERE l.status='active'"
+            " AND l.evidence_ref IS NOT NULL AND TRIM(l.evidence_ref) != ''"
+            f" AND l.claim_key IN ({placeholders})"
+            f" AND ({scope_sql})",
+            list(recalled_keys) + scope_params).fetchall()
+        extras = []
+        for row in extra_rows:
+            if row["id"] in present:
+                continue
+            reason = _verify_candidate(row, applicable, repo_id=repo_id)
+            if reason is not None:
+                continue  # illegitimate parties drop — detection input is not recall evidence
+            extras.append(row)
+        detection_rows.extend(_catalog_filter(extras, catalog, excluded))
 
     # cross-scope conflict detection runs over the verified candidates BEFORE
     # packing: the spec requires the brief to note conflicts, so annotation is
@@ -1319,7 +1461,7 @@ def recall_lessons(db, repo_id, query_text, phase=None, task_id=None,
     # detection never filters anyone out: both lessons stay visible advisory
     # data, the annotation carries the control relationship, and memory still
     # never authorizes anything — the worker verifies through evidence refs
-    conflicts = detect_scope_conflicts(ordered)
+    conflicts = detect_scope_conflicts(detection_rows)
     annotations = {}
     for conflict in conflicts:
         note = (f"(conflict: {conflict['controlling_scope']}-scope lesson "

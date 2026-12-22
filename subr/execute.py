@@ -812,13 +812,17 @@ def dispatch(db, task, checkout, inventory, pol, launcher, root=None, now=None,
                        "token_estimate": 0}
     try:
         if recall_meta is None:
-            # the stale-provider exclusion needs the current provider catalog —
-            # the operator-maintained catalog of record in config/subscriptions.
-            # a read failure degrades to no-exclusion rather than blocking
-            # recall, and never invents contradiction evidence it does not have
+            # the stale-provider exclusion needs the current provider catalog.
+            # that catalog is the live routing inventory already in hand —
+            # probed, refreshed, the same truth this dispatch routes on. the
+            # static config file is NOT it: devin models exist only after
+            # runtime discovery and cost facts exist only on verified-live
+            # workers, so a static read verifies nothing (the exact theater
+            # this mechanism exists to avoid). construction is pure in-memory
+            # projection, but the guard stays: recall degradation must never
+            # block dispatch, whatever breaks
             try:
-                from subr import store  # local import per this module's circular-guard pattern
-                catalog = store.load_config().get("subscriptions")
+                catalog = memmod.catalog_from_inventory(inventory)
             except Exception:
                 catalog = None
             recall = memmod.recall_lessons(
