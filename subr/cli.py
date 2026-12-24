@@ -270,69 +270,72 @@ def cmd_tasks(args):
     db = _open_store()
     if db is None:
         return 1
-    rows = taskstore.list_tasks(db, include_terminal=args.all)
-    capacity_rows = {}
-    for t in rows:
-        evidence = execmod.capacity_deferral_evidence(db, t["id"])
-        if evidence is not None:
-            capacity_rows[t["id"]] = evidence
-    summary = execmod.capacity_operator_summary(db)
-    if args.json:
+    try:
+        rows = taskstore.list_tasks(db, include_terminal=args.all)
+        capacity_rows = {}
         for t in rows:
-            if t["id"] in capacity_rows:
-                t["capacity"] = capacity_rows[t["id"]]
-        out = {"tasks": rows}
-        if summary["counted_reservations"] or summary["quarantined_groups"]:
-            out["capacity"] = summary
-        print(json.dumps(out, indent=1, default=str))
+            evidence = execmod.capacity_deferral_evidence(db, t["id"])
+            if evidence is not None:
+                capacity_rows[t["id"]] = evidence
+        summary = execmod.capacity_operator_summary(db)
+        if args.json:
+            for t in rows:
+                if t["id"] in capacity_rows:
+                    t["capacity"] = capacity_rows[t["id"]]
+            out = {"tasks": rows}
+            if summary["counted_reservations"] or summary["quarantined_groups"]:
+                out["capacity"] = summary
+            print(json.dumps(out, indent=1, default=str))
+            return 0
+        if rows:
+            print(f"{'id':<14} {'state':<13} {'phase':<13} {'owner':<12} request")
+        else:
+            print("no active tasks")
+        for t in rows:
+            print(f"{t['id']:<14} {t['state']:<13} {(t['phase'] or '-'):<13} "
+                  f"{(t['owner'] or '-'):<12} {t['request'][:60]}")
+            cap = capacity_rows.get(t["id"])
+            if cap is not None and t["state"] in ("deferred", "waiting_user", "blocked"):
+                parts = []
+                if cap.get("quota_group"):
+                    parts.append(f"group={cap['quota_group']}")
+                if cap.get("failover_closures_used") is not None:
+                    if cap.get("failover_count_bound") is not None:
+                        parts.append(f"failover-closures={cap['failover_closures_used']}"
+                                     f"/{cap['failover_count_bound']}")
+                    else:
+                        parts.append(f"failover-closures={cap['failover_closures_used']}")
+                if cap.get("reset_evidence"):
+                    parts.append(f"reset={cap['reset_evidence'][:60]}")
+                elif cap.get("exhaustion_observations"):
+                    resets = [o.get("reset_ts") for o in cap["exhaustion_observations"]]
+                    if any(r for r in resets):
+                        parts.append("reset-ts-recorded")
+                    else:
+                        parts.append("no reset evidence (recovery transition or human resolution required)")
+                if cap.get("human_resolutions"):
+                    latest = cap["human_resolutions"][-1]
+                    parts.append(f"human-resolution by {latest.get('actor')}")
+                if parts:
+                    print(f"{'':<14} └ capacity: {'; '.join(parts)}")
+        if summary["quarantined_groups"]:
+            print("\ncapacity quarantine:")
+            for group, detail in sorted(summary["quarantined_groups"].items()):
+                print(f"  {group}: {detail[:110]}")
+        if summary["counted_reservations"]:
+            print("\nactive/ambiguous shared-quota reservations blocking admission:")
+            for r in summary["reservations"][:10]:
+                print(f"  {r['id'][:20]:<21} attempt={r['attempt_id'][:20]:<21} "
+                      f"{r['integration']}/{r['quota_group']} {r['window']} "
+                      f"status={r['status']} age={int(r.get('age_seconds') or 0)}s")
+            if len(summary["reservations"]) > 10:
+                print(f"  ... and {len(summary['reservations']) - 10} more "
+                      f"({len(summary['reservations'])} total blocking)")
+            print("  resolution: time alone never frees these; use a recorded human resolution "
+                  "(release-zero-usage / supersede-consumption / dismiss-inconsistent)")
         return 0
-    if rows:
-        print(f"{'id':<14} {'state':<13} {'phase':<13} {'owner':<12} request")
-    else:
-        print("no active tasks")
-    for t in rows:
-        print(f"{t['id']:<14} {t['state']:<13} {(t['phase'] or '-'):<13} "
-              f"{(t['owner'] or '-'):<12} {t['request'][:60]}")
-        cap = capacity_rows.get(t["id"])
-        if cap is not None and t["state"] in ("deferred", "waiting_user", "blocked"):
-            parts = []
-            if cap.get("quota_group"):
-                parts.append(f"group={cap['quota_group']}")
-            if cap.get("failover_closures_used") is not None:
-                if cap.get("failover_count_bound") is not None:
-                    parts.append(f"failover-closures={cap['failover_closures_used']}"
-                                 f"/{cap['failover_count_bound']}")
-                else:
-                    parts.append(f"failover-closures={cap['failover_closures_used']}")
-            if cap.get("reset_evidence"):
-                parts.append(f"reset={cap['reset_evidence'][:60]}")
-            elif cap.get("exhaustion_observations"):
-                resets = [o.get("reset_ts") for o in cap["exhaustion_observations"]]
-                if any(r for r in resets):
-                    parts.append("reset-ts-recorded")
-                else:
-                    parts.append("no reset evidence (recovery transition or human resolution required)")
-            if cap.get("human_resolutions"):
-                latest = cap["human_resolutions"][-1]
-                parts.append(f"human-resolution by {latest.get('actor')}")
-            if parts:
-                print(f"{'':<14} └ capacity: {'; '.join(parts)}")
-    if summary["quarantined_groups"]:
-        print("\ncapacity quarantine:")
-        for group, detail in sorted(summary["quarantined_groups"].items()):
-            print(f"  {group}: {detail[:110]}")
-    if summary["counted_reservations"]:
-        print("\nactive/ambiguous shared-quota reservations blocking admission:")
-        for r in summary["reservations"][:10]:
-            print(f"  {r['id'][:20]:<21} attempt={r['attempt_id'][:20]:<21} "
-                  f"{r['integration']}/{r['quota_group']} {r['window']} "
-                  f"status={r['status']} age={int(r.get('age_seconds') or 0)}s")
-        if len(summary["reservations"]) > 10:
-            print(f"  ... and {len(summary['reservations']) - 10} more "
-                  f"({len(summary['reservations'])} total blocking)")
-        print("  resolution: time alone never frees these; use a recorded human resolution "
-              "(release-zero-usage / supersede-consumption / dismiss-inconsistent)")
-    return 0
+    finally:
+        db.close()
 
 
 def _task_action(args, verb):
@@ -390,6 +393,8 @@ def _task_action(args, verb):
     except taskstore.TransitionError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
+    finally:
+        db.close()
     return 0
 
 
@@ -422,20 +427,23 @@ def cmd_run(args):
     if ctx is None:
         return 1
     db, cfg, inventory, pol = ctx
-    checkout = os.getcwd()
     try:
-        tid, action, detail = execmod.run_task(
-            db, args.task, checkout, inventory, pol, launchmod.orca_launcher,
-            allow_supervised_read_only=args.supervised_read_only)
-    except RuntimeError as exc:
-        print(f"cannot start: {exc}", file=sys.stderr)
-        return 1
-    if tid is None:
-        print(f"not started: {detail}", file=sys.stderr)
-        return 2
-    print(f"{tid}: {action} — {detail}")
-    print("track with `subr tasks status`; reconcile with `subr resume " + tid + "`")
-    return 0 if action == "dispatched" else 2
+        checkout = os.getcwd()
+        try:
+            tid, action, detail = execmod.run_task(
+                db, args.task, checkout, inventory, pol, launchmod.orca_launcher,
+                allow_supervised_read_only=args.supervised_read_only)
+        except RuntimeError as exc:
+            print(f"cannot start: {exc}", file=sys.stderr)
+            return 1
+        if tid is None:
+            print(f"not started: {detail}", file=sys.stderr)
+            return 2
+        print(f"{tid}: {action} — {detail}")
+        print("track with `subr tasks status`; reconcile with `subr resume " + tid + "`")
+        return 0 if action == "dispatched" else 2
+    finally:
+        db.close()
 
 
 def cmd_resume(args):
@@ -443,16 +451,19 @@ def cmd_resume(args):
     if ctx is None:
         return 1
     db, cfg, inventory, pol = ctx
-    task = taskstore.get_task(db, args.id)
-    if task is None:
-        print(f"error: unknown task {args.id}", file=sys.stderr)
-        return 2
-    action, detail = execmod.resume(
-        db, task, os.getcwd(), inventory, pol, launchmod.orca_launcher,
-        allow_supervised_read_only=args.supervised_read_only,
-        recovery_launcher=launchmod.orca_recovery)
-    print(f"{args.id}: {action} — {detail}")
-    return 0
+    try:
+        task = taskstore.get_task(db, args.id)
+        if task is None:
+            print(f"error: unknown task {args.id}", file=sys.stderr)
+            return 2
+        action, detail = execmod.resume(
+            db, task, os.getcwd(), inventory, pol, launchmod.orca_launcher,
+            allow_supervised_read_only=args.supervised_read_only,
+            recovery_launcher=launchmod.orca_recovery)
+        print(f"{args.id}: {action} — {detail}")
+        return 0
+    finally:
+        db.close()
 
 
 def cmd_review(args):
@@ -460,27 +471,30 @@ def cmd_review(args):
     if ctx is None:
         return 1
     db, cfg, inventory, pol = ctx
-    task = taskstore.get_task(db, args.id)
-    if task is None:
-        print(f"error: unknown task {args.id}", file=sys.stderr)
-        return 2
-    if task["state"] in taskstore.TERMINAL_STATES:
-        print(f"error: task already {task['state']}", file=sys.stderr)
-        return 2
-    pending = execmod.pending_attempt(db, args.id)
-    if pending is not None:
-        print(f"error: attempt {pending['id']} is still pending or launch-ambiguous; "
-              "reconcile it with `subr resume` before requesting another worker", file=sys.stderr)
-        return 2
-    taskstore.transition(db, args.id, task["version"], "user", "review-requested",
-                         {"frontier": args.frontier}, state="reviewing", phase="review",
-                         owner=None, next_action="dispatch review")
-    task = taskstore.get_task(db, args.id)
-    ok, detail = execmod.dispatch(
-        db, task, os.getcwd(), inventory, pol, launchmod.orca_launcher,
-        allow_supervised_read_only=args.supervised_read_only)
-    print(f"{args.id}: {'dispatched' if ok else 'deferred'} — {detail}")
-    return 0 if ok else 2
+    try:
+        task = taskstore.get_task(db, args.id)
+        if task is None:
+            print(f"error: unknown task {args.id}", file=sys.stderr)
+            return 2
+        if task["state"] in taskstore.TERMINAL_STATES:
+            print(f"error: task already {task['state']}", file=sys.stderr)
+            return 2
+        pending = execmod.pending_attempt(db, args.id)
+        if pending is not None:
+            print(f"error: attempt {pending['id']} is still pending or launch-ambiguous; "
+                  "reconcile it with `subr resume` before requesting another worker", file=sys.stderr)
+            return 2
+        taskstore.transition(db, args.id, task["version"], "user", "review-requested",
+                             {"frontier": args.frontier}, state="reviewing", phase="review",
+                             owner=None, next_action="dispatch review")
+        task = taskstore.get_task(db, args.id)
+        ok, detail = execmod.dispatch(
+            db, task, os.getcwd(), inventory, pol, launchmod.orca_launcher,
+            allow_supervised_read_only=args.supervised_read_only)
+        print(f"{args.id}: {'dispatched' if ok else 'deferred'} — {detail}")
+        return 0 if ok else 2
+    finally:
+        db.close()
 
 
 def cmd_escalate(args):
@@ -488,26 +502,29 @@ def cmd_escalate(args):
     if ctx is None:
         return 1
     db, cfg, inventory, pol = ctx
-    task = taskstore.get_task(db, args.id)
-    if task is None:
-        print(f"error: unknown task {args.id}", file=sys.stderr)
-        return 2
-    if task["state"] in taskstore.TERMINAL_STATES:
-        print(f"error: task already {task['state']}", file=sys.stderr)
-        return 2
-    pending = execmod.pending_attempt(db, args.id)
-    if pending is not None:
-        print(f"error: attempt {pending['id']} is still pending or launch-ambiguous; "
-              "reconcile it with `subr resume` before requesting another worker", file=sys.stderr)
-        return 2
-    taskstore.transition(db, args.id, task["version"], "user", "escalation-requested",
-                         {}, state="diagnosing", phase="diagnose",
-                         owner=None, next_action="dispatch diagnosis")
-    task = taskstore.get_task(db, args.id)
-    ok, detail = execmod.dispatch(db, task, os.getcwd(), inventory, pol,
-                                  launchmod.orca_launcher)
-    print(f"{args.id}: {'dispatched' if ok else 'deferred'} — {detail}")
-    return 0 if ok else 2
+    try:
+        task = taskstore.get_task(db, args.id)
+        if task is None:
+            print(f"error: unknown task {args.id}", file=sys.stderr)
+            return 2
+        if task["state"] in taskstore.TERMINAL_STATES:
+            print(f"error: task already {task['state']}", file=sys.stderr)
+            return 2
+        pending = execmod.pending_attempt(db, args.id)
+        if pending is not None:
+            print(f"error: attempt {pending['id']} is still pending or launch-ambiguous; "
+                  "reconcile it with `subr resume` before requesting another worker", file=sys.stderr)
+            return 2
+        taskstore.transition(db, args.id, task["version"], "user", "escalation-requested",
+                             {}, state="diagnosing", phase="diagnose",
+                             owner=None, next_action="dispatch diagnosis")
+        task = taskstore.get_task(db, args.id)
+        ok, detail = execmod.dispatch(db, task, os.getcwd(), inventory, pol,
+                                      launchmod.orca_launcher)
+        print(f"{args.id}: {'dispatched' if ok else 'deferred'} — {detail}")
+        return 0 if ok else 2
+    finally:
+        db.close()
 
 
 def cmd_approve(args):
@@ -788,56 +805,64 @@ def cmd_memory(args):
     except memmod.MemoryError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
+    finally:
+        db.close()
 
 
 def cmd_resolve_exhaustion(args):
     db = _open_store()
     if db is None:
         return 1
-    if not args.note or not args.note.strip():
-        print("error: --note carrying the resolution evidence is required; a recorded "
-              "human resolution without evidence is not a lifting path", file=sys.stderr)
-        return 2
-    windows = [w.strip() for w in (args.windows or "").split(",") if w.strip()]
-    if not windows:
-        print("error: at least one --windows entry is required (comma-separated)",
-              file=sys.stderr)
-        return 2
     try:
-        written = capmod.record_exhaustion_human_resolution(
-            db, args.integration, args.group, windows,
-            actor=args.actor or "operator", note=args.note)
-    except capmod.CapacityValidationError as exc:
-        print(f"error: {exc}", file=sys.stderr)
-        return 2
-    print(f"recorded human exhaustion resolution for {args.integration}/{args.group} "
-          f"windows {','.join(windows)} ({len(written)} observations); "
-          "windows without reset evidence lift on the next admission evaluation")
-    return 0
+        if not args.note or not args.note.strip():
+            print("error: --note carrying the resolution evidence is required; a recorded "
+                  "human resolution without evidence is not a lifting path", file=sys.stderr)
+            return 2
+        windows = [w.strip() for w in (args.windows or "").split(",") if w.strip()]
+        if not windows:
+            print("error: at least one --windows entry is required (comma-separated)",
+                  file=sys.stderr)
+            return 2
+        try:
+            written = capmod.record_exhaustion_human_resolution(
+                db, args.integration, args.group, windows,
+                actor=args.actor or "operator", note=args.note)
+        except capmod.CapacityValidationError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
+        print(f"recorded human exhaustion resolution for {args.integration}/{args.group} "
+              f"windows {','.join(windows)} ({len(written)} observations); "
+              "windows without reset evidence lift on the next admission evaluation")
+        return 0
+    finally:
+        db.close()
 
 
 def cmd_resolve_reservation(args):
     db = _open_store()
     if db is None:
         return 1
-    if not args.note or not args.note.strip():
-        print("error: --note carrying the resolution evidence is required", file=sys.stderr)
-        return 2
     try:
-        resolved = capmod.human_resolve_attempt_reservations(
-            db, args.attempt, actor=args.actor or "operator",
-            resolution=args.resolution, note=args.note)
-    except capmod.CapacityReservationError as exc:
-        problems = exc.args[0] if exc.args and isinstance(exc.args[0], list) else [str(exc)]
-        print("error: " + "; ".join(str(p) for p in problems), file=sys.stderr)
-        return 2
-    if not resolved:
-        print(f"{args.attempt}: no unresolved reservations")
+        if not args.note or not args.note.strip():
+            print("error: --note carrying the resolution evidence is required", file=sys.stderr)
+            return 2
+        try:
+            resolved = capmod.human_resolve_attempt_reservations(
+                db, args.attempt, actor=args.actor or "operator",
+                resolution=args.resolution, note=args.note)
+        except capmod.CapacityReservationError as exc:
+            problems = exc.args[0] if exc.args and isinstance(exc.args[0], list) else [str(exc)]
+            print("error: " + "; ".join(str(p) for p in problems), file=sys.stderr)
+            return 2
+        if not resolved:
+            print(f"{args.attempt}: no unresolved reservations")
+            return 0
+        print(f"{args.attempt}: {resolved} reservation(s) recorded as human-resolved "
+              f"({args.resolution}); the resolution never releases consumption evidence — "
+              "the rows remain visible as resolved")
         return 0
-    print(f"{args.attempt}: {resolved} reservation(s) recorded as human-resolved "
-          f"({args.resolution}); the resolution never releases consumption evidence — "
-          "the rows remain visible as resolved")
-    return 0
+    finally:
+        db.close()
 
 
 def cmd_models(args):

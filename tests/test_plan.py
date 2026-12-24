@@ -311,11 +311,13 @@ class TestPreviewImmutability(unittest.TestCase):
         from subr import cli, store
         # seed the ledger so "unchanged" is meaningful
         store.append_burn({"ts": 100.0, "sub": "claude", "model": "m", "tokens": 5})
-        before = open(store.burns_path(), "rb").read()
+        with open(store.burns_path(), "rb") as f:
+            before = f.read()
         out = io.StringIO()
         with patch("subr.inventory.providers.refresh", return_value={}),              patch("subr.inventory.providers.discover_devin"),              patch("subr.inventory.providers.sync_devin", return_value={"imported": 0}),              redirect_stdout(out), redirect_stderr(io.StringIO()):
             code = cli.main(["plan", "--task", "implement a small feature", "--json"])
-        after = open(store.burns_path(), "rb").read()
+        with open(store.burns_path(), "rb") as f:
+            after = f.read()
         self.assertEqual(before, after)
         self.assertFalse(os.path.exists(os.path.join(self.tmp, "orchestrator")))
         import json as J
