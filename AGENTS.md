@@ -25,12 +25,16 @@ enforce that one happened.
 ### Standard procedure: OCR native over the local model
 
 The default independent reviewer is **OCR native mode against the local
-Swift-Qwen4-35B-A3B endpoint** — zero credentials, zero marginal cost, and a
-genuinely independent family (Qwen) from the implementer. It is the top-scoring
+Muse-Glimmer-1.5-30B endpoint** — zero credentials, zero marginal cost, and a
+genuinely independent family (Meta) from the implementer. It is the top-scoring
 local model in independent review benchmarks and empirically proven on this
-repo (found the fail-open verdict bug in commit b9ff298 with zero false
-positives). Configuration is already in `ocr config` (llm.url points at
-http://127.0.0.1:18200/v1/chat/completions); the local server must be running.
+repo's regression fixture: in two independent clean reviews of commit b9ff298
+it produced exactly one finding each — the fail-open verdict bug, with the
+correct mechanism and fix direction — and zero false positives on the
+documented non-issues (re-verified 2026-12-23 after the model swap from
+Swift-Qwen4, which originally found the same bug). Configuration is already
+in `ocr config` (llm.url points at http://127.0.0.1:18200/v1/chat/completions);
+the local server must be running.
 
 ```bash
 # review the push range (usually a single commit):
@@ -84,7 +88,7 @@ Write findings to `.state/review/<full-head-sha>.md` with this structure:
 
 ```markdown
 # Review <head-sha>
-reviewer: <chain, e.g. "OCR native + Swift-Qwen4-35B, claims verified by <host model>">
+reviewer: <chain, e.g. "OCR native + Muse-Glimmer-1.5-30B, claims verified by <host model>">
 date: <iso date>
 range: origin/main..<head-sha>
 
