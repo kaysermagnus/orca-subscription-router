@@ -1259,7 +1259,7 @@ class TestDispatchConcurrencyGuards(ExecCase):
                 calls = len(self.launched)
                 args = SimpleNamespace(id=tid, frontier=False, supervised_read_only=True)
                 stderr = StringIO()
-                with patch.object(climod, "_execution_context", return_value=(self.db, {}, self.inv, self.pol)):
+                with patch.object(climod, "_execution_context", return_value=(TS.connect(), {}, self.inv, self.pol)):
                     with redirect_stderr(stderr):
                         rc = getattr(climod, "cmd_" + command)(args)
                 self.assertEqual(rc, 2)
