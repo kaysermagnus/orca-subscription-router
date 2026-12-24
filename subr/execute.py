@@ -105,8 +105,15 @@ def inventory_pin(agent, model, inventory):
     if entry is None:
         return None, f"no exact inventory entry for {agent}/{model}"
     if agent == "devin":
-        if entry.get("source") != "swe" or entry.get("verified_free") is not True:
-            return None, "Devin pin is not a verified-free standalone SWE variant"
+        free_pin = entry.get("source") == "swe" and entry.get("verified_free") is True
+        metered_pin = bool(entry.get("metered_frontier"))
+        if not free_pin and not metered_pin:
+            return None, ("Devin pin is neither a verified-free standalone SWE variant "
+                          "nor a governed metered frontier variant")
+        if metered_pin:
+            if entry.get("capacity_unmapped") or entry.get("frontier_fraction") is None:
+                return None, ("Devin metered frontier pin lacks verifiable shared-quota "
+                              "binding in the current inventory")
     return {
         "agent": agent,
         "model": model,
@@ -114,6 +121,7 @@ def inventory_pin(agent, model, inventory):
         "source": entry.get("source"),
         "family": entry.get("family"),
         "verified_free": entry.get("verified_free"),
+        "metered_frontier": bool(entry.get("metered_frontier")),
         "frontier_fraction": entry.get("frontier_fraction"),
     }, None
 
@@ -239,7 +247,7 @@ def run_task(db, task_text, checkout, inventory, pol, launcher, root=None, now=N
         # therefore governed by serialized capacity admission.
         relaxed = planmod.build_preview(task_text, execution_inventory, pol, opt_in=True)
         if not relaxed["blocked"] and all(
-                metered_capacity_agent(ph.get("agent"))
+                metered_capacity_assignment(ph.get("agent"), ph.get("model"), execution_inventory)
                 for ph in relaxed["phases"]
                 if ph.get("allocation") == "frontier"):
             preview = relaxed
@@ -285,6 +293,28 @@ def edits_gated(task, pol):
 def metered_capacity_agent(agent):
     """Agents whose hosted launch capacity requires first-class admission."""
     return agent == "antigravity"
+
+
+def metered_capacity_entry(entry):
+    """Inventory entries whose hosted launch capacity requires admission.
+
+    Antigravity hosted models are always metered. Devin free SWE workers are
+    not; only catalog-verified, operator-enabled metered frontier variants are.
+    """
+    if entry.get("sub") == "antigravity":
+        return True
+    return entry.get("sub") == "devin" and bool(entry.get("metered_frontier"))
+
+
+def metered_capacity_assignment(agent, model, inventory):
+    """Whether this exact agent+model assignment requires capacity admission."""
+    if agent == "antigravity":
+        return True
+    if agent != "devin" or not model:
+        return False
+    entry = next((m for m in inventory
+                  if m.get("sub") == "devin" and m.get("model") == model), None)
+    return bool(entry and entry.get("metered_frontier"))
 
 
 def capacity_role(role):
@@ -368,7 +398,7 @@ def independent_review_required(task):
 
 def capacity_candidates(db, task, role, assignment, inventory, pol):
     """Ordered same-integration candidates, preserving planner/independence constraints."""
-    if not metered_capacity_agent(assignment["agent"]):
+    if not metered_capacity_assignment(assignment["agent"], assignment.get("model"), inventory):
         return []
     caprole = capacity_role(role)
     _, _, level, _, task_caps = planmod.classify(task["request"])
@@ -387,7 +417,9 @@ def capacity_candidates(db, task, role, assignment, inventory, pol):
     frontier_required = assignment.get("allocation") == "frontier"
     candidates = []
     for entry in inventory:
-        if not metered_capacity_agent(entry.get("sub")):
+        if entry.get("sub") != assignment["agent"]:
+            continue  # fresh quota evidence is per-integration: same-integration candidates only
+        if not metered_capacity_entry(entry):
             continue
         if frontier_required and entry.get("tier") != "frontier":
             continue
@@ -713,7 +745,9 @@ def dispatch(db, task, checkout, inventory, pol, launcher, root=None, now=None,
         relaxed_assignment = phase_assignment(relaxed)
         if (relaxed_assignment is not None and not relaxed_assignment.get("blocker")
                 and relaxed_assignment.get("model")
-                and metered_capacity_agent(relaxed_assignment.get("agent"))):
+                and metered_capacity_assignment(relaxed_assignment.get("agent"),
+                                                relaxed_assignment.get("model"),
+                                                execution_inventory)):
             assignment = relaxed_assignment
     if assignment is None or assignment.get("blocker") or not assignment.get("model"):
         blocker = (assignment or {}).get("blocker") or "phase not assignable"
@@ -992,7 +1026,7 @@ def dispatch(db, task, checkout, inventory, pol, launcher, root=None, now=None,
     TS.record_attempt(db, task_id, attempt_id, role, role, agent, model, evidence=base_evidence)
 
     final_admission = None
-    if metered_capacity_agent(agent):
+    if metered_capacity_assignment(agent, model, execution_inventory):
         def close_dispatched(attempt, status):
             row = db.execute("SELECT status FROM attempts WHERE id=?", (attempt,)).fetchone()
             if row is not None and row["status"] == "dispatched":
@@ -1037,7 +1071,9 @@ def dispatch(db, task, checkout, inventory, pol, launcher, root=None, now=None,
                 return defer_capacity(attempt_id, "invalid provisional capacity evidence",
                                       {"role": role, "error": str(exc)})
 
-        capacity_probe = capacity_probe or CAP.probe_antigravity_quota
+        if capacity_probe is None:
+            def capacity_probe(timeout=10, _integration=agent):
+                return CAP.probe_integration_quota(_integration, timeout=timeout)
         quota_probe_cache = quota_probe_cache or CAP.QuotaProbeCache()
         admission_now = time.time()
         try:

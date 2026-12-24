@@ -285,19 +285,47 @@ def verify_model_pin(agent, model):
                 AttributeError, json.JSONDecodeError) as exc:
             raise PinVerificationError(f"cannot verify Devin model catalog: {exc}") from exc
         entry = models.get(model)
-        if not entry:
-            raise PinVerificationError(
-                f"Devin model '{model}' is not a standalone SWE variant currently marked Free")
-        return {
-            "method": "devin-cli-catalog",
-            "catalog": "devin models list --format json",
-            "verified_free": True,
-            "model": model,
-            "family": entry.get("family"),
-            "level": entry.get("level"),
-            "max_context_tokens": entry.get("max_context_tokens"),
-            "devin_path": devin_executable(),
-        }
+        if entry:
+            return {
+                "method": "devin-cli-catalog",
+                "catalog": "devin models list --format json",
+                "verified_free": True,
+                "model": model,
+                "family": entry.get("family"),
+                "level": entry.get("level"),
+                "max_context_tokens": entry.get("max_context_tokens"),
+                "devin_path": devin_executable(),
+            }
+        # Governed metered frontier: exact catalog verification plus explicit
+        # operator opt-in. Both must hold; catalog presence alone is never
+        # sufficient to launch a metered variant.
+        governed = providers.governed_devin_frontier_model(model)
+        if governed is not None:
+            try:
+                variant = providers.devin_catalog_variants().get(model)
+            except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError,
+                    AttributeError, json.JSONDecodeError) as exc:
+                raise PinVerificationError(f"cannot verify Devin model catalog: {exc}") from exc
+            if (variant is not None
+                    and variant.get("hosted_family") == governed.get("hosted_family")
+                    and providers.valid_metered_catalog_variant(variant)):
+                return {
+                    "method": "devin-cli-catalog",
+                    "catalog": "devin models list --format json",
+                    "verified_free": False,
+                    "metered_frontier": True,
+                    "model": model,
+                    "family": governed.get("family"),
+                    "level": governed.get("effort"),
+                    "hosted_family": governed.get("hosted_family"),
+                    "cost_tier": variant.get("cost_tier"),
+                    "cost_summary": variant.get("cost_summary"),
+                    "max_context_tokens": variant.get("max_context_tokens"),
+                    "devin_path": devin_executable(),
+                }
+        raise PinVerificationError(
+            f"Devin model '{model}' is neither a standalone SWE variant currently marked Free "
+            "nor an operator-enabled metered frontier variant verified in the live catalog")
     if agent == "antigravity":
         try:
             payload = providers.probe(providers.orca(), "agent", "models", "--agent", "antigravity")
@@ -662,7 +690,8 @@ def _readonly_git_write_paths(checkout):
 
 def _launch_devin(model, prompt, checkout, attempt_id, read_only, supervised,
                   verification, artifact_path, evidence_dir, instructions_path,
-                  pin_evidence_path, runner, extra_protected_paths=()):
+                  pin_evidence_path, runner, extra_protected_paths=(),
+                  capacity_admission=None):
     _validate_prompt(prompt)
     attempt = attempt_id or "worker"
     use_sandbox = read_only and not supervised and integrations.write_sandbox_available()
@@ -728,6 +757,7 @@ def _launch_devin(model, prompt, checkout, attempt_id, read_only, supervised,
                          "written without interactive approval"),
         }
     receipt["recovery"] = recovery
+    receipt["capacity_admission"] = capacity_admission
     return receipt
 
 
@@ -844,6 +874,12 @@ def orca_launcher(agent, model, prompt, checkout, *, attempt_id=None, read_only=
         raise UnsupportedIntegration(
             f"unattended {agent} read-only execution requires the verified macOS "
             "sandbox-exec checkout-write boundary; run explicitly supervised instead")
+    # Antigravity hosted launches are always metered: admission validates
+    # before even the read-only catalog probe runs. For Devin the catalog
+    # verdict itself decides whether the exact pin is metered, so its probe
+    # runs first — but admission still validates before the first effect (the
+    # terminal creation), and a governed metered frontier pin without final
+    # admission fails closed rather than silently launching unadmitted.
     bound_admission = None
     if agent == "antigravity":
         bound_admission = _validate_capacity_admission(
@@ -851,11 +887,15 @@ def orca_launcher(agent, model, prompt, checkout, *, attempt_id=None, read_only=
     runner = runner or subprocess.run
     catalog_verifier = catalog_verifier or verify_model_pin
     verification = catalog_verifier(agent, model)
+    if agent == "devin" and verification.get("metered_frontier"):
+        bound_admission = _validate_capacity_admission(
+            capacity_admission, agent, model, prompt, attempt_id)
     if agent == "devin":
         return _launch_devin(model, prompt, checkout, attempt_id, read_only, supervised,
                              verification, artifact_path, evidence_dir, instructions_path,
                              pin_evidence_path, runner,
-                             extra_protected_paths=protected_paths)
+                             extra_protected_paths=protected_paths,
+                             capacity_admission=bound_admission)
     return _launch_antigravity(model, prompt, checkout, attempt_id, read_only, supervised,
                                verification, artifact_path, evidence_dir, instructions_path,
                                pin_evidence_path, runner,

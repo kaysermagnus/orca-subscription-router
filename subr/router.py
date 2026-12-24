@@ -203,6 +203,12 @@ def route(cfg, task=None, capability=None, smart=False, now=None):
                 headroom = min(headroom, st["remaining"] / st["limit"])
         for model, mcfg in sub_cfg.get("models", {}).items():
             free = sub == "devin" and mcfg.get("cost_tier") == "Free"
+            # Governed metered Devin frontier variants bind only to fresh
+            # self-serve quota evidence, which this advisory path never probes.
+            # Manual ACU windows must not advertise them as available capacity;
+            # the orchestrated inventory/admission path is their only route.
+            if mcfg.get("metered_frontier"):
+                continue
             if not ok and not free:
                 continue
             mcaps = set(mcfg.get("capabilities", []))

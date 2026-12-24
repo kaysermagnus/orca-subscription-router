@@ -92,11 +92,21 @@ def assemble(cfg, installed_only=False, now=None):
     # in-memory usage snapshots: never written to the ledger
     extras = unimported_usage(now=now)
     devin_snapshot = []
-    if cfg["subscriptions"].get("devin", {}).get("enabled"):
+    devin_quota_live = None
+    devin_quota_error = None
+    devin_cfg = cfg["subscriptions"].get("devin", {})
+    if devin_cfg.get("enabled"):
         providers.sync_devin(devin_snapshot)
+        if providers.metered_frontier_config(cfg) is not None:
+            try:
+                devin_quota_live = providers.devin_quota(timeout=10)
+            except Exception as exc:
+                devin_quota_error = f"Devin self-serve quota probe failed: {exc or type(exc).__name__}"
 
     inventory = []
     meta = {"warnings": [], "live_error": live.get("error") if isinstance(live, dict) else None}
+    if devin_quota_error:
+        meta["warnings"].append(devin_quota_error)
     for sub, sub_cfg in cfg.get("subscriptions", {}).items():
         if not sub_cfg.get("enabled", True):
             continue
@@ -135,6 +145,41 @@ def assemble(cfg, installed_only=False, now=None):
                                  effort=mcfg.get("level"), frontier_fraction=None,
                                  family="swe", tier="swe", exhausted=False,
                                  swe_family=mcfg.get("family"))
+                elif mcfg.get("metered_frontier"):
+                    # Governed metered Devin frontier: manual ACU windows do
+                    # not bind these variants; only fresh self-serve quota
+                    # evidence makes them admissible.
+                    entry.update(effort=mcfg.get("level"), metered_frontier=True,
+                                 hosted_family=mcfg.get("hosted_family"),
+                                 cost_tier=mcfg.get("cost_tier"),
+                                 manual_evidence=False, exhausted=False,
+                                 verified_free=False)
+                    mf = None
+                    if devin_quota_live is None:
+                        entry["capacity_unmapped"] = True
+                        entry["capacity_blocker"] = (devin_quota_error
+                                                     or "Devin self-serve quota evidence unavailable")
+                    elif model not in devin_quota_live.get("models", {}):
+                        entry["capacity_unmapped"] = True
+                        entry["capacity_blocker"] = "model not bound in Devin self-serve quota evidence"
+                    else:
+                        group = devin_quota_live["models"][model]
+                        buckets = devin_quota_live["groups"].get(group)
+                        if buckets is None:
+                            entry["capacity_unmapped"] = True
+                            entry["capacity_blocker"] = "no resolvable shared quota group"
+                        else:
+                            entry["quota_group"] = group
+                            entry["quota_windows"] = buckets
+                            entry["quota_probe_ts"] = devin_quota_live.get("probe_ts")
+                            lf = min((b["remaining_fraction"] for b in buckets.values()), default=1.0)
+                            mf = lf
+                            if lf <= 0:
+                                entry["exhausted"] = True
+                            resets = [parse_reset_ts(b.get("reset_time")) for b in buckets.values()]
+                            resets = [r for r in resets if r is not None]
+                            entry["conservation"] = {"kind": "fixed", "ts": min(resets) if resets else None}
+                    entry["frontier_fraction"] = mf
                 else:
                     continue  # never use unverified/metered devin variants
             else:

@@ -301,6 +301,12 @@ def select_subscription_fallback(inventory, role, task_caps):
             continue
         if m.get("exhausted"):
             continue
+        # Quota-unmapped metered capacity is unverifiable: it is excluded from
+        # routing exactly like missing quota evidence, never a fallback.
+        if m.get("capacity_unmapped"):
+            continue
+        if m.get("metered_frontier") and m.get("frontier_fraction") is None:
+            continue
         if best is None or (m.get("frontier_fraction") or 0) > (best.get("frontier_fraction") or 0):
             best = m
     return best, "no capable subscription fallback" if best is None else None

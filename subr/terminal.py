@@ -13,6 +13,7 @@ import json
 import math
 import os
 import re
+import sqlite3
 import subprocess
 import time
 
@@ -346,6 +347,37 @@ def normalize_agy_terminal(scan, process, now=None):
     return base
 
 
+def _read_log_tail(path, max_bytes=65536):
+    """Tail of a log file as text; absent/unreadable evidence contributes nothing."""
+    if not isinstance(path, str) or not path or not os.path.isfile(path):
+        return ""
+    try:
+        size = os.path.getsize(path)
+        with open(path, "rb") as f:
+            if size > max_bytes:
+                f.seek(size - max_bytes)
+            return f.read().decode("utf-8", "replace")
+    except OSError:
+        return ""
+
+
+def devin_log_exhaustion(receipt):
+    """Classify high-confidence quota exhaustion in Devin CLI output logs.
+
+    Only the exact launch-pinned stdout/stderr evidence files are consulted,
+    and only tightly patterned usage-limit/quota text reclassifies — bare
+    rate-limit noise never manufactures a capacity-exhausted outcome.
+    """
+    pin = receipt.get("runtime_pin") if isinstance(receipt, dict) else None
+    pin = pin if isinstance(pin, dict) else {}
+    text = ""
+    for key in ("stdout_log", "stderr_log"):
+        text += "\n" + _read_log_tail(pin.get(key))
+    if not text.strip():
+        return None
+    return classify_provider_error(text)
+
+
 def normalize_devin_terminal(process, session):
     """Normalize the Devin terminal outcome from process + session evidence.
 
@@ -409,14 +441,19 @@ def devin_session_probe(receipt, evidence):
             columns = {r[1] for r in db.execute("PRAGMA table_info(sessions)").fetchall()}
             row = db.execute(
                 "SELECT last_activity_at FROM sessions WHERE id=?", (session_id,)).fetchone()
-            # usage extraction is schema-detected, never invented: the verified
-            # local schema carries no counter columns, so absence is the norm —
-            # reservations then reconcile on their estimates (never zero cost).
+            # usage extraction is schema-detected, never invented: when the
+            # journal carries no counters, reservations reconcile on their
+            # estimates (never zero cost).
             usage = None
             if "usage_json" in columns:
                 usage_row = db.execute(
                     "SELECT usage_json FROM sessions WHERE id=?", (session_id,)).fetchone()
                 usage = _devin_usage_counters(usage_row[0] if usage_row else None)
+            if usage is None:
+                tables = {r[0] for r in db.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+                if "message_nodes" in tables:
+                    usage = _devin_message_usage(db, session_id)
         finally:
             db.close()
     except sqlite3.Error:
@@ -450,6 +487,69 @@ def _devin_usage_counters(usage_json):
                 if isinstance(value, (int, float)) and not isinstance(value, bool)
                 and value >= 0 and _finite_counter(value)}
     return counters or None
+
+
+def _devin_message_usage(db, session_id):
+    """Aggregate exact per-message token counters for one Devin session.
+
+    The CLI journal replicates the same assistant message across multiple
+    node rows; counters must dedupe by provider message identity. Identical
+    duplicates count once. Conflicting duplicates are evidence corruption:
+    the whole extraction degrades to None rather than inventing a total.
+    Unparseable rows are skipped — they carry no verified metrics.
+    """
+    try:
+        rows = db.execute(
+            "SELECT chat_message FROM message_nodes WHERE session_id=?", (session_id,)).fetchall()
+    except sqlite3.Error:
+        return None
+    keys = ("input_tokens", "output_tokens", "cache_read_tokens", "cache_creation_tokens")
+    by_message = {}
+    conflict = False
+    for (raw,) in rows:
+        if not isinstance(raw, str):
+            continue
+        try:
+            msg = json.loads(raw)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(msg, dict) or msg.get("role") != "assistant":
+            continue
+        metrics = ((msg.get("metadata") or {}).get("metrics")
+                   if isinstance(msg.get("metadata"), dict) else None)
+        if not isinstance(metrics, dict):
+            continue
+        values = {}
+        found = False
+        for key in keys:
+            value = metrics.get(key)
+            # Token counters are integral evidence. Fractional, non-finite or
+            # negative values are malformed: they contribute nothing rather
+            # than being truncated or crashing the whole extraction.
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                continue
+            if not _finite_counter(value) or value < 0 or int(value) != value:
+                continue
+            values[key] = int(value)
+            found = True
+        if not found:
+            continue
+        message_id = msg.get("message_id")
+        if not isinstance(message_id, str) or not message_id:
+            # No provider identity: the row cannot be deduplicated safely, so
+            # aggregating it could double count. Treat as unverifiable.
+            conflict = True
+            continue
+        if message_id in by_message and by_message[message_id] != values:
+            conflict = True
+            continue
+        by_message[message_id] = values
+    if conflict or not by_message:
+        return None
+    totals = {key: sum(values.get(key, 0) for values in by_message.values()) for key in keys}
+    if not any(totals.values()):
+        return None
+    return totals
 
 
 def normalize_terminal_outcome(agent, row, evidence, checkout, *,
@@ -513,6 +613,20 @@ def normalize_terminal_outcome(agent, row, evidence, checkout, *,
         else:
             session = None
         outcome = normalize_devin_terminal(probed, session or {})
+        if (outcome.get("outcome") == "failed"
+                and outcome.get("error_class") in ("process-exit", "unwitnessed-exit")):
+            # The CLI writes provider exhaustion to its output logs and then
+            # exits without completion evidence. High-confidence usage-limit
+            # text reclassifies the death; anything less stays a plain failure.
+            try:
+                classification = devin_log_exhaustion(receipt)
+            except Exception:
+                classification = None
+            if classification and classification.get("class") == "usage-limit":
+                outcome.update(outcome="capacity-exhausted", error_class="usage-limit",
+                               reset_evidence=classification.get("reset_evidence"),
+                               detail=("worker process exited with high-confidence "
+                                       "usage-limit evidence in the launch logs"))
         if probed.get("exit_observed_ts") is not None:
             outcome["exit_observed_ts"] = probed["exit_observed_ts"]
     else:

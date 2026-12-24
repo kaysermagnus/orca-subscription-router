@@ -1,5 +1,5 @@
 {
-  "_comment": "EDIT limits to match YOUR plans. Tokens are approximate; subr limit set <sub>.<window> <tokens> overrides without editing this file. Windows: h5 = rolling 5-hour block, weekly = rolling 7 days, monthly = calendar month. No API keys, no purchases — only windows you already pay for.",
+  "_comment": "EDIT limits to match YOUR plans. Tokens are approximate; subr limit set <sub>.<window> <tokens> overrides without editing this file. Windows: h5 = rolling 5-hour block, weekly = rolling 7 days, monthly = calendar month. No API keys, no purchases \u2014 only windows you already pay for.",
   "local": {
     "enabled": true,
     "base_url": "http://127.0.0.1:18200/v1",
@@ -175,7 +175,38 @@
         }
       },
       "models": {},
-      "_comment": "Discover free standalone SWE models from Devin CLI. The ACU budget tracks metered usage only."
+      "_comment": "Discover free standalone SWE models from Devin CLI. The ACU budget tracks metered usage only.",
+      "metered_frontier": {
+        "enabled": false,
+        "efforts": [
+          "medium"
+        ],
+        "families": {
+          "claude-opus-5-6": {
+            "family": "anthropic",
+            "tier": "frontier",
+            "preference": 25,
+            "capabilities": [
+              "coding",
+              "reasoning",
+              "long-context",
+              "vision"
+            ]
+          },
+          "gpt-6-3-astra": {
+            "family": "openai",
+            "tier": "frontier",
+            "preference": 25,
+            "capabilities": [
+              "coding",
+              "reasoning",
+              "long-context",
+              "vision"
+            ]
+          }
+        },
+        "_comment": "Governed metered Devin-hosted frontier variants. Disabled in the committed template: enable machine-locally via .state/limits.json config_overlay (never committed). Catalog-verified exact effort variants only; launches require serialized capacity admission bound to fresh self-serve quota evidence."
+      }
     },
     "antigravity": {
       "enabled": true,
@@ -313,7 +344,7 @@
     },
     "hindsight": {
       "enabled": true,
-      "_comment": "OPT-IN Hindsight memory mirror. Runs against the docker container hindsight (ghcr.io/vectorize-io/hindsight, HINDSIGHT_API_LLM_PROVIDER=none — inference-free chunks mode, verified: extraction/reflect unnecessary for this integration, embeddings+reranker local in-image). llm_provider 'none' matches that service. Memory content never leaves local infrastructure: non-local base_url or providers are refused at runtime no matter what this flag says.",
+      "_comment": "OPT-IN Hindsight memory mirror. Runs against the docker container hindsight (ghcr.io/vectorize-io/hindsight, HINDSIGHT_API_LLM_PROVIDER=none \u2014 inference-free chunks mode, verified: extraction/reflect unnecessary for this integration, embeddings+reranker local in-image). llm_provider 'none' matches that service. Memory content never leaves local infrastructure: non-local base_url or providers are refused at runtime no matter what this flag says.",
       "base_url": "http://127.0.0.1:8888",
       "timeout_seconds": 5,
       "llm_provider": "none",
