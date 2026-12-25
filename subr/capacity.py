@@ -241,9 +241,29 @@ def probe_antigravity_quota(timeout=10, probe_fn=providers.probe):
         raise QuotaProbeError(f"fresh Antigravity quota probe failed: {exc or type(exc).__name__}") from exc
 
 
+def probe_devin_quota(timeout=10, probe_fn=providers.devin_quota):
+    """Fetch and normalize fresh Devin self-serve quota evidence."""
+    try:
+        normalized = probe_fn(timeout=timeout)
+        return {"integration": "devin", **normalized}
+    except providers.QuotaEvidenceError as exc:
+        raise QuotaProbeError(f"fresh Devin quota probe failed: {exc}") from exc
+    except Exception as exc:
+        raise QuotaProbeError(f"fresh Devin quota probe failed: {exc or type(exc).__name__}") from exc
+
+
+def probe_integration_quota(integration, timeout=10):
+    """Dispatch a fresh quota probe for a supported metered integration."""
+    if integration == "antigravity":
+        return probe_antigravity_quota(timeout=timeout)
+    if integration == "devin":
+        return probe_devin_quota(timeout=timeout)
+    raise QuotaProbeError(f"no production quota probe is verified for integration {integration}")
+
+
 def fresh_quota_evidence(integration, cache, capacity_policy, probe_fn, now=None):
     """Return cached fresh evidence or perform one bounded live probe."""
-    if integration != "antigravity":
+    if integration not in ("antigravity", "devin"):
         raise QuotaProbeError(f"no production quota probe is verified for integration {integration}")
     now = time.time() if now is None else now
     freshness = (capacity_policy or {}).get("quota_freshness_seconds", 30)
@@ -1037,16 +1057,21 @@ def weighted_usage_units(counters, weights):
 
     Mirrors the admission-estimate unit semantics so conversion rates are
     consistent between estimate and actuals: input-side tokens (input and
-    cache reads) weight as input; generation-side tokens (output and
-    thinking) weight as output. Role/provider estimation factors do NOT
-    apply — they model estimation uncertainty, and actuals are measured.
+    cache creation) weight as input; cache reads are a separate category with
+    their own configurable weight (defaulting conservatively to the input
+    weight, since undercounting measured consumption is the fail-unsafe
+    direction); generation-side tokens (output and thinking) weight as
+    output. Role/provider estimation factors do NOT apply — they model
+    estimation uncertainty, and actuals are measured.
     Unrecognized counter keys never contribute: inventing semantics for
     unknown units is exactly the unconverted-evidence failure mode."""
     input_weight = weights.get("input_token", 1.0)
     output_weight = weights.get("output_token", 1.0)
+    cache_read_weight = weights.get("cache_read_token", input_weight)
     units = 0.0
     units += (_usage_counter(counters, "input_tokens")
-              + _usage_counter(counters, "cache_read_tokens")) * input_weight
+              + _usage_counter(counters, "cache_creation_tokens")) * input_weight
+    units += _usage_counter(counters, "cache_read_tokens") * cache_read_weight
     units += (_usage_counter(counters, "output_tokens")
               + _usage_counter(counters, "thinking_tokens")) * output_weight
     return units

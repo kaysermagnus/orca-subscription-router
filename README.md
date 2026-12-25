@@ -113,6 +113,23 @@ failure-signature loops.
   provider's accounting already nets them out (verified in production
   streams).
 
+### Devin-hosted frontier capacity
+
+Devin free standalone SWE variants remain unmetered workers and never enter
+capacity admission. Non-free Devin-hosted Claude/GPT effort variants are
+metered frontier capacity: they are inventory-eligible only when the operator
+explicitly enables the exact hosted family (`metered_frontier` in the devin
+subscription config, machine-local via `.state/limits.json` `config_overlay`),
+the live `devin models` catalog verifies the exact variant uid, context and
+metered cost evidence, and the read-only `GetUserStatus` account probe binds
+the variant to the account-wide `Devin self-serve quota` shared group with
+fresh daily/weekly remaining fractions. Such launches pass through the same
+serialized admission lifecycle as Antigravity: no valid final admission, no
+launch. Capacity is included-quota-only — prepaid overage credits are
+diagnostic evidence and never count as capacity, so the router can never
+route into automatic paid spend. Free SWE discovery, pinning and launching
+are unchanged.
+
 ### Frontier review conservation
 
 Repeat reviews bind exactly to machine-readable prior coverage instead of

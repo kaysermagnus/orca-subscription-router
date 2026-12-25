@@ -107,7 +107,11 @@ class ProviderTests(unittest.TestCase):
             for family, level in [("swe-2-1", "medium"), ("swe-2-1", "max"), ("swe-2-flash", "medium")]
             for model in [family + "-" + level]
         }
-        with patch("subr.providers.refresh"):
+        # devin_model_families is the live CLI probe; without this patch the
+        # test silently depends on a machine-local devin installation and
+        # diverges on CLI-less hosts (CI), where discovery fails closed.
+        with patch("subr.providers.refresh"), \
+                patch("subr.providers.devin_model_families", return_value=[]):
             for task, expected in [("quick typo", "swe-2-flash-medium"), ("fix a bug", "swe-2-1-medium"),
                                    ("refactor the repo", "swe-2-1-max")]:
                 self.assertEqual(self.invoke("route", "--task", task, "--json")["model"], expected)

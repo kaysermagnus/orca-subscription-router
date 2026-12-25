@@ -42,10 +42,31 @@ def load_config():
             overrides = json.load(f)
     # overrides: {"claude.h5": 44000, ...}
     for key, val in overrides.items():
+        if key == "config_overlay":
+            continue
         sub, _, win = key.partition(".")
         if sub in cfg["subscriptions"] and win in cfg["subscriptions"][sub].get("windows", {}):
             cfg["subscriptions"][sub]["windows"][win]["limit"] = int(val)
+    overlay = overrides.get("config_overlay")
+    if isinstance(overlay, dict):
+        _deep_merge(cfg, overlay)
     return cfg
+
+
+def _deep_merge(base, overlay):
+    """Machine-local config overlay: objects merge recursively, leaves replace.
+
+    Lists replace rather than merge — an operator enablement must never
+    silently union with committed template entries. Only existing config
+    shapes gain values; the overlay cannot invent top-level sections.
+    """
+    for key, value in overlay.items():
+        if key not in base:
+            continue
+        if isinstance(base[key], dict) and isinstance(value, dict):
+            _deep_merge(base[key], value)
+        else:
+            base[key] = value
 
 
 def save_limit_override(key, tokens):
