@@ -835,6 +835,48 @@ class TestCapacityAdmissionDispatch(ExecCase):
                          "launcher-pre-effect")
         self.assertIn("fingerprint", attempt_evidence)  # dispatch evidence preserved
 
+    def test_devin_runtime_preflight_error_releases_reservation_and_records_evidence(self):
+        preflight_evidence = {
+            "method": "devin-cli-daemon-version-preflight",
+            "cli_version": "3000.18.13",
+            "daemon_version": "3000.18.2+older",
+            "compatible": False,
+        }
+
+        def failing_launcher(agent, model, prompt, cwd, **kwargs):
+            if agent == "antigravity":
+                raise launchmod.RuntimePreflightError(
+                    "Devin daemon/CLI version mismatch: daemon 3000.18.2+older, "
+                    "CLI 3000.18.13; run `devin daemon stop`",
+                    evidence=preflight_evidence)
+            return self.launcher(agent, model, prompt, cwd, **kwargs)
+
+        tid, action, detail = supervised_run(
+            self.db, "refactor reporting across services", self.checkout,
+            self.inv, self.pol, failing_launcher)
+        task = TS.get_task(self.db, tid)
+        self.artifact(task, "research")
+        supervised_resume(self.db, task, self.checkout, self.inv, self.pol, failing_launcher)
+        task = TS.get_task(self.db, tid)
+        self.assertEqual(task["state"], "deferred")
+        rows = self.db.execute("SELECT * FROM capacity_reservations").fetchall()
+        self.assertTrue(rows, "metered launch must have created reservations before the preflight close")
+        self.assertEqual({row["status"] for row in rows}, {"released"})
+        for row in rows:
+            evidence = json.loads(row["evidence"])
+            self.assertEqual(evidence["resolution"], "zero-usage-release")
+            proof = evidence["zero_usage_proof"]
+            self.assertEqual(proof["kind"], "pin-verification-pre-effect")
+            self.assertEqual(proof["evidence"]["cli_version"], "3000.18.13")
+            self.assertEqual(proof["evidence"]["daemon_version"], "3000.18.2+older")
+        attempt = self.db.execute(
+            "SELECT status, evidence FROM attempts WHERE task_id=? AND status='pin-unverified'",
+            (tid,)).fetchone()
+        self.assertIsNotNone(attempt)
+        attempt_evidence = json.loads(attempt["evidence"])
+        self.assertEqual(attempt_evidence["capacity_zero_usage_proof"]["evidence"],
+                         preflight_evidence)
+
     def test_receipt_without_final_admission_binding_is_launch_ambiguous(self):
         def unbound_launcher(agent, model, prompt, cwd, **kwargs):
             receipt = self.launcher(agent, model, prompt, cwd, **kwargs)
@@ -2155,6 +2197,98 @@ class TestTerminalOutcomeResume(ExecCase):
         action, _ = self.resume(tid, inv, terminal_probe=probe_state("running"))
         self.assertEqual(len(self.launched), 1)
 
+    def close_terminal_failure(self):
+        tid, inv, row, evidence = self.start_agy()
+        self.write_stream(row, evidence, [agy_init_event(self.checkout),
+                                          agy_result_error("provider exploded")])
+        action, detail = self.resume(tid, inv, terminal_probe=probe_state("running"))
+        self.assertEqual(action, "terminal-failure", detail)
+        task = TS.get_task(self.db, tid)
+        self.assertEqual(task["state"], "blocked")
+        return tid, inv, row, task
+
+    def test_operator_reactivation_reenters_terminal_failure_phase_and_records_evidence(self):
+        tid, inv, row, task = self.close_terminal_failure()
+        reactivated = EX.reactivate_terminal_failure(
+            self.db, task, self.checkout, note="operator inspected terminal: process died before any tool action",
+            confirm_zero_effect=True)
+        self.assertEqual(reactivated["state"], EX.active_state_for_role(reactivated["phase"]))
+        self.assertIn(reactivated["phase"], ("research", "plan"))
+        self.assertIsNone(reactivated["return_phase"])
+        event = self.db.execute(
+            "SELECT actor, kind, data FROM events WHERE task_id=? ORDER BY id DESC LIMIT 1",
+            (tid,)).fetchone()
+        self.assertEqual(event["kind"], "operator-reactivation")
+        self.assertEqual(event["actor"], "user")
+        data = json.loads(event["data"])
+        self.assertEqual(data["attempt_id"], row["id"])
+        self.assertTrue(data["machine_checks"]["artifact_absent"])
+        self.assertTrue(data["machine_checks"]["checkout_unchanged"])
+        self.assertEqual(data["machine_checks"]["mutation_scan"], "empty")
+        self.assertTrue(data["operator_attestation"]["zero_effect_confirmed"])
+        before = len(self.launched)
+        supervised_resume(self.db, reactivated, self.checkout, inv, self.pol, self.launcher)
+        self.assertEqual(len(self.launched), before + 1)
+
+    def test_reactivation_requires_explicit_zero_effect_confirmation_and_note(self):
+        tid, inv, row, task = self.close_terminal_failure()
+        with self.assertRaises(EX.OperatorReactivationError):
+            EX.reactivate_terminal_failure(
+                self.db, task, self.checkout, note="inspected", confirm_zero_effect=False)
+        with self.assertRaises(EX.OperatorReactivationError):
+            EX.reactivate_terminal_failure(
+                self.db, task, self.checkout, note="   ", confirm_zero_effect=True)
+        self.assertEqual(TS.get_task(self.db, tid)["state"], "blocked")
+        count = self.db.execute(
+            "SELECT COUNT(*) c FROM events WHERE task_id=? AND kind='operator-reactivation'",
+            (tid,)).fetchone()["c"]
+        self.assertEqual(count, 0)
+
+    def test_reactivation_refuses_mutating_action_evidence(self):
+        tid, inv, row, evidence = self.start_agy()
+        self.write_stream(row, evidence, [
+            agy_init_event(self.checkout),
+            {"event": "step_update", "step_update": {
+                "conversation_id": "conv-test", "step_type": "tool",
+                "tool_name": "write_file", "step_index": 1, "state": "DONE"}},
+            agy_result_error("provider exploded"),
+        ])
+        action, detail = self.resume(tid, inv, terminal_probe=probe_state("running"))
+        self.assertEqual(action, "terminal-failure", detail)
+        task = TS.get_task(self.db, tid)
+        with self.assertRaisesRegex(EX.OperatorReactivationError, "mutating actions"):
+            EX.reactivate_terminal_failure(
+                self.db, task, self.checkout, note="claimed zero effect",
+                confirm_zero_effect=True)
+        self.assertEqual(TS.get_task(self.db, tid)["state"], "blocked")
+
+    def test_reactivation_refuses_late_artifact_or_checkout_drift(self):
+        tid, inv, row, task = self.close_terminal_failure()
+        evidence = json.loads(row["evidence"])
+        with open(evidence["artifact"], "w") as f:
+            f.write("{}")
+        with self.assertRaisesRegex(EX.OperatorReactivationError, "result artifact"):
+            EX.reactivate_terminal_failure(
+                self.db, task, self.checkout, note="claimed zero effect",
+                confirm_zero_effect=True)
+        os.unlink(evidence["artifact"])
+        with open(os.path.join(self.checkout, "a.py"), "a") as f:
+            f.write("x = 2\n")
+        with self.assertRaisesRegex(EX.OperatorReactivationError, "fingerprint changed"):
+            EX.reactivate_terminal_failure(
+                self.db, task, self.checkout, note="claimed zero effect",
+                confirm_zero_effect=True)
+
+    def test_reactivation_refuses_when_not_blocked_on_terminal_failure(self):
+        tid, inv, row, task = self.close_terminal_failure()
+        reactivated = EX.reactivate_terminal_failure(
+            self.db, task, self.checkout, note="verified zero effect",
+            confirm_zero_effect=True)
+        with self.assertRaisesRegex(EX.OperatorReactivationError, "not blocked"):
+            EX.reactivate_terminal_failure(
+                self.db, reactivated, self.checkout, note="verified again",
+                confirm_zero_effect=True)
+
     def test_observed_exhaustion_shape_closes_capacity_exhausted_without_corrections(self):
         """Regression: verified init, then usage-limit ERROR, no artifact — must not wait forever.
 
@@ -2535,6 +2669,141 @@ def agy_tool_step(name, index=5, state="DONE", conversation="conv-test"):
         "conversation_id": conversation, "step_index": index, "state": state,
         "step_type": "tool", "tool_name": name,
         "tool_info": {"name": name, "parameters": {}}}}
+
+
+class TestOperatorArtifactAcceptance(ExecCase):
+    """Issue #42: operator-accepted invalid artifacts feed downstream briefs."""
+
+    def reach_review(self):
+        tid, action, detail = self.start("refactor reporting across services")
+        self.assertEqual(action, "dispatched", detail)
+        while True:
+            task = TS.get_task(self.db, tid)
+            if task["phase"] == "review":
+                return tid, task
+            role = task["phase"]
+            if role == "implement":
+                with open(os.path.join(self.checkout, "a.py"), "a") as f:
+                    f.write("implementation change\n")
+                self.artifact(task, role, checks=[{"name": "tests", "result": "pass"}])
+            elif role == "checks":
+                self.artifact(task, role, checks=[{"name": "tests", "result": "pass"}])
+            else:
+                self.artifact(task, role)
+            supervised_resume(self.db, task, self.checkout, self.inv, self.pol, self.launcher)
+
+    def contradictory_review(self, tid, task):
+        findings = [{"severity": "blocker", "blocking": True, "path": "a.py",
+                     "summary": "FINDING_MARK: tokenizer recursion drops nested input"}]
+        self.artifact(task, "review", status="success",
+                      checks=[{"name": "tests", "result": "fail", "test": "test_tokenizer"}],
+                      findings=findings,
+                      summary="request changes: three verified findings")
+        row = self.db.execute(
+            "SELECT id, evidence FROM attempts WHERE task_id=? AND status='dispatched' "
+            "ORDER BY started_ts DESC LIMIT 1", (tid,)).fetchone()
+        evidence = json.loads(row["evidence"])
+        with open(evidence["artifact"], "rb") as f:
+            original_bytes = f.read()
+        action, detail = supervised_resume(
+            self.db, task, self.checkout, self.inv, self.pol, self.launcher)
+        task = TS.get_task(self.db, tid)
+        self.assertEqual(task["state"], "blocked", detail)
+        self.assertIn("invalid", action)
+        return row["id"], evidence["artifact"], original_bytes, task
+
+    def test_acceptance_enters_correction_cycle_with_faithful_bookkeeping_and_content(self):
+        tid, task = self.reach_review()
+        attempt_id, artifact, original_bytes, task = self.contradictory_review(tid, task)
+        before_launches = len(self.launched)
+        accepted, action, detail = EX.accept_invalid_artifact(
+            self.db, task,
+            note="review substance is a request-changes verdict; status field misuse only",
+            pol=self.pol)
+        self.assertEqual(accepted["state"], "correcting")
+        self.assertEqual(accepted["corrections_total"], 1)
+        counts = accepted["failure_counts"]
+        if isinstance(counts, str):
+            counts = json.loads(counts)
+        self.assertIn("tests:test_tokenizer", counts)
+        # the acceptance event is the human checkpoint: actor user, rationale recorded
+        event = self.db.execute(
+            "SELECT actor, kind, data FROM events WHERE task_id=? AND "
+            "kind='operator-artifact-acceptance'", (tid,)).fetchone()
+        self.assertIsNotNone(event)
+        self.assertEqual(event["actor"], "user")
+        edata = json.loads(event["data"])
+        self.assertEqual(edata["attempt_id"], attempt_id)
+        self.assertIn("request-changes", edata["rationale"])
+        # the original artifact file is byte-for-byte untouched
+        with open(artifact, "rb") as f:
+            self.assertEqual(f.read(), original_bytes)
+        # the correction dispatch carries the finding content with no manual messaging
+        supervised_resume(self.db, accepted, self.checkout, self.inv, self.pol, self.launcher)
+        self.assertEqual(len(self.launched), before_launches + 1)
+        correct_prompt = self.launched[-1]["prompt"]
+        self.assertIn("FINDING_MARK", correct_prompt)
+        self.assertIn("request changes", correct_prompt)
+
+    def test_without_acceptance_invalid_content_never_reaches_correction_briefs(self):
+        tid, task = self.reach_review()
+        attempt_id, artifact, original_bytes, task = self.contradictory_review(tid, task)
+        evidence = EX.collect_evidence(self.db, TS.orch_root(), task, "correct")
+        self.assertNotIn("FINDING_MARK", evidence.get("failures", ""))
+        self.assertNotIn("request changes", evidence.get("failures", ""))
+
+    def test_acceptance_requires_rationale_and_correct_state(self):
+        tid, task = self.reach_review()
+        attempt_id, artifact, original_bytes, task = self.contradictory_review(tid, task)
+        with self.assertRaises(EX.OperatorAcceptanceError):
+            EX.accept_invalid_artifact(self.db, task, note="  ", pol=self.pol)
+        accepted, action, detail = EX.accept_invalid_artifact(
+            self.db, task, note="sound substance", pol=self.pol)
+        # once the correction cycle has begun the task is no longer blocked on
+        # invalid evidence, so no further acceptance is possible at all
+        with self.assertRaises(EX.OperatorAcceptanceError):
+            EX.accept_invalid_artifact(
+                self.db, accepted, note="again", pol=self.pol)
+        with self.assertRaises(EX.OperatorAcceptanceError):
+            EX.accept_invalid_artifact(
+                self.db, accepted, attempt_id=999999, note="x", pol=self.pol)
+
+    def test_identity_problems_are_not_acceptable(self):
+        tid, task = self.reach_review()
+        # a phase-mismatched artifact is invalid for identity reasons, not a
+        # verdict contradiction: there is nothing trustworthy to reinterpret
+        row = self.db.execute(
+            "SELECT id, evidence FROM attempts WHERE task_id=? AND status='dispatched' "
+            "ORDER BY started_ts DESC LIMIT 1", (tid,)).fetchone()
+        evidence = json.loads(row["evidence"])
+        data = {"schema_version": 1, "task_id": tid, "attempt_id": row["id"],
+                "phase": "implement", "role": "implement", "status": "success",
+                "summary": "wrong phase identity", "decisions": [],
+                "checks": [{"name": "tests", "result": "fail", "test": "t"}],
+                "failures": [], "findings": []}
+        with open(evidence["artifact"], "w") as f:
+            json.dump(data, f)
+        action, detail = supervised_resume(
+            self.db, task, self.checkout, self.inv, self.pol, self.launcher)
+        task = TS.get_task(self.db, tid)
+        self.assertEqual(task["state"], "blocked", detail)
+        with self.assertRaisesRegex(EX.OperatorAcceptanceError, "identity or shape"):
+            EX.accept_invalid_artifact(
+                self.db, task, note="trying", pol=self.pol)
+
+    def test_stale_acceptance_does_not_flow_modified_bytes(self):
+        tid, task = self.reach_review()
+        attempt_id, artifact, original_bytes, task = self.contradictory_review(tid, task)
+        accepted, action, detail = EX.accept_invalid_artifact(
+            self.db, task, note="sound substance", pol=self.pol)
+        # if the artifact file changes after acceptance, the acceptance is stale
+        # and the content no longer flows — the operator accepted exact bytes
+        data = json.loads(original_bytes.decode())
+        data["summary"] = "tampered after acceptance"
+        with open(artifact, "w") as f:
+            json.dump(data, f)
+        evidence = EX.collect_evidence(self.db, TS.orch_root(), accepted, "correct")
+        self.assertNotIn("FINDING_MARK", evidence.get("failures", ""))
 
 
 class TestCapacityFailover(ExecCase):

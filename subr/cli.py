@@ -466,6 +466,62 @@ def cmd_resume(args):
         db.close()
 
 
+def cmd_reactivate(args):
+    ctx = _execution_context(args)
+    if ctx is None:
+        return 1
+    db, cfg, inventory, pol = ctx
+    try:
+        task = taskstore.get_task(db, args.id)
+        if task is None:
+            print(f"error: unknown task {args.id}", file=sys.stderr)
+            return 2
+        try:
+            task = execmod.reactivate_terminal_failure(
+                db, task, os.getcwd(), attempt_id=args.attempt, note=args.note,
+                confirm_zero_effect=args.confirm_zero_effect,
+                actor=args.actor or "user")
+        except (execmod.OperatorReactivationError, taskstore.TransitionError) as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
+        ok, detail = execmod.dispatch(
+            db, task, os.getcwd(), inventory, pol, launchmod.orca_launcher,
+            allow_supervised_read_only=args.supervised_read_only)
+        print(f"{args.id}: operator-reactivation — {detail}")
+        return 0 if ok else 2
+    finally:
+        db.close()
+
+
+def cmd_accept_artifact(args):
+    ctx = _execution_context(args)
+    if ctx is None:
+        return 1
+    db, cfg, inventory, pol = ctx
+    try:
+        task = taskstore.get_task(db, args.id)
+        if task is None:
+            print(f"error: unknown task {args.id}", file=sys.stderr)
+            return 2
+        try:
+            task, action, detail = execmod.accept_invalid_artifact(
+                db, task, attempt_id=args.attempt, note=args.note,
+                actor=args.actor or "user", pol=pol)
+        except (execmod.OperatorAcceptanceError, taskstore.TransitionError) as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
+        print(f"{args.id}: operator-artifact-acceptance — {action}: {detail}")
+        if task["state"] in ("correcting", "diagnosing"):
+            ok, ddetail = execmod.dispatch(
+                db, task, os.getcwd(), inventory, pol, launchmod.orca_launcher,
+                allow_supervised_read_only=args.supervised_read_only)
+            print(f"{args.id}: {ddetail}")
+            return 0 if ok else 2
+        return 0
+    finally:
+        db.close()
+
+
 def cmd_review(args):
     ctx = _execution_context(args)
     if ctx is None:
@@ -989,6 +1045,30 @@ def main(argv=None):
     sp.add_argument("--supervised-read-only", action="store_true",
                     help="confirm you will watch an unsandboxed research/review worker")
     sp.set_defaults(fn=cmd_resume)
+
+    sp = sub.add_parser("reactivate",
+                        help="re-enter a phase blocked by a verified zero-effect terminal process death")
+    sp.add_argument("id")
+    sp.add_argument("--attempt", help="terminal-failure attempt id; defaults to the latest for the task")
+    sp.add_argument("--note", required=True,
+                    help="zero-effect evidence the operator inspected (required and recorded)")
+    sp.add_argument("--confirm-zero-effect", action="store_true",
+                    help="explicitly confirm there was no artifact, checkout mutation or externally visible effect")
+    sp.add_argument("--actor", default=None)
+    sp.add_argument("--supervised-read-only", action="store_true",
+                    help="confirm you will watch an unsandboxed research/review worker")
+    sp.set_defaults(fn=cmd_reactivate)
+
+    sp = sub.add_parser("accept-artifact",
+                        help="reinterpret a contradictory invalid artifact as a failure outcome, feeding its content downstream")
+    sp.add_argument("id")
+    sp.add_argument("--attempt", help="invalid-artifact attempt id; defaults to the latest for the task")
+    sp.add_argument("--note", required=True,
+                    help="operator rationale for the reinterpretation (required and recorded)")
+    sp.add_argument("--actor", default=None)
+    sp.add_argument("--supervised-read-only", action="store_true",
+                    help="confirm you will watch an unsandboxed research/review worker")
+    sp.set_defaults(fn=cmd_accept_artifact)
 
     sp = sub.add_parser("review", help="request independent review of the current diff")
     sp.add_argument("id")

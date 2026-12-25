@@ -240,6 +240,117 @@ class TestModelPinResolution(unittest.TestCase):
         self.assertIn("--no-server", str(cm.exception))
 
 
+class TestDevinRuntimePreflight(unittest.TestCase):
+    def fake_completed(self, stdout, returncode=0, stderr=""):
+        return SimpleNamespace(returncode=returncode, stdout=stdout, stderr=stderr)
+
+    def test_matching_daemon_and_cli_versions_pass_with_evidence(self):
+        def fake_run(cmd, **kwargs):
+            if cmd[1] == "--version":
+                return self.fake_completed("devin 3000.18.13 (ff4183aacc5a)\n")
+            return self.fake_completed(
+                "devin daemon 3000.18.13+ff4183aacc5a running (pid 1), 2 sessions loaded\n")
+
+        evidence = launchmod.devin_runtime_preflight(
+            devin_path="/test/bin/devin", runner=fake_run)
+        self.assertTrue(evidence["compatible"])
+        self.assertTrue(evidence["daemon_running"])
+        self.assertEqual(evidence["cli_version"], "3000.18.13")
+        self.assertEqual(evidence["daemon_version"], "3000.18.13+ff4183aacc5a")
+        self.assertEqual(evidence["method"], "devin-cli-daemon-version-preflight")
+
+    def test_version_mismatch_fails_closed_before_any_launch_with_operator_action(self):
+        def fake_run(cmd, **kwargs):
+            if cmd[1] == "--version":
+                return self.fake_completed("devin 3000.18.13 (ff4183aacc5a)\n")
+            return self.fake_completed("devin daemon 3000.18.2+older running (pid 1)\n")
+
+        with self.assertRaises(launchmod.RuntimePreflightError) as cm:
+            launchmod.devin_runtime_preflight(devin_path="/test/bin/devin", runner=fake_run)
+        self.assertIn("daemon 3000.18.2+older", str(cm.exception))
+        self.assertIn("CLI 3000.18.13", str(cm.exception))
+        self.assertIn("devin daemon stop", str(cm.exception))
+        self.assertFalse(cm.exception.evidence["compatible"])
+        self.assertEqual(cm.exception.evidence["daemon_version"], "3000.18.2+older")
+
+    def test_stopped_daemon_is_not_a_mismatch(self):
+        def fake_run(cmd, **kwargs):
+            if cmd[1] == "--version":
+                return self.fake_completed("devin 3000.18.13\n")
+            return self.fake_completed("devin daemon is not running\n")
+
+        evidence = launchmod.devin_runtime_preflight(
+            devin_path="/test/bin/devin", runner=fake_run)
+        self.assertTrue(evidence["compatible"])
+        self.assertFalse(evidence["daemon_running"])
+
+    def test_version_beyond_excerpt_length_still_parses(self):
+        padding = "x" * 400
+        def fake_run(cmd, **kwargs):
+            if cmd[1] == "--version":
+                return self.fake_completed("devin 3000.18.13\n")
+            return self.fake_completed(
+                padding + "\ndevin daemon 3000.18.2+older running (pid 1)\n")
+        with self.assertRaises(launchmod.RuntimePreflightError) as cm:
+            launchmod.devin_runtime_preflight(devin_path="/test/bin/devin", runner=fake_run)
+        self.assertIn("3000.18.2+older", str(cm.exception))
+
+    def test_stopped_noise_word_never_bypasses_running_daemon_version_check(self):
+        def fake_run(cmd, **kwargs):
+            if cmd[1] == "--version":
+                return self.fake_completed("devin 3000.18.13\n")
+            return self.fake_completed(
+                "devin daemon 3000.18.2+older running (pid 1), 3 sessions loaded, 1 stopped\n")
+        with self.assertRaises(launchmod.RuntimePreflightError) as cm:
+            launchmod.devin_runtime_preflight(devin_path="/test/bin/devin", runner=fake_run)
+        self.assertIn("version mismatch", str(cm.exception))
+
+    def test_positive_running_indicator_dominates_stopped_noise_when_version_unparseable(self):
+        def fake_run(cmd, **kwargs):
+            if cmd[1] == "--version":
+                return self.fake_completed("devin 3000.18.13\n")
+            # no parseable daemon version, noise negation word, but positive
+            # running evidence: fail closed rather than bypassing the check
+            return self.fake_completed(
+                "daemon status: running (pid 42), 3 sessions loaded, 1 stopped\n")
+        with self.assertRaises(launchmod.RuntimePreflightError) as cm:
+            launchmod.devin_runtime_preflight(devin_path="/test/bin/devin", runner=fake_run)
+        self.assertIn("cannot parse the running Devin daemon version", str(cm.exception))
+
+    def test_semver_noise_elsewhere_never_satisfies_or_contradicts_comparison(self):
+        def fake_run(cmd, **kwargs):
+            if cmd[1] == "--version":
+                return self.fake_completed("devin 3000.18.13 (ff4183aacc5a)\n")
+            # a session runtime version appears BEFORE the daemon product line;
+            # the anchored parse must still bind the daemon's own version
+            return self.fake_completed(
+                "session runtime 999.0.1 detailed diagnostics\n"
+                "devin daemon 3000.18.2+older running (pid 1), 2 sessions loaded\n")
+        with self.assertRaises(launchmod.RuntimePreflightError) as cm:
+            launchmod.devin_runtime_preflight(devin_path="/test/bin/devin", runner=fake_run)
+        self.assertIn("3000.18.2+older", str(cm.exception))
+
+    def test_unanchored_stopped_noise_without_liveness_fails_closed(self):
+        def fake_run(cmd, **kwargs):
+            if cmd[1] == "--version":
+                return self.fake_completed("devin 3000.18.13\n")
+            return self.fake_completed("worker session cleanup: 2 workers stopped\n")
+        with self.assertRaises(launchmod.RuntimePreflightError) as cm:
+            launchmod.devin_runtime_preflight(devin_path="/test/bin/devin", runner=fake_run)
+        self.assertIn("cannot parse the running Devin daemon version", str(cm.exception))
+
+    def test_uninspectable_daemon_fails_closed(self):
+        def fake_run(cmd, **kwargs):
+            if cmd[1] == "--version":
+                return self.fake_completed("devin 3000.18.13\n")
+            return self.fake_completed("permission denied\n", returncode=1)
+
+        with self.assertRaises(launchmod.RuntimePreflightError) as cm:
+            launchmod.devin_runtime_preflight(devin_path="/test/bin/devin", runner=fake_run)
+        self.assertIn("cannot inspect Devin daemon runtime version", str(cm.exception))
+
+
+
 class TestCapacityAdmissionLauncherGate(LaunchCase):
     def test_antigravity_refuses_missing_admission_before_catalog_or_launch(self):
         def forbidden_catalog(agent, model):
