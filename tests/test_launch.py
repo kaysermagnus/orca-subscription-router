@@ -427,6 +427,16 @@ class TestLauncherReceipts(LaunchCase):
         self.assertEqual(pin["attempt_id"], "att-1")
         self.assertEqual(pin["checkout"], os.path.realpath(self.checkout))
 
+    def test_mutable_devin_launch_pins_dangerous_permission_mode(self):
+        launchmod.orca_launcher(
+            "devin", "swe-2-1-high", "implement the change", self.checkout,
+            catalog_verifier=catalog_ok, runner=self.runner(self.terminal_success()),
+            **self.metadata())
+        cmd, _ = self.commands[0]
+        shell_command = cmd[cmd.index("--command") + 1]
+        self.assertIn("--permission-mode dangerous", shell_command)
+        self.assertNotIn("--focus", cmd)
+
     def test_terminal_receipt_uses_canonical_worktree_id_when_path_is_denormalized(self):
         receipt = launchmod.orca_launcher(
             "devin", "swe-2-1-high", "inspect the diff", self.checkout,
@@ -529,7 +539,7 @@ class TestLauncherReceipts(LaunchCase):
         parts = shlex.split(cmd[cmd.index("--command") + 1])
         self.assertEqual(parts[0], "/test/bin/devin")
         self.assertNotIn("--process-model", parts)
-        self.assertNotIn("dangerous", parts)
+        self.assertEqual(parts[parts.index("--permission-mode") + 1], "dangerous")
 
     def test_unattended_devin_readonly_requires_os_write_sandbox(self):
         with patch("subr.integrations.write_sandbox_available", return_value=False):

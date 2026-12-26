@@ -841,6 +841,8 @@ def _launch_devin(model, prompt, checkout, attempt_id, read_only, supervised,
         devin_cmd.extend(["--model", model])
         if read_only and supervised:
             devin_cmd.extend(["--permission-mode", "normal"])
+        elif not read_only:
+            devin_cmd.extend(["--permission-mode", "dangerous"])
         devin_cmd.extend(["--", prompt])
         shell_command = shlex.join(devin_cmd)
         _write_pin_evidence(pin_evidence_path, "devin", model, prompt, verification, checkout, attempt)
