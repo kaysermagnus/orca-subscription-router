@@ -33,6 +33,14 @@ MALFORMED_ARTIFACT_GRACE_SECONDS = 2.0
 ARTIFACT_MTIME_GRACE_SECONDS = 2.0
 
 
+class OperatorReactivationError(RuntimeError):
+    """A requested human reactivation does not satisfy the zero-effect contract."""
+
+
+class OperatorAcceptanceError(RuntimeError):
+    """A requested operator acceptance of an invalid artifact is not admissible."""
+
+
 def new_attempt_id():
     return "att-" + uuid.uuid4().hex[:8]
 
@@ -212,7 +220,11 @@ def finish_terminal_attempt(db, attempt_id, status, usage=None, evidence=None,
 
 
 def zero_usage_proof(kind, error):
-    return {"kind": kind, "error": str(error), "authoritative": "launcher-pre-effect-contract"}
+    proof = {"kind": kind, "error": str(error), "authoritative": "launcher-pre-effect-contract"}
+    evidence = getattr(error, "evidence", None)
+    if isinstance(evidence, dict) and evidence:
+        proof["evidence"] = evidence
+    return proof
 
 
 def latest_task(db, task_id):
@@ -644,6 +656,12 @@ def write_instructions(path, brief, artifact_target, role, read_only,
         "\"summary\": ..., \"decisions\": [...], \"checks\": [{\"name\": ..., "
         "\"result\": \"pass|fail|error\", \"test\": ..., \"error_class\": ...}], "
         "\"failures\": [...], \"findings\": [...]" + coverage_clause + "}",
+        "",
+        "The status field reflects the phase outcome, not whether you finished writing:",
+        "a result whose own checks fail or which carries blocking findings is NEVER",
+        "success — a review that requests changes is a failed outcome. A success claim",
+        "contradicted by your own evidence is rejected as invalid completion evidence",
+        "and the work does not count.",
     ]
     if role == "review":
         lines += [
@@ -1379,18 +1397,66 @@ def dispatch(db, task, checkout, inventory, pol, launcher, root=None, now=None,
         detail += " (SUPERVISED read-only launch: no enforceable sandbox; watch the focused worker)"
     return True, detail
 
+def artifact_acceptances(db, task_id):
+    """Operator-accepted invalid artifacts: attempt_id -> sha256 of the accepted bytes.
+
+    The acceptance event is the only authority: content is reinterpreted exactly
+    as it existed when the operator inspected it, so a later-modified artifact
+    file never silently flows downstream under a stale acceptance."""
+    rows = db.execute(
+        "SELECT data FROM events WHERE task_id=? AND kind='operator-artifact-acceptance' "
+        "ORDER BY id", (task_id,)).fetchall()
+    accepted = {}
+    for row in rows:
+        try:
+            data = json.loads(row["data"] or "{}")
+        except json.JSONDecodeError:
+            continue
+        if data.get("attempt_id") and data.get("artifact_sha256"):
+            accepted[data["attempt_id"]] = data["artifact_sha256"]
+    return accepted
+
+
 def collect_evidence(db, root, task, role, checkout=None, diff_text=None):
     """Assemble phase evidence from prior validated artifacts in this task.
-    The planner's output reaches the implementer; failures reach corrections."""
+    The planner's output reaches the implementer; failures reach corrections.
+
+    Invalid artifacts never reach downstream briefs on their own — validation
+    is never weakened. The single exception is explicit operator acceptance:
+    when a human checkpoint reinterprets a contradictory artifact with a
+    recorded rationale, the accepted content feeds downstream phases exactly
+    as validated failure content would, bound to the sha256 of the bytes the
+    operator actually inspected. The original file is never modified."""
     evidence = {}
     rows = db.execute(
-        "SELECT id, role, evidence FROM attempts WHERE task_id=? AND status IN ('success','failed') "
+        "SELECT id, role, status, evidence FROM attempts WHERE task_id=? "
+        "AND status IN ('success','failed','invalid-artifact') "
         "ORDER BY started_ts", (task["id"],)).fetchall()
+    accepted = artifact_acceptances(db, task["id"])
     decisions, failures, check_results = [], [], []
     for row in rows:
         meta = json.loads(row["evidence"] or "{}")
         target = meta.get("artifact")
-        data = read_artifact(target) if target else None
+        accepted_failure = False
+        if row["status"] == "invalid-artifact":
+            want = accepted.get(row["id"])
+            if not want or not target:
+                continue
+            raw = read_regular_file(target)
+            if raw is None or hashlib.sha256(raw).hexdigest() != want:
+                continue
+            try:
+                data = json.loads(raw.decode())
+            except (UnicodeDecodeError, RecursionError, json.JSONDecodeError):
+                continue
+            if not isinstance(data, dict):
+                continue
+            # operator acceptance is always a reinterpretation as a failure
+            # outcome (a request-changes verdict); the contradiction in the
+            # original bytes is exactly what the human checkpoint overrode
+            accepted_failure = True
+        else:
+            data = read_artifact(target) if target else None
         if not data:
             continue
         if row["role"] == "plan" and data.get("summary"):
@@ -1399,9 +1465,16 @@ def collect_evidence(db, root, task, role, checkout=None, diff_text=None):
             decisions.append(str(d))
         for c in data.get("checks", []):
             check_results.append(f"{c.get('name')}: {c.get('result')}")
-        if data.get("status") == "failed":
+        if data.get("status") == "failed" or accepted_failure:
             sigs = "; ".join(f.get("summary", "") for f in data.get("failures", []) if isinstance(f, dict))
-            failures.append(f"{row['role']} attempt failed: {data.get('summary', '')} {sigs}".strip())
+            finding_text = "; ".join(
+                str(f.get("summary") or f.get("title") or "")
+                for f in data.get("findings", []) if isinstance(f, dict)
+                if str(f.get("summary") or f.get("title") or ""))
+            line = f"{row['role']} attempt failed: {data.get('summary', '')} {sigs}".strip()
+            if finding_text:
+                line += f" | findings: {finding_text}"
+            failures.append(line)
     if decisions:
         evidence["decisions"] = "\n".join(dict.fromkeys(decisions))
     if failures:
@@ -1644,6 +1717,269 @@ def reactivate_return_phase(db, task, kind, data=None):
     TS.transition(db, task["id"], task["version"], "coordinator", kind,
                   data or {"return_phase": back}, state=state, phase=back,
                   return_phase=None, next_action=f"dispatch {back}")
+    return TS.get_task(db, task["id"])
+
+
+def accept_invalid_artifact(db, task, attempt_id=None, note=None,
+                            actor="user", pol=None, now=None):
+    """Operator reinterpretation of a formally invalid artifact as a failure outcome.
+
+    Validation is never weakened: the artifact remains formally invalid, the
+    original file is byte-for-byte untouched, and only the human checkpoint can
+    perform this reinterpretation — always with a recorded rationale. The
+    operator may reinterpret only verdict contradictions (a success claim
+    contradicted by the artifact's own failing checks or blocking findings);
+    identity, binding or shape problems mean there is nothing trustworthy to
+    accept. The accepted bytes are sha256-bound so downstream evidence carries
+    exactly what the operator inspected. Faithful bookkeeping then runs through
+    the ordinary reconcile path — failure signatures, correction caps and
+    corrections_total are accounted exactly as for a validated failure.
+    """
+    now = time.time() if now is None else now
+    if pol is None:
+        pol = P.load_policy()
+    if not note or not str(note).strip():
+        raise OperatorAcceptanceError(
+            "acceptance requires --note recording the operator's rationale")
+    if task["state"] != "blocked":
+        raise OperatorAcceptanceError(
+            f"task is {task['state']}, not blocked on invalid completion evidence")
+    rows = db.execute(
+        "SELECT kind, data FROM events WHERE task_id=? ORDER BY id DESC", (task["id"],)).fetchall()
+    blocking = None
+    for event in rows:
+        if event["kind"] in RECOVERY_BLOCKING_EVENTS:
+            blocking = event
+            break
+    if blocking is None or blocking["kind"] != "invalid-artifact":
+        raise OperatorAcceptanceError(
+            "task is not blocked on an invalid-artifact transition")
+    if attempt_id:
+        row = db.execute(
+            "SELECT * FROM attempts WHERE id=? AND task_id=?", (attempt_id, task["id"])).fetchone()
+    else:
+        row = db.execute(
+            "SELECT * FROM attempts WHERE task_id=? AND status='invalid-artifact' "
+            "ORDER BY ended_ts DESC, started_ts DESC LIMIT 1", (task["id"],)).fetchone()
+    if row is None:
+        raise OperatorAcceptanceError("no invalid-artifact attempt exists for this task")
+    if row["status"] != "invalid-artifact":
+        raise OperatorAcceptanceError(
+            f"attempt {row['id']} is {row['status']}, not invalid-artifact")
+    if row["id"] in artifact_acceptances(db, task["id"]):
+        raise OperatorAcceptanceError(
+            f"attempt {row['id']} already carries an operator acceptance")
+
+    try:
+        meta = json.loads(row["evidence"] or "{}")
+    except json.JSONDecodeError:
+        meta = {}
+    if not isinstance(meta, dict):
+        meta = {}
+    target = meta.get("artifact")
+    raw = read_regular_file(target) if target else None
+    if raw is None:
+        raise OperatorAcceptanceError(
+            "artifact file is missing or unreadable; there is no content to accept")
+    digest = hashlib.sha256(raw).hexdigest()
+    try:
+        data = json.loads(raw.decode())
+    except (UnicodeDecodeError, RecursionError, json.JSONDecodeError):
+        raise OperatorAcceptanceError(
+            "artifact is not parseable JSON; there is no content to accept")
+    if not isinstance(data, dict):
+        raise OperatorAcceptanceError("artifact is not a JSON object; there is no content to accept")
+    problems = contexts.validate_result_artifact(
+        data, task["id"], row["id"], expected_phase=row["phase"], expected_role=row["role"])
+    non_verdict = [p for p in problems if not p.startswith("success contradicts")]
+    if non_verdict:
+        raise OperatorAcceptanceError(
+            "only verdict contradictions can be operator-accepted; this artifact has "
+            "identity or shape problems: " + "; ".join(non_verdict))
+    if not problems:
+        raise OperatorAcceptanceError(
+            "artifact validates cleanly; there is no contradiction to reinterpret")
+
+    payload = {
+        "attempt_id": row["id"],
+        "role": row["role"],
+        "phase": row["phase"],
+        "artifact": target,
+        "artifact_sha256": digest,
+        "rationale": str(note).strip(),
+        "reinterpreted_as": "failed",
+        "contradiction": problems,
+        "summary": data.get("summary", ""),
+    }
+    with TS.write_transaction(db):
+        # the human decision is durable BEFORE the coordinator acts on it, and
+        # both live in one write unit: a crash between them never leaves a
+        # correction cycle whose acceptance evidence is missing
+        TS.transition(db, task["id"], task["version"], actor,
+                      "operator-artifact-acceptance", payload)
+        fresh = TS.get_task(db, task["id"])
+        reinterpreted = dict(data)
+        reinterpreted["status"] = "failed"
+        reinterpreted["summary"] = (
+            str(data.get("summary", "")) + " [operator-accepted as a failure outcome: "
+            + str(note).strip() + "]").strip()
+        action, detail = reconcile(db, fresh, reinterpreted, pol, now=now)
+    return TS.get_task(db, task["id"]), action, detail
+
+
+RECOVERY_BLOCKING_EVENTS = {
+    "terminal-failure", "missing-completion-evidence", "invalid-artifact",
+    "integrity-violation", "pin-mismatch", "pin-unverified",
+}
+
+
+def _terminal_failure_reactivation_candidate(db, task, attempt_id=None):
+    if task["state"] != "blocked":
+        raise OperatorReactivationError(
+            f"task is {task['state']}, not blocked on a terminal failure")
+    if task.get("return_phase"):
+        raise OperatorReactivationError(
+            "task already has a recorded return phase; use resume rather than reactivation")
+    rows = db.execute(
+        "SELECT kind, data FROM events WHERE task_id=? ORDER BY id DESC", (task["id"],)).fetchall()
+    blocking = None
+    for event in rows:
+        if event["kind"] in RECOVERY_BLOCKING_EVENTS:
+            blocking = event
+            break
+    if blocking is None or blocking["kind"] != "terminal-failure":
+        raise OperatorReactivationError("task is not blocked on a terminal-failure transition")
+    if attempt_id:
+        row = db.execute(
+            "SELECT * FROM attempts WHERE id=? AND task_id=?", (attempt_id, task["id"])).fetchone()
+    else:
+        row = db.execute(
+            "SELECT * FROM attempts WHERE task_id=? AND status='terminal-failure' "
+            "ORDER BY ended_ts DESC, started_ts DESC LIMIT 1", (task["id"],)).fetchone()
+    if row is None:
+        raise OperatorReactivationError("no terminal-failure attempt exists for this task")
+    if row["status"] != "terminal-failure":
+        raise OperatorReactivationError(
+            f"attempt {row['id']} is {row['status']}, not terminal-failure")
+    if pending_attempt(db, task["id"]) is not None:
+        raise OperatorReactivationError("a pending or launch-ambiguous attempt still exists")
+    try:
+        blocking_data = json.loads(blocking["data"] or "{}")
+    except json.JSONDecodeError:
+        raise OperatorReactivationError(
+            "effect evidence is ambiguous: the blocking terminal-failure event payload is not parseable")
+    if not isinstance(blocking_data, dict):
+        raise OperatorReactivationError(
+            "effect evidence is ambiguous: the blocking terminal-failure event payload is not a JSON object")
+    return row, blocking_data
+
+
+def validate_zero_effect_reactivation(db, task, row, checkout, root=None):
+    """Machine-check the parts of zero effect the coordinator can prove.
+
+    The human operator remains the authority for externally visible effects,
+    exactly as a checkpointed handoff is a human decision. This validator is
+    deliberately fail-closed about what the machine can contradict: an artifact
+    appearing after close, mutation evidence, corrupt scan evidence, a missing
+    dispatch fingerprint, or any checkout drift all make the death ambiguous.
+    """
+    root = root or TS.orch_root()
+    try:
+        evidence = json.loads(row["evidence"] or "{}")
+    except json.JSONDecodeError:
+        raise OperatorReactivationError(
+            "effect evidence is ambiguous: attempt evidence is not parseable")
+    if not isinstance(evidence, dict):
+        raise OperatorReactivationError(
+            "effect evidence is ambiguous: attempt evidence is not a JSON object")
+    machine = {
+        "attempt_id": row["id"],
+        "attempt_status": row["status"],
+        "role": row["role"],
+        "agent": row["agent"],
+        "model": row["model"],
+    }
+    expected_target = artifact_path(root, task["repo_id"], task["id"], row["id"])
+    machine["expected_artifact"] = expected_target
+    if os.path.lexists(expected_target):
+        raise OperatorReactivationError(
+            "effect evidence is ambiguous: a result artifact now exists at the assigned path")
+    machine["artifact_absent"] = True
+
+    outcome = evidence.get("terminal_outcome")
+    outcome = outcome if isinstance(outcome, dict) else {}
+    machine["terminal_outcome"] = {
+        "outcome": outcome.get("outcome"),
+        "method": outcome.get("method"),
+        "detail": outcome.get("detail"),
+        "terminal_ts": outcome.get("terminal_ts"),
+    }
+    mutating = outcome.get("mutating_actions") or []
+    if mutating:
+        raise OperatorReactivationError(
+            "effect evidence is ambiguous: terminal evidence records mutating actions")
+    machine["mutating_actions"] = []
+    if outcome.get("scan_error"):
+        raise OperatorReactivationError(
+            "effect evidence is ambiguous: terminal mutation scan is incomplete")
+    malformed = outcome.get("malformed_events") or 0
+    if malformed:
+        raise OperatorReactivationError(
+            "effect evidence is ambiguous: terminal evidence contains malformed events")
+    machine["mutation_scan"] = ("empty" if outcome.get("method") == "agy-stream-json"
+                                else "unavailable; operator attestation required")
+
+    expected = {"head": evidence.get("head"), "fingerprint": evidence.get("fingerprint")}
+    if not expected["head"] or not expected["fingerprint"]:
+        raise OperatorReactivationError(
+            "effect evidence is ambiguous: dispatch lacks coordinator checkout fingerprint evidence")
+    ok, detail = contexts.verify_checkpoint(checkout, expected)
+    machine["checkout_verification"] = detail
+    machine["head"] = expected["head"]
+    machine["fingerprint"] = expected["fingerprint"]
+    if not ok:
+        raise OperatorReactivationError(
+            "effect evidence is ambiguous: checkout fingerprint changed since dispatch")
+    machine["checkout_unchanged"] = True
+    return machine, evidence, outcome
+
+
+def reactivate_terminal_failure(db, task, checkout, attempt_id=None, note=None,
+                                confirm_zero_effect=False, actor="user", root=None):
+    """Explicit operator re-entry after a verified zero-effect process death.
+
+    This is never an automatic retry. The operator must positively confirm zero
+    effect and supply the evidence they inspected; the machine additionally
+    verifies artifact absence, mutation-scan cleanliness and an unchanged
+    checkout fingerprint before recording the user-actor transition.
+    """
+    if not confirm_zero_effect:
+        raise OperatorReactivationError(
+            "reactivation requires explicit --confirm-zero-effect; silent retry is never allowed")
+    if not note or not str(note).strip():
+        raise OperatorReactivationError(
+            "reactivation requires --note describing the zero-effect evidence inspected")
+    row, blocking = _terminal_failure_reactivation_candidate(db, task, attempt_id=attempt_id)
+    machine, evidence, outcome = validate_zero_effect_reactivation(
+        db, task, row, checkout, root=root)
+    role = row["role"]
+    payload = {
+        "attempt_id": row["id"],
+        "role": role,
+        "phase": row["phase"],
+        "blocking_event": blocking,
+        "machine_checks": machine,
+        "operator_attestation": {
+            "actor": actor,
+            "zero_effect_confirmed": True,
+            "note": str(note).strip(),
+            "scope": ("checkout absence/fingerprint machine-verified; externally visible "
+                      "effects attested by the operator"),
+        },
+    }
+    TS.transition(db, task["id"], task["version"], actor, "operator-reactivation",
+                  payload, state=active_state_for_role(role), phase=role,
+                  owner=None, return_phase=None, next_action=f"dispatch {role}")
     return TS.get_task(db, task["id"])
 
 

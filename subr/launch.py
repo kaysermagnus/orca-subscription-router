@@ -44,6 +44,14 @@ class PinVerificationError(LaunchError):
     """The exact model pin could not be verified against a live catalog."""
 
 
+class RuntimePreflightError(PinVerificationError):
+    """The agent runtime verifiably cannot start a worker turn."""
+
+    def __init__(self, message, evidence=None):
+        super().__init__(message)
+        self.evidence = evidence or {}
+
+
 class PinMismatchError(LaunchError):
     """Post-launch evidence contradicts the requested model pin."""
 
@@ -175,6 +183,107 @@ def devin_executable():
     return executable_path("devin", "Devin")
 
 
+def _parse_devin_version(text):
+    """Version evidence anchored to the devin product line, never bare semver noise.
+
+    Observed formats are single-purpose lines — ``devin 3000.18.13 (hash)`` for the
+    CLI and ``devin daemon 3000.18.13+hash running (pid N), N sessions loaded`` for
+    the daemon — so the version immediately follows the product token at line
+    start. Session, model or runtime versions elsewhere in a status report are
+    not the CLI/daemon version: noise must neither satisfy nor contradict the
+    comparison."""
+    match = re.search(
+        r"(?im)^devin\s+(?:daemon\s+)?(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?)\b",
+        text or "")
+    if not match:
+        return None
+    return match.group(1)
+
+
+def _version_core(version):
+    return (version or "").split("+", 1)[0]
+
+
+def devin_runtime_preflight(devin_path=None, runner=None, timeout=8):
+    """Verify the Devin daemon and CLI can start a turn together.
+
+    A running daemon behind the CLI version blocks new sessions before prompt
+    submission. The check is read-only and returns structured evidence when the
+    runtime is usable; mismatch or uninspectable runtime state fails closed.
+    """
+    path = devin_path or devin_executable()
+    runner = runner or subprocess.run
+    evidence = {
+        "method": "devin-cli-daemon-version-preflight",
+        "devin_path": path,
+        "checked_ts": time.time(),
+    }
+    commands = {
+        "cli": [path, "--version"],
+        "daemon": [path, "daemon", "status"],
+    }
+    texts = {}
+    for name, cmd in commands.items():
+        try:
+            out = runner(cmd, capture_output=True, timeout=timeout)
+        except (OSError, subprocess.SubprocessError) as exc:
+            evidence[f"{name}_error"] = str(exc)
+            raise RuntimePreflightError(
+                f"cannot inspect Devin {name} runtime version: {exc}", evidence) from exc
+        evidence[f"{name}_command"] = cmd
+        evidence[f"{name}_returncode"] = out.returncode
+        text = (_decode(out.stdout) + "\n" + _decode(out.stderr)).strip()
+        # parsing consumes the full output; only the stored evidence is truncated
+        texts[name] = text
+        evidence[f"{name}_output_excerpt"] = text[:240]
+        if out.returncode != 0:
+            raise RuntimePreflightError(
+                f"cannot inspect Devin {name} runtime version (exit {out.returncode}): "
+                f"{text[:160] or 'no output'}", evidence)
+
+    cli_version = _parse_devin_version(texts["cli"])
+    if not cli_version:
+        raise RuntimePreflightError(
+            "cannot parse the Devin CLI version; runtime launch capability is unverifiable",
+            evidence)
+    evidence["cli_version"] = cli_version
+
+    daemon_text = texts["daemon"]
+    daemon_version = _parse_devin_version(daemon_text)
+    if not daemon_version:
+        # the not-running bypass exists only when no version evidence exists at
+        # all: a parseable version IS the running daemon reporting itself. And
+        # even then a positive running indicator anywhere in the output (a pid
+        # line, loaded sessions) dominates negation words that may be noise
+        # from session summaries — doubt always fails closed, never open
+        lowered = daemon_text.lower()
+        positive_running = (re.search(r"running\s*\(pid", lowered) is not None
+                            or "sessions loaded" in lowered)
+        # anchored to the explicit daemon state line observed in practice
+        # ("devin daemon is not running"): state words anywhere else in the
+        # output — session summaries, worker noise — are not daemon state
+        negated = re.search(
+            r"(?im)^devin\s+daemon\s+is\s+(?:not\s+running|stopped)\b", daemon_text) is not None
+        if negated and not positive_running:
+            evidence["daemon_running"] = False
+            evidence["compatible"] = True
+            evidence["detail"] = "no stale running daemon; a new launch starts the current CLI runtime"
+            return evidence
+        raise RuntimePreflightError(
+            "cannot parse the running Devin daemon version; runtime launch capability is unverifiable",
+            evidence)
+    evidence.update(daemon_running=True, daemon_version=daemon_version)
+    if _version_core(daemon_version) != _version_core(cli_version):
+        evidence["compatible"] = False
+        raise RuntimePreflightError(
+            "Devin daemon/CLI version mismatch: "
+            f"daemon {daemon_version}, CLI {cli_version}. New sessions can freeze before "
+            "prompt submission; run `devin daemon stop` and retry — the daemon restarts "
+            "at the CLI version on demand.", evidence)
+    evidence["compatible"] = True
+    return evidence
+
+
 def _require_devin_launch_capabilities():
     try:
         out = subprocess.run([devin_executable(), "--help"], capture_output=True, timeout=12)
@@ -278,6 +387,7 @@ def resolve_antigravity_cli_model(model, entry, cli_models):
 def verify_model_pin(agent, model):
     """Validate the exact pinned model against live provider catalogs."""
     if agent == "devin":
+        runtime_preflight = devin_runtime_preflight()
         _require_devin_launch_capabilities()
         try:
             models = providers.free_swe_models()
@@ -295,6 +405,7 @@ def verify_model_pin(agent, model):
                 "level": entry.get("level"),
                 "max_context_tokens": entry.get("max_context_tokens"),
                 "devin_path": devin_executable(),
+                "runtime_preflight": runtime_preflight,
             }
         # Governed metered frontier: exact catalog verification plus explicit
         # operator opt-in. Both must hold; catalog presence alone is never
@@ -322,6 +433,7 @@ def verify_model_pin(agent, model):
                     "cost_summary": variant.get("cost_summary"),
                     "max_context_tokens": variant.get("max_context_tokens"),
                     "devin_path": devin_executable(),
+                    "runtime_preflight": runtime_preflight,
                 }
         raise PinVerificationError(
             f"Devin model '{model}' is neither a standalone SWE variant currently marked Free "

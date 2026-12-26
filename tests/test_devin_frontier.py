@@ -395,6 +395,7 @@ class PinVerificationTests(unittest.TestCase):
              patch("subr.launch.providers.governed_devin_frontier_model", return_value=governed), \
              patch("subr.launch.providers.devin_catalog_variants", return_value=variants), \
              patch("subr.launch._require_devin_launch_capabilities"), \
+             patch("subr.launch.devin_runtime_preflight", return_value={"compatible": True}), \
              patch("subr.launch.devin_executable", return_value="/test/bin/devin"):
             verification = launchmod.verify_model_pin("devin", "claude-opus-5-6-medium")
         self.assertTrue(verification["metered_frontier"])
@@ -402,11 +403,13 @@ class PinVerificationTests(unittest.TestCase):
         self.assertEqual(verification["family"], "anthropic")
         self.assertEqual(verification["hosted_family"], "claude-opus-5-6")
         self.assertEqual(verification["max_context_tokens"], 1000000)
+        self.assertEqual(verification["runtime_preflight"], {"compatible": True})
 
     def test_unconfigured_metered_model_fails_closed(self):
         with patch("subr.launch.providers.free_swe_models", return_value={}), \
              patch("subr.launch.providers.governed_devin_frontier_model", return_value=None), \
-             patch("subr.launch._require_devin_launch_capabilities"):
+             patch("subr.launch._require_devin_launch_capabilities"), \
+             patch("subr.launch.devin_runtime_preflight", return_value={"compatible": True}):
             with self.assertRaises(launchmod.PinVerificationError):
                 launchmod.verify_model_pin("devin", "claude-opus-5-6-medium")
 
@@ -419,7 +422,8 @@ class PinVerificationTests(unittest.TestCase):
         with patch("subr.launch.providers.free_swe_models", return_value={}), \
              patch("subr.launch.providers.governed_devin_frontier_model", return_value=governed), \
              patch("subr.launch.providers.devin_catalog_variants", return_value=variants), \
-             patch("subr.launch._require_devin_launch_capabilities"):
+             patch("subr.launch._require_devin_launch_capabilities"), \
+             patch("subr.launch.devin_runtime_preflight", return_value={"compatible": True}):
             with self.assertRaises(launchmod.PinVerificationError):
                 launchmod.verify_model_pin("devin", "claude-opus-5-6-medium")
 
@@ -433,7 +437,8 @@ class PinVerificationTests(unittest.TestCase):
         with patch("subr.launch.providers.free_swe_models", return_value={}), \
              patch("subr.launch.providers.governed_devin_frontier_model", return_value=governed), \
              patch("subr.launch.providers.devin_catalog_variants", return_value=variants), \
-             patch("subr.launch._require_devin_launch_capabilities"):
+             patch("subr.launch._require_devin_launch_capabilities"), \
+             patch("subr.launch.devin_runtime_preflight", return_value={"compatible": True}):
             with self.assertRaises(launchmod.PinVerificationError):
                 launchmod.verify_model_pin("devin", "claude-opus-5-6-medium")
 
