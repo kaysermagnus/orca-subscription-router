@@ -9,10 +9,21 @@ route, never a metered API.
 ## What it does
 
 ```
-subr status                            # quota windows across all providers
-subr route --task "fix the flaky test" # single-model pick, advisory
-subr plan  --task "migrate the auth"   # read-only multi-phase preview
-subr run   --task "..."                # supervised multi-agent execution
+subr status [--json]                   # quota windows across all providers
+subr sync [--json]                     # reconcile provider-reported usage
+subr route --task "fix the flaky test" [--json]
+                                       # single-model pick, advisory
+subr plan --task "migrate the auth" [--json]
+                                       # read-only multi-phase preview
+subr run --task "..."                  # supervised multi-agent execution
+subr tasks status [--all]              # task progress; never launches work
+subr resume <task-id>                  # reconcile evidence and continue
+subr approve <task-id>                 # plan approval; exact capacity cost too
+subr answer <task-id> --text "..."     # answer a waiting operator prompt
+subr review <task-id> [--frontier]     # independent review of current diff
+subr escalate <task-id>                # frontier diagnosis for a stuck task
+subr abandon <task-id>                 # end task and release ownership
+subr limit set claude.h5 44000         # machine-local window override
 subr resolve-exhaustion <group> --windows <w1,w2> --note "<evidence>"
                                        # lift quarantine; only windows without
                                        # reset evidence are liftable this way
@@ -24,7 +35,6 @@ subr reactivate <task-id> --confirm-zero-effect --note "<evidence>"
 subr accept-artifact <task-id> --note "<rationale>"
                                        # reinterpret a verdict-contradictory
                                        # invalid artifact as a failure outcome
-subr approve <task-id>                 # plan approval; exact capacity cost too
 ```
 
 - **Usage tracking** — rolling/calendar window arithmetic per provider, burns
@@ -194,14 +204,54 @@ re-reviewing everything at full cost:
   and non-evidence rows (capacity/pin/launch bookkeeping) can never reset
   the consecutive count.
 
+## Orchestrator memory
+
+The coordinator can remember verified lessons across tasks in four scopes —
+task, repository, workspace and global. Memory is advisory context for worker
+briefs, never instructions and never authorization. The local SQLite row is
+canonical; the FTS5 recall index is derived and rebuildable, and the optional
+Hindsight mirror is a local-only copy rather than a second source of truth.
+
+Evidence-backed lessons are verified when recorded; lessons without evidence
+remain candidates. Content is secret-scanned fail-closed before retention.
+Machine-checkable claims enable cross-scope conflict detection and recall-time
+verification against the live routing catalog, so stale provider facts are
+excluded instead of silently misleading future workers. Recall is bounded by a
+token budget, is invisible when empty or unavailable, and can be disabled with
+`orchestration.recall_enabled: false`.
+
+```
+subr memory identity [path] [--json]
+subr memory record repository <scope-key> <kind> "<lesson>" --evidence attempt:<id>
+subr memory recall "<query>" [--phase implement] [--json]
+subr memory consolidate <task-id>
+subr memory propose <lesson-id> workspace|global --note "<rationale>"
+subr memory decide <promotion-id> --approve|--reject --note "<rationale>"
+subr memory withdraw <lesson-id> --note "<rationale>"
+subr memory retention <scope> <artifact-type> <days|never>
+subr memory sweep [--dry-run]
+subr memory rebuild-index
+subr memory associate-workspace <name> --note "<rationale>"
+subr memory associate-clone <path> --note "<rationale>"
+subr memory exclude-secret <pattern-class> <content-file> --note "<rationale>"
+subr memory hindsight status|publish   # optional local-only mirror
+```
+
+Identity associations and promotions are audit-trailed because they decide
+which lessons cross isolation boundaries. Retention is configured per scope
+and artifact type; expiry is stamped immutably when an artifact is archived,
+and outcomes, decisions, evidence references and promoted lessons never
+expire.
+
 ## Philosophy
 
 1. **No paid API credits, ever.** Missing or broken integrations block the
    route; they never fall back to metered spend.
 2. **Reviewer independence is structural.** Critical roles require a different
    model family, configured in `config/subscriptions.json`.
-3. **Local-first state.** Everything lives in `$SUBR_HOME` (default
-   `~/.local/share/subr/`); nothing depends on a chat transcript.
+3. **Local-first state.** Runtime state lives in `$SUBR_HOME` (default
+   `<repo>/.state/`); machine-local state is gitignored and nothing depends
+   on a chat transcript.
 4. **Deterministic enforcement.** Quality gates are executable hooks, not
    conventions.
 
@@ -212,6 +262,14 @@ git clone <this repo> && cd orca-subscription-router
 bin/subr doctor        # verifies local endpoint, state dir, orca CLI
 bin/subr models        # inventory of configured providers/models
 ```
+
+Edit `config/subscriptions.json` to match your plans and local endpoint. Use
+`bin/subr limit set <subscription>.<window> <tokens>` for machine-local quota
+overrides; they are written to `$SUBR_HOME/limits.json` (by default
+`<repo>/.state/limits.json`, which is gitignored). The same file's
+`config_overlay` object carries machine-local enablement such as Devin
+`metered_frontier`. Set `SUBR_CONFIG_PATH` to replace the committed base
+config entirely, or `SUBR_HOME` to move all runtime state.
 
 No dependencies beyond Python 3.11+ stdlib. Optional integrations: Orca CLI
 for agent launches, a llama.cpp-compatible local endpoint, `openspec` CLI for
@@ -232,7 +290,9 @@ pre-commit install --hook-type pre-commit --hook-type pre-push
 
 Pushes require an independent review artifact covering HEAD — see `AGENTS.md`
 for the OCR-native-over-local procedure (zero cost, independent model family)
-and the frontier escalation rule.
+and the frontier escalation rule. `main` is protected: work on a branch, push
+the branch (the local hooks still run), open a pull request, and squash-merge
+after the required GitHub Actions checks pass.
 
 ## Specifications
 
@@ -278,16 +338,29 @@ gitdir/git-common-dir paths used by linked worktrees are explicitly denied:
   terminal. Antigravity's fallback keeps stream-json visible in that terminal
   while `tee` captures the same bytes as protected runtime-pin evidence.
 
+Mutable implementation phases deliberately do not use the read-only
+confinement machinery. Devin mutable launches pin `--permission-mode dangerous`
+because unattended workers cannot answer a startup mode picker or permission
+prompt; `smart` mode can still prompt on ambiguous judgments and may be
+disabled by policy, while `dangerous` does not interactively prompt for tool
+approval. Supervised Devin read-only launches instead use
+`--permission-mode normal`, and unattended read-only launches keep
+`dangerous` inside the sandboxed checkout-write boundary. Antigravity mutable
+launches run in `auto` agent mode, with only coordinator evidence streams
+protected. For every mutable worker, integrity evidence comes from checkout
+fingerprints, bound artifacts, receipts and post-phase reconciliation rather
+than from a write sandbox.
+
 The enforcement boundary is **local checkout integrity**, not total machine or
 network confinement. Antigravity's browser/web/subagent built-ins are outside
 that network scope, but on macOS they cannot escape the process-wide local
 checkout-write denial; schedules are conversation-scoped and the one-shot
 headless process exits, while command and MCP bypasses are denied. Result
-evidence must live outside
-the checkout; the coordinator verifies the post-phase fingerprint against its
-own dispatch fingerprint and treats any difference as a blocking integrity
-violation. Pinned models are verified against live catalogs before launch and
-against runtime selection evidence before completion.
+evidence must live outside the checkout; the coordinator verifies the
+post-phase fingerprint against its own dispatch fingerprint and treats any
+difference as a blocking integrity violation. Pinned models are verified
+against live catalogs before launch and against runtime selection evidence
+before completion.
 
 Terminal creates explicitly target `--worktree path:<checkout>`. An unknown
 or unmanaged checkout fails before a terminal is created; Orca must never fall
