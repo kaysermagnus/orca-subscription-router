@@ -18,6 +18,12 @@ subr resolve-exhaustion <group> --windows <w1,w2> --note "<evidence>"
                                        # reset evidence are liftable this way
 subr resolve-reservation <attempt> --resolution <release-zero-usage|supersede-consumption|dismiss-inconsistent> --note "<evidence>"
                                        # reconcile a stranded reservation
+subr reactivate <task-id> --confirm-zero-effect --note "<evidence>"
+                                       # re-enter a phase blocked by terminal
+                                       # process death; never automatic
+subr accept-artifact <task-id> --note "<rationale>"
+                                       # reinterpret a verdict-contradictory
+                                       # invalid artifact as a failure outcome
 subr approve <task-id>                 # plan approval; exact capacity cost too
 ```
 
@@ -97,6 +103,38 @@ failure-signature loops.
 - When every alternative shares the quarantined group, the task defers —
   it never retries the exhausted group, and the deferral is stable across
   resume passes.
+
+### Operator recovery paths
+
+Human-checkpoint recovery is explicit and evidence-bound — never automatic,
+never silent:
+
+- **Devin runtime preflight** — before any Devin worker launch the daemon
+  and CLI versions must provably match. A running daemon behind the CLI
+  freezes new sessions at a blocking update modal pre-prompt, so a mismatch
+  or uninspectable runtime blocks dispatch pre-launch with the operator
+  remedy (`devin daemon stop`), never counts as a worker attempt and never
+  charges reservations.
+- **`subr reactivate`** — a task blocked on terminal process death re-enters
+  the failed phase only through positive operator confirmation
+  (`--confirm-zero-effect`) with a recorded evidence note. The coordinator
+  machine-verifies what it can prove — no result artifact at the assigned
+  path, an empty and complete mutation scan, an unchanged checkout
+  fingerprint — and refuses whenever machine-contradicting evidence exists.
+  The transition is recorded actor="user"; externally visible effects remain
+  a recorded operator attestation, mirroring the failover zero-effect
+  standard.
+- **`subr accept-artifact`** — a formally invalid artifact whose only problem
+  is a verdict contradiction (a success claim contradicted by its own failing
+  checks or blocking findings, e.g. a request-changes review mislabeled as
+  success) can be reinterpreted by the operator as a failure outcome, with a
+  recorded rationale. Validation is never weakened: identity or shape
+  problems are never acceptable, the original file stays byte-for-byte
+  untouched, and acceptance binds the sha256 of the exact inspected bytes —
+  later-modified content never flows. Accepted content feeds downstream
+  correction/diagnosis briefs through the normal evidence chain, and
+  bookkeeping (failure signatures, correction caps, corrections_total)
+  follows the ordinary failure reconcile path.
 
 ### Usage accounting
 
