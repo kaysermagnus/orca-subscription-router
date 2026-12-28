@@ -958,8 +958,9 @@ def dispatch(db, task, checkout, inventory, pol, launcher, root=None, now=None,
                   "reselect a larger-context worker or reduce required context")
         TS.transition(db, task_id, task["version"], "coordinator", "brief-overflow",
                       {"role": role, "tokens": brief["tokens"], "budget": brief["budget"]},
-                      state="blocked", owner=None, return_phase=role,
-                      next_action="human review required: mandatory brief context does not fit")
+                      state="deferred", owner=None, return_phase=role,
+                      next_action=("mandatory brief context does not fit; increase the brief/model "
+                                   "capacity or reduce required context, then resume"))
         return False, detail
     # the recorded recall truth is what the brief actually carries. inclusion
     # is computed from evidence presence and the assembly's omissions — never
@@ -1424,29 +1425,6 @@ def artifact_acceptances(db, task_id):
     return accepted
 
 
-def decision_brief_text(decision):
-    """Compact structured decision evidence to the operative decision itself.
-
-    Worker artifacts often carry topic/decision plus bulky supporting details
-    and evidence arrays. The mandatory brief contract is the accepted decision,
-    not a Python repr of every evidentiary annotation; preserving the repr made
-    correction briefs overflow before their required failure evidence. Unknown
-    shapes fall back to their faithful string form rather than being dropped.
-    """
-    if not isinstance(decision, dict):
-        return str(decision)
-    topic = str(decision.get("topic") or "").strip()
-    operative = str(decision.get("decision") or decision.get("recommendation")
-                    or decision.get("summary") or "").strip()
-    if topic and operative:
-        return topic + ": " + operative
-    if operative:
-        return operative
-    if topic:
-        return topic
-    return str(decision)
-
-
 def collect_evidence(db, root, task, role, checkout=None, diff_text=None):
     """Assemble phase evidence from prior validated artifacts in this task.
     The planner's output reaches the implementer; failures reach corrections.
@@ -1492,7 +1470,7 @@ def collect_evidence(db, root, task, role, checkout=None, diff_text=None):
         if row["role"] == "plan" and data.get("summary"):
             evidence["plan"] = data["summary"]
         for d in data.get("decisions", []):
-            decisions.append(decision_brief_text(d))
+            decisions.append(str(d))
         for c in data.get("checks", []):
             check_results.append(f"{c.get('name')}: {c.get('result')}")
         if data.get("status") == "failed" or accepted_failure:

@@ -12,22 +12,14 @@ launch with a size explanation or reselect an eligible larger-context model.
 - **WHEN** a review artifact requests changes with structured blocking findings and the accumulated brief is large
 - **THEN** the correction brief either contains the finding details in full or no correction worker launches
 
+#### Scenario: Brief overflow is recoverable
+- **WHEN** mandatory correction evidence cannot fit the current brief or model capacity
+- **THEN** no worker launches, the task enters a recoverable deferred state with a size explanation, and a later resume can dispatch after the operator increases capacity or reduces required context
+
 #### Scenario: String failures and structured findings both propagate
 - **WHEN** a failed artifact represents failures as strings and findings with title, path, line, content and recommendation fields
 - **THEN** downstream correction evidence preserves those fields faithfully enough for the worker to reproduce each interleaving without manual messaging
 
-
-### Requirement: Structured decisions are compacted without loss of operative content
-When worker artifacts represent decisions as structured objects, downstream
-briefs SHALL carry the topic plus the operative decision or recommendation.
-Bulky supporting details and evidence annotations MAY be omitted from the
-brief as supporting material rather than decision content. Objects without an
-identifiable topic or operative decision SHALL fall back to faithful string
-evidence rather than being dropped.
-
-#### Scenario: Research and planning decisions fit correction briefs
-- **WHEN** research and planning artifacts carry detailed structured decisions and a later correction requires detailed failed-review findings
-- **THEN** the correction brief carries the operative decisions and findings within budget instead of either dropping findings or copying verbose Python object representations
 
 ### Requirement: Review inspection constraints are phase accurate
 Review-worker instructions SHALL distinguish the current review phase's

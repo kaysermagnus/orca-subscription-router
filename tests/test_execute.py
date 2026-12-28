@@ -1086,25 +1086,6 @@ class TestHappyPath(ExecCase):
         self.assertIn('"role": "research"', prompt)
 
 
-class TestDecisionBriefText(unittest.TestCase):
-    def test_structured_decisions_keep_topic_and_operative_decision_not_bulk_evidence(self):
-        text = EX.decision_brief_text({
-            "topic": "Trust registry",
-            "decision": "Use exact normalized projections",
-            "details": ["verbose implementation note"],
-            "evidence": "many paths",
-        })
-        self.assertEqual(text, "Trust registry: Use exact normalized projections")
-        self.assertNotIn("verbose implementation note", text)
-
-    def test_research_recommendations_and_unknown_shapes_are_not_dropped(self):
-        self.assertEqual(EX.decision_brief_text({
-            "topic": "Registry discovery", "recommendation": "Use provisioning-time registration"}),
-            "Registry discovery: Use provisioning-time registration")
-        unknown = {"question": 3, "details": ["only supporting detail"]}
-        self.assertIn("only supporting detail", EX.decision_brief_text(unknown))
-
-
 class TestEvidenceFlow(ExecCase):
     def test_plan_and_decisions_reach_implementer(self):
         tid, _, _ = self.start()
@@ -1908,7 +1889,7 @@ class TestCompletionEvidence(ExecCase):
         self.assertEqual(action, "deferred")
         self.assertIn("context", detail)
         task = TS.get_task(self.db, tid)
-        self.assertEqual(task["state"], "blocked")
+        self.assertEqual(task["state"], "deferred")
         self.assertIn("context", task["next_action"])
         self.assertEqual(self.launched, [])
 
@@ -2969,12 +2950,22 @@ class TestOperatorArtifactAcceptance(ExecCase):
         self.assertIn("mandatory brief context exceeds", detail)
         self.assertEqual(len(self.launched), before_launches)
         task = TS.get_task(self.db, tid)
-        self.assertEqual(task["state"], "blocked")
+        self.assertEqual(task["state"], "deferred")
         self.assertIn("mandatory brief context does not fit", task["next_action"])
         correct_rows = self.db.execute(
             "SELECT COUNT(*) c FROM attempts WHERE task_id=? AND role='correct'",
             (tid,)).fetchone()
         self.assertEqual(correct_rows["c"], 0)
+
+        self.pol["brief_budget_tokens"] = 30000
+        try:
+            action, detail = supervised_resume(
+                self.db, task, self.checkout, self.inv, self.pol, self.launcher)
+        finally:
+            self.pol["brief_budget_tokens"] = old_budget
+        self.assertEqual(action, "dispatched", detail)
+        self.assertEqual(len(self.launched), before_launches + 1)
+        self.assertIn("overlap restores access", self.launched[-1]["prompt"])
 
     def test_without_acceptance_invalid_content_never_reaches_correction_briefs(self):
         tid, task = self.reach_review()

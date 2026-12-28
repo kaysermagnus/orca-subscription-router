@@ -6,7 +6,7 @@
 - [x] 1.2 Preserve structured failure/finding details from result artifacts in downstream evidence without relying on worker-only summaries.
 - [x] 1.3 Add regression coverage proving a correction worker cannot launch with failed-review findings silently omitted.
 - [x] 1.4 Clarify review instructions so read-only shell inspection remains available when no file-reading tool exists, without weakening checkout-write denial.
-- [x] 1.5 Compact structured decision evidence to operative decisions while preserving unknown shapes, so mandatory failure evidence fits real correction budgets.
+- [x] 1.5 Make brief overflow a recoverable deferred state with regression coverage for correcting after capacity/context adjustment.
 
 ## 2. Validation command configuration
 
