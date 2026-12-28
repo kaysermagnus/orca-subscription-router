@@ -1845,6 +1845,33 @@ class TestCompletionEvidence(ExecCase):
         self.assertIn("+feature = True", review_prompt)
         self.assertNotIn("reviewer reads the actual diff", review_prompt)
 
+    def test_review_prompt_includes_committed_implementation_diff_from_task_base(self):
+        tid, action, detail = self.start()
+        self.assertEqual(action, "dispatched", detail)
+        base = subprocess.run(["git", "-C", self.checkout, "rev-parse", "HEAD"],
+                              check=True, capture_output=True, text=True).stdout.strip()
+        for role in ("research", "plan"):
+            task = TS.get_task(self.db, tid)
+            self.artifact(task, role)
+            supervised_resume(self.db, task, self.checkout, self.inv, self.pol, self.launcher)
+        with open(os.path.join(self.checkout, "a.py"), "a") as f:
+            f.write("committed_feature = True\n")
+        subprocess.run(["git", "-C", self.checkout, "add", "a.py"], check=True)
+        subprocess.run(["git", "-C", self.checkout, "commit", "-qm", "implementation"], check=True)
+        task = TS.get_task(self.db, tid)
+        self.artifact(task, "implement", checks=[{"name": "tests", "result": "pass"}])
+        action, detail = supervised_resume(
+            self.db, task, self.checkout, self.inv, self.pol, self.launcher)
+        self.assertIn("next: dispatched", detail)
+        review_prompt = self.launched[-1]["prompt"]
+        self.assertIn("+committed_feature = True", review_prompt)
+        row = self.db.execute(
+            "SELECT evidence FROM attempts WHERE task_id=? AND role='review' "
+            "ORDER BY started_ts DESC LIMIT 1", (tid,)).fetchone()
+        scope = json.loads(row["evidence"]).get("review_scope") or {}
+        self.assertEqual(scope.get("base_head"), base)
+        self.assertIn("a.py", scope.get("review_files") or [])
+
     def test_oversized_review_diff_is_a_protected_accessible_reference(self):
         old_pol = self.pol
         self.pol = dict(self.pol)

@@ -1034,6 +1034,7 @@ def dispatch(db, task, checkout, inventory, pol, launcher, root=None, now=None,
         base_evidence["review_scope"] = {
             "scope": conservation["decision"]["scope"],
             "rationale": conservation["decision"]["rationale"],
+            "base_head": conservation.get("base_head"),
             "base_coverage_id": conservation["decision"]["base_coverage_id"],
             "review_files": conservation["decision"]["review_files"],
             "chain_carried_files": conservation["decision"]["chain_carried_files"],
@@ -1527,7 +1528,9 @@ def collect_evidence(db, root, task, role, checkout=None, diff_text=None):
     # callers pass the single-snapshot computation when one exists so binding,
     # brief and fingerprint all describe the same tree state
     if role == "review" and checkout:
-        evidence["diff"] = diff_text if diff_text is not None else contexts.checkout_diff(checkout)
+        base_head = task_initial_head(db, task["id"])
+        evidence["diff"] = (diff_text if diff_text is not None
+                            else contexts.checkout_diff(checkout, base_rev=base_head))
     return evidence
 
 
@@ -1610,6 +1613,28 @@ def validation_evidence_ok(db, task_id, checkout=None):
     return True
 
 
+def task_initial_head(db, task_id):
+    """Earliest durable checkout head for this task, used as the review base.
+
+    Implementation workers are allowed to commit. Binding review diffs to HEAD
+    would erase exactly those committed changes in a clean checkout, so review
+    evidence must instead be computed from the head recorded before the first
+    phase launched. Malformed legacy evidence falls back to HEAD semantics.
+    """
+    rows = db.execute(
+        "SELECT evidence FROM attempts WHERE task_id=? ORDER BY started_ts, rowid",
+        (task_id,)).fetchall()
+    for row in rows:
+        try:
+            evidence = json.loads(row["evidence"] or "{}")
+        except json.JSONDecodeError:
+            continue
+        head = evidence.get("head")
+        if isinstance(head, str) and re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", head):
+            return head
+    return None
+
+
 def review_conservation_decision(db, task, checkout, pol):
     """Compute the review-scope classification for a review dispatch, or None
     when conservation does not apply (non-review phases, checks-only levels).
@@ -1630,7 +1655,8 @@ def review_conservation_decision(db, task, checkout, pol):
     # fresh fingerprint. compute_revision then hashes exactly the paths the
     # diff binds, in the same tree state.
     checkpoint = contexts.checkpoint(checkout)
-    diff_text = contexts.checkout_diff(checkout)
+    base_head = task_initial_head(db, task["id"])
+    diff_text = contexts.checkout_diff(checkout, base_rev=base_head)
     revision = reviewcons.compute_revision(diff_text, checkout)
     records = TS.review_coverage_for_task(db, task["id"])
     config = (pol.get("capacity") or {}).get("review_conservation") or {}
@@ -1641,6 +1667,7 @@ def review_conservation_decision(db, task, checkout, pol):
         independent_required=(target == "frontier-independent"))
     return {
         "matrix_target": target,
+        "base_head": base_head,
         "diff_text": diff_text,
         "revision": revision,
         "checkpoint": checkpoint,
@@ -3273,7 +3300,8 @@ def _resume_impl(db, task, checkout, inventory, pol, launcher, root=None, now=No
                         # close-time diff IS the dispatch-time diff — derive
                         # the scope from it rather than trusting nothing.
                         try:
-                            close_diff = contexts.checkout_diff(checkout)
+                            close_diff = contexts.checkout_diff(
+                                checkout, base_rev=task_initial_head(db, task_id))
                             close_revision = reviewcons.compute_revision(close_diff, checkout)
                             scope_files = sorted(close_revision["files"])
                         except Exception:

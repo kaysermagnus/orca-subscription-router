@@ -210,6 +210,18 @@ class TestCheckoutDiff(unittest.TestCase):
         self.assertIn("new_module.py", diff)
         self.assertIn("+new_value = 3", diff)
 
+    def test_diff_against_task_base_includes_committed_implementation(self):
+        path = git_repo()
+        base = subprocess.run(["git", "-C", path, "rev-parse", "HEAD"],
+                              check=True, capture_output=True, text=True).stdout.strip()
+        with open(os.path.join(path, "a.py"), "a") as f:
+            f.write("committed_feature = True\n")
+        subprocess.run(["git", "-C", path, "add", "a.py"], check=True)
+        subprocess.run(["git", "-C", path, "commit", "-qm", "implementation"], check=True)
+        self.assertEqual(C.checkout_diff(path), "(no diff: checkout matches HEAD)")
+        diff = C.checkout_diff(path, base_rev=base)
+        self.assertIn("+committed_feature = True", diff)
+
     def test_empty_untracked_file_is_represented(self):
         path = git_repo()
         open(os.path.join(path, "empty.py"), "w").close()

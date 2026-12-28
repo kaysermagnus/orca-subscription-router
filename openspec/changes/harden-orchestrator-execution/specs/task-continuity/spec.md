@@ -46,6 +46,22 @@ coerced into accidental shell commands.
 - **WHEN** validation commands are a string, contain empty entries, or contain non-string entries
 - **THEN** inventory/policy assembly reports a configuration problem and no worker is dispatched
 
+### Requirement: Review diffs survive committing workers
+When implementation or correction workers commit, the review diff SHALL be
+computed against the task's earliest recorded checkout head rather than the
+current HEAD. It SHALL cover net tracked changes plus meaningful untracked
+files, so a clean implementation head still has the committed work as its
+exact review target. Evidence without a usable base MAY retain HEAD-relative
+behavior.
+
+#### Scenario: Committed implementation reaches review
+- **WHEN** an implementation worker commits its changes and leaves the checkout clean
+- **THEN** the review brief contains the net diff from the task's initial head and the review scope includes the committed files
+
+#### Scenario: Mixed committed and uncommitted work reaches review
+- **WHEN** a worker has both committed task changes and uncommitted tracked or untracked edits
+- **THEN** the review diff represents the net result of both against the task base without requiring the reviewer to reconstruct git history
+
 ### Requirement: Reconcile-only resume
 `subr resume` SHALL provide an explicit reconcile-only mode. In that mode the
 coordinator MAY validate and reconcile a pending result artifact in the exact

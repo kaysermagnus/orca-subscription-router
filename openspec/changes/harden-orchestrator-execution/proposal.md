@@ -34,6 +34,9 @@ operator reactivation path.
   happen in the exact checkout bound at dispatch without automatically
   launching the next phase there; a later resume in the implementation
   checkout performs validation or dispatch.
+- Bind review diffs to the task's initial recorded checkout head rather than
+  the current HEAD, so implementation workers that commit their changes still
+  receive an exact non-empty review target in a clean checkout.
 - Make worker terminal liveness track the worker rather than an Orca
   keep-open shell, or fail closed when liveness cannot be proven.
 - Clear stale return-phase state when a correction or terminal-failure
@@ -58,6 +61,6 @@ operator reactivation path.
 
 Affected code is expected in `subr/contexts.py`, `subr/execute.py`,
 `subr/cli.py`, `subr/launch.py`, `subr/policy.py`, configuration and tests.
-The change remains stdlib-only. Out of scope: changing review conservation,
-weakening independent-review coverage, automatic cross-checkout deduction, or
-retrying workers whose effect evidence is ambiguous.
+The change remains stdlib-only. Out of scope: weakening independent-review coverage or review
+conservation floors, automatic cross-checkout deduction, or retrying workers
+whose effect evidence is ambiguous.
