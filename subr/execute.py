@@ -41,6 +41,10 @@ class OperatorAcceptanceError(RuntimeError):
     """A requested operator acceptance of an invalid artifact is not admissible."""
 
 
+class OperatorContinuationError(RuntimeError):
+    """A requested correction-cap continuation does not satisfy its evidence contract."""
+
+
 def new_attempt_id():
     return "att-" + uuid.uuid4().hex[:8]
 
@@ -1700,7 +1704,8 @@ def reconcile(db, task, artifact, pol, now=None):
     if artifact["status"] == "failed" or failures or blocking_findings:
         if total >= corr["total_attempts_cap"]:
             return _transition_detail(db, task, "waiting_user", "correction-cap",
-                                      {"total": total}, next_action="human decision required",
+                                      {"total": total, "attempt_id": artifact.get("attempt_id")},
+                                      next_action="human decision required",
                                       return_phase=role)
         new_sigs = []
         for check in failures:
@@ -1900,6 +1905,116 @@ def accept_invalid_artifact(db, task, attempt_id=None, note=None,
             str(data.get("summary", "")) + " [operator-accepted as a failure outcome: "
             + str(note).strip() + "]").strip()
         action, detail = reconcile(db, fresh, reinterpreted, pol, now=now)
+    return TS.get_task(db, task["id"]), action, detail
+
+
+def correction_cap_checkpoint(db, task_id):
+    """Latest correction-cap checkpoint, ignoring later operator answer notes.
+
+    Answers are audit input, not state transitions that consume the checkpoint.
+    Any other newer event means the task has moved on and the cap artifact must
+    not be replayed through this path.
+    """
+    rows = db.execute(
+        "SELECT kind, data FROM events WHERE task_id=? ORDER BY id DESC", (task_id,)).fetchall()
+    for event in rows:
+        if event["kind"] == "answer":
+            continue
+        if event["kind"] == "correction-cap":
+            return event
+        return None
+    return None
+
+
+def continue_correction_cap(db, task, pol, note=None, actor="user", root=None, now=None):
+    """Operator continuation after a correction-cap human checkpoint.
+
+    Raising the cap is not itself enough evidence of what to do: the cap fired
+    while reconciling one concrete failed artifact, and blindly resuming the
+    return phase would merely repeat that phase against unchanged code. This
+    path records the operator rationale, revalidates that exact artifact, and
+    reconciles it under the current policy so failure signatures and
+    corrections_total advance exactly once through the ordinary state machine.
+    """
+    now = time.time() if now is None else now
+    root = root or TS.orch_root()
+    if pol is None:
+        pol = P.load_policy()
+    if not note or not str(note).strip():
+        raise OperatorContinuationError(
+            "continuation requires --note recording the operator's rationale")
+    if task["state"] != "waiting_user" or not task.get("return_phase"):
+        raise OperatorContinuationError(
+            f"task is {task['state']}, not waiting at a correction-cap return phase")
+    if pending_attempt(db, task["id"]) is not None:
+        raise OperatorContinuationError("a pending or launch-ambiguous attempt still exists")
+
+    blocking = correction_cap_checkpoint(db, task["id"])
+    if blocking is None:
+        raise OperatorContinuationError("task is not waiting at a correction-cap transition")
+    try:
+        blocking_data = json.loads(blocking["data"] or "{}")
+    except json.JSONDecodeError:
+        raise OperatorContinuationError("correction-cap checkpoint payload is not parseable")
+    if not isinstance(blocking_data, dict):
+        raise OperatorContinuationError("correction-cap checkpoint payload is not a JSON object")
+
+    cap = (pol.get("corrections") or {}).get("total_attempts_cap")
+    if task["corrections_total"] >= cap:
+        raise OperatorContinuationError(
+            f"corrections_total {task['corrections_total']} still reaches cap {cap}; "
+            "raise the machine-local correction cap before continuing")
+
+    role = task["return_phase"]
+    row = db.execute(
+        "SELECT * FROM attempts WHERE task_id=? AND role=? AND status='failed' "
+        "ORDER BY ended_ts DESC, started_ts DESC, rowid DESC LIMIT 1",
+        (task["id"], role)).fetchone()
+    if row is None:
+        raise OperatorContinuationError(f"no failed {role} artifact exists for the capped correction loop")
+    checkpoint_attempt = blocking_data.get("attempt_id")
+    if isinstance(checkpoint_attempt, str) and checkpoint_attempt and checkpoint_attempt != row["id"]:
+        raise OperatorContinuationError(
+            f"correction-cap checkpoint binds {checkpoint_attempt}, but latest failed {role} attempt is {row['id']}")
+    try:
+        evidence = json.loads(row["evidence"] or "{}")
+    except json.JSONDecodeError:
+        raise OperatorContinuationError("capped attempt evidence is not parseable")
+    if not isinstance(evidence, dict):
+        raise OperatorContinuationError("capped attempt evidence is not a JSON object")
+    expected_target = artifact_path(root, task["repo_id"], task["id"], row["id"])
+    target = evidence.get("artifact") or expected_target
+    artifact = read_artifact(target)
+    if artifact is None:
+        raise OperatorContinuationError("the artifact that caused the correction cap is missing or invalid JSON")
+    problems = contexts.validate_result_artifact(
+        artifact, task["id"], row["id"], expected_phase=row["phase"], expected_role=row["role"])
+    problems.extend(artifact_file_problems(target, expected_target, row, evidence))
+    if problems:
+        raise OperatorContinuationError(
+            "the capped artifact no longer validates as completion evidence: " + "; ".join(problems))
+    blocking_findings = [f for f in artifact.get("findings", [])
+                         if reviewcons.is_blocking_finding(f)]
+    if artifact.get("status") != "failed" and not failed_checks(artifact) and not blocking_findings:
+        raise OperatorContinuationError("the capped artifact carries no failure evidence to correct")
+
+    payload = {
+        "attempt_id": row["id"],
+        "role": role,
+        "phase": row["phase"],
+        "artifact": target,
+        "rationale": str(note).strip(),
+        "corrections_total_before": task["corrections_total"],
+        "total_attempts_cap": cap,
+    }
+    with TS.write_transaction(db):
+        # the human decision is durable before the state machine consumes it;
+        # reconcile then uses the ordinary path, so counters and signatures are
+        # never special-cased or double-counted
+        TS.transition(db, task["id"], task["version"], actor,
+                      "operator-correction-cap-continuation", payload)
+        fresh = TS.get_task(db, task["id"])
+        action, detail = reconcile(db, fresh, artifact, pol, now=now)
     return TS.get_task(db, task["id"]), action, detail
 
 
@@ -3033,6 +3148,10 @@ def _resume_impl(db, task, checkout, inventory, pol, launcher, root=None, now=No
 
     row = pending_attempt(db, task_id)
     if task["state"] == "waiting_user" and task.get("return_phase") and not edits_gated(task, pol):
+        if correction_cap_checkpoint(db, task_id) is not None:
+            return "held", ("correction cap requires an explicit operator continuation; "
+                            "raise the machine-local cap if appropriate and run "
+                            "`subr continue-correction` with a recorded rationale")
         capacity_gate = TS.capacity_approval_state(db, task_id)
         if capacity_gate is not None and capacity_gate["approved"] is None:
             return "held", ("exact capacity approval is still required; run `subr approve` "

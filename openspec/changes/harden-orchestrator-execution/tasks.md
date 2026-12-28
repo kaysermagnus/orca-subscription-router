@@ -32,3 +32,9 @@
 
 - [x] 5.1 Run the full unittest suite and strict OpenSpec validation.
 - [x] 5.2 Produce the required independent review artifact before publication.
+
+## 6. Correction-cap operator continuation
+
+- [x] 6.1 Add an explicit audited continuation that revalidates and reconciles the exact capped failure artifact under the current policy.
+- [x] 6.2 Prevent ordinary resume from blindly replaying the capped phase after the cap checkpoint.
+- [x] 6.3 Regression-test exactly-once accounting, cap enforcement, and the plain-resume hold.

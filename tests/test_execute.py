@@ -1203,6 +1203,72 @@ class TestCorrectionLoops(ExecCase):
         task = TS.get_task(self.db, tid)
         self.assertEqual(task["state"], "waiting_user")
 
+    def drive_to_correction_cap(self, tid):
+        task = self.drive_to_implement(tid)
+        for i in range(5):
+            sig = f"test_{i}"  # different signature each time
+            self.artifact(task, "implement" if task["phase"] == "implement" else "correct",
+                          status="failed",
+                          checks=[{"name": "tests", "result": "fail", "test": sig}])
+            supervised_resume(self.db, task, self.checkout, self.inv, self.pol, self.launcher)
+            task = TS.get_task(self.db, tid)
+        self.artifact(task, "correct", status="failed",
+                      checks=[{"name": "tests", "result": "fail", "test": "test_5"}])
+        supervised_resume(self.db, task, self.checkout, self.inv, self.pol, self.launcher)
+        task = TS.get_task(self.db, tid)
+        self.assertEqual(task["state"], "waiting_user")
+        self.assertEqual(task["corrections_total"], 5)
+        return task
+
+    def raised_cap_policy(self, cap=6):
+        pol = dict(self.pol)
+        pol["corrections"] = dict(self.pol["corrections"], total_attempts_cap=cap)
+        return pol
+
+    def test_correction_cap_continuation_reconciles_capped_failure_once(self):
+        tid, _, _ = self.start()
+        task = self.drive_to_correction_cap(tid)
+        task, action, detail = EX.continue_correction_cap(
+            self.db, task, self.raised_cap_policy(), note="operator verified the failure and raised the cap")
+        self.assertEqual(action, "correction-needed", detail)
+        self.assertEqual(task["state"], "correcting")
+        self.assertEqual(task["phase"], "correct")
+        self.assertEqual(task["corrections_total"], 6)
+        row = self.db.execute(
+            "SELECT data FROM events WHERE task_id=? AND kind='operator-correction-cap-continuation'",
+            (tid,)).fetchone()
+        self.assertIsNotNone(row)
+        data = json.loads(row["data"])
+        self.assertEqual(data["corrections_total_before"], 5)
+        self.assertEqual(data["total_attempts_cap"], 6)
+        with self.assertRaises(EX.OperatorContinuationError):
+            EX.continue_correction_cap(
+                self.db, task, self.raised_cap_policy(), note="must not double count")
+        self.assertEqual(TS.get_task(self.db, tid)["corrections_total"], 6)
+
+    def test_plain_resume_does_not_replay_capped_phase(self):
+        tid, _, _ = self.start()
+        task = self.drive_to_correction_cap(tid)
+        before = len(self.launched)
+        action, detail = supervised_resume(self.db, task, self.checkout,
+                                           self.inv, self.pol, self.launcher)
+        self.assertEqual(action, "held")
+        self.assertIn("continue-correction", detail)
+        self.assertEqual(len(self.launched), before)
+        task = TS.get_task(self.db, tid)
+        self.assertEqual(task["state"], "waiting_user")
+        self.assertEqual(task["return_phase"], "correct")
+
+    def test_correction_cap_continuation_requires_raised_cap(self):
+        tid, _, _ = self.start()
+        task = self.drive_to_correction_cap(tid)
+        with self.assertRaises(EX.OperatorContinuationError) as cm:
+            EX.continue_correction_cap(self.db, task, self.pol, note="cap not raised")
+        self.assertIn("raise the machine-local correction cap", str(cm.exception))
+        task = TS.get_task(self.db, tid)
+        self.assertEqual(task["state"], "waiting_user")
+        self.assertEqual(task["corrections_total"], 5)
+
     def test_counters_survive_resume(self):
         tid, _, _ = self.start()
         task = self.drive_to_implement(tid)

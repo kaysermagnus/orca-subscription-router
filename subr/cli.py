@@ -523,6 +523,34 @@ def cmd_accept_artifact(args):
         db.close()
 
 
+def cmd_continue_correction(args):
+    ctx = _execution_context(args)
+    if ctx is None:
+        return 1
+    db, cfg, inventory, pol = ctx
+    try:
+        task = taskstore.get_task(db, args.id)
+        if task is None:
+            print(f"error: unknown task {args.id}", file=sys.stderr)
+            return 2
+        try:
+            task, action, detail = execmod.continue_correction_cap(
+                db, task, pol, note=args.note, actor=args.actor or "user")
+        except (execmod.OperatorContinuationError, taskstore.TransitionError) as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
+        print(f"{args.id}: operator-correction-continuation — {action}: {detail}")
+        if task["state"] in ("correcting", "diagnosing"):
+            ok, ddetail = execmod.dispatch(
+                db, task, os.getcwd(), inventory, pol, launchmod.orca_launcher,
+                allow_supervised_read_only=args.supervised_read_only)
+            print(f"{args.id}: {ddetail}")
+            return 0 if ok else 2
+        return 0
+    finally:
+        db.close()
+
+
 def cmd_review(args):
     ctx = _execution_context(args)
     if ctx is None:
@@ -1072,6 +1100,16 @@ def main(argv=None):
     sp.add_argument("--supervised-read-only", action="store_true",
                     help="confirm you will watch an unsandboxed research/review worker")
     sp.set_defaults(fn=cmd_accept_artifact)
+
+    sp = sub.add_parser("continue-correction",
+                        help="reconcile the capped failure artifact after the operator raises the correction cap")
+    sp.add_argument("id")
+    sp.add_argument("--note", required=True,
+                    help="operator rationale for exceeding the correction cap (required and recorded)")
+    sp.add_argument("--actor", default=None)
+    sp.add_argument("--supervised-read-only", action="store_true",
+                    help="confirm you will watch an unsandboxed research/review worker")
+    sp.set_defaults(fn=cmd_continue_correction)
 
     sp = sub.add_parser("review", help="request independent review of the current diff")
     sp.add_argument("id")

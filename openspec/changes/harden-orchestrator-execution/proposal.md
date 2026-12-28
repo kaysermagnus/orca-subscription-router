@@ -40,6 +40,8 @@ operator reactivation path.
 - Make worker terminal liveness track the worker rather than an Orca
   keep-open shell, including print-and-exit mode for noninteractive mutable
   Devin workers, or fail closed when liveness cannot be proven.
+- Add an audited correction-cap continuation that reconciles the exact capped
+  failure artifact instead of blindly repeating the capped phase.
 - Clear stale return-phase state when a correction or terminal-failure
   transition supersedes it, preserving the explicit zero-effect operator
   reactivation path.

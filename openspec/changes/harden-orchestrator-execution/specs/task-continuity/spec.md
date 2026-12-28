@@ -87,3 +87,17 @@ failure SHALL NOT be refused merely because such stale state was present.
 #### Scenario: Correction terminal failure remains reactivatable
 - **WHEN** a correction worker dies before effect after the task entered correction from review
 - **THEN** the operator can reactivate correction through the normal explicit zero-effect path rather than hand-editing state
+
+### Requirement: Correction-cap continuation replays evidence, not phases
+At the correction cap, ordinary resume SHALL NOT blindly redispatch the capped
+phase. Explicit operator continuation SHALL record a rationale, validate the
+exact capped failure artifact, reconcile it under current policy exactly once,
+and dispatch the resulting correction or diagnosis phase.
+
+#### Scenario: Plain resume does not repeat the capped review
+- **WHEN** a review failure causes the correction cap and the task waits for a human decision
+- **THEN** ordinary resume holds with instructions for explicit continuation instead of launching another review of unchanged code
+
+#### Scenario: Operator continuation preserves accounting
+- **WHEN** the operator raises the cap and invokes continuation with a rationale
+- **THEN** the decision is recorded, the exact capped artifact is revalidated and reconciled once, and correction bookkeeping advances through the ordinary state machine
