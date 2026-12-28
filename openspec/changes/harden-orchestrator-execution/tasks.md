@@ -30,5 +30,5 @@
 
 ## 5. Verification and review
 
-- [ ] 5.1 Run the full unittest suite and strict OpenSpec validation.
-- [ ] 5.2 Produce the required independent review artifact before publication.
+- [x] 5.1 Run the full unittest suite and strict OpenSpec validation.
+- [x] 5.2 Produce the required independent review artifact before publication.
