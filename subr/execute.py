@@ -1629,6 +1629,8 @@ def task_initial_head(db, task_id):
             evidence = json.loads(row["evidence"] or "{}")
         except json.JSONDecodeError:
             continue
+        if not isinstance(evidence, dict):
+            continue
         head = evidence.get("head")
         if isinstance(head, str) and re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", head):
             return head

@@ -1491,6 +1491,18 @@ class TestReadOnlySupervisionGate(ExecCase):
         self.assertEqual(stored["artifact"], observed["artifact"])
 
 
+class TestTaskInitialHead(ExecCase):
+    def test_non_object_legacy_attempt_evidence_falls_back_without_crashing(self):
+        tid, action, detail = self.start()
+        self.assertEqual(action, "dispatched", detail)
+        row = self.db.execute(
+            "SELECT id FROM attempts WHERE task_id=? ORDER BY started_ts LIMIT 1",
+            (tid,)).fetchone()
+        self.db.execute("UPDATE attempts SET evidence=? WHERE id=?", ("[1, 2]", row["id"]))
+        self.db.commit()
+        self.assertIsNone(EX.task_initial_head(self.db, tid))
+
+
 class TestCompletionEvidence(ExecCase):
     def test_missing_dispatch_fingerprint_is_blocking_not_passing(self):
         tid, _, _ = self.start()

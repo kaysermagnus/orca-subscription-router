@@ -446,6 +446,7 @@ class TestLauncherReceipts(LaunchCase):
         cmd, _ = self.commands[0]
         shell_command = cmd[cmd.index("--command") + 1]
         self.assertIn("--permission-mode dangerous", shell_command)
+        self.assertIn(" -p -- ", shell_command)
         self.assertNotIn("--focus", cmd)
 
     def test_terminal_receipt_uses_canonical_worktree_id_when_path_is_denormalized(self):
@@ -551,6 +552,8 @@ class TestLauncherReceipts(LaunchCase):
         self.assertEqual(parts[0], "/test/bin/devin")
         self.assertNotIn("--process-model", parts)
         self.assertEqual(parts[parts.index("--permission-mode") + 1], "dangerous")
+        self.assertIn("-p", parts)
+        self.assertEqual(parts[parts.index("-p") + 1], "--")
 
     def test_unattended_devin_readonly_requires_os_write_sandbox(self):
         with patch("subr.integrations.write_sandbox_available", return_value=False):

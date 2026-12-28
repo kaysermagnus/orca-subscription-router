@@ -26,6 +26,7 @@
 - [x] 4.1 Make Orca terminal liveness represent the worker command rather than a lingering keep-open shell, or fail closed when that cannot be proven.
 - [x] 4.2 Clear stale return-phase state on superseding correction/terminal transitions and cover the operator reactivation path.
 - [x] 4.3 Add regression tests for artifactless worker exit and reactivation after a correction-phase terminal failure.
+- [x] 4.4 Launch mutable Devin workers with print-and-exit mode while preserving interactive supervised read-only sessions.
 
 ## 5. Verification and review
 

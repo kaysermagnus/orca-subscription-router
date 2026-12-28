@@ -38,7 +38,8 @@ operator reactivation path.
   the current HEAD, so implementation workers that commit their changes still
   receive an exact non-empty review target in a clean checkout.
 - Make worker terminal liveness track the worker rather than an Orca
-  keep-open shell, or fail closed when liveness cannot be proven.
+  keep-open shell, including print-and-exit mode for noninteractive mutable
+  Devin workers, or fail closed when liveness cannot be proven.
 - Clear stale return-phase state when a correction or terminal-failure
   transition supersedes it, preserving the explicit zero-effect operator
   reactivation path.

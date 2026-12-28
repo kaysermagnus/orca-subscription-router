@@ -15,3 +15,7 @@ alive.
 #### Scenario: Shell death after worker death does not manufacture effects
 - **WHEN** an artifactless worker has already exited and its hosting shell later closes
 - **THEN** the terminal outcome remains the original worker terminal outcome and no additional worker effect is inferred
+
+#### Scenario: Mutable Devin worker completion is terminal evidence
+- **WHEN** a mutable Devin worker finishes its assigned turn without writing a result artifact
+- **THEN** its noninteractive CLI exits instead of returning to an interactive prompt, so the coordinator does not wait forever behind a completed session

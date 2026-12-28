@@ -853,10 +853,19 @@ def _launch_devin(model, prompt, checkout, attempt_id, read_only, supervised,
     else:
         devin_cmd.extend(["--model", model])
         if read_only and supervised:
+            # supervised normal mode may need interactive permission answers;
+            # keep the session interactive so the watching operator can answer
             devin_cmd.extend(["--permission-mode", "normal"])
+            devin_cmd.extend(["--", prompt])
         elif not read_only:
+            # dangerous mode has no interactive permission prompts to answer.
+            # Print mode makes the CLI exit after the assigned turn, which is
+            # what lets terminal liveness distinguish a finished artifactless
+            # mutable worker from one that is still genuinely working.
             devin_cmd.extend(["--permission-mode", "dangerous"])
-        devin_cmd.extend(["--", prompt])
+            devin_cmd.extend(["-p", "--", prompt])
+        else:
+            devin_cmd.extend(["--", prompt])
         shell_command = shlex.join(devin_cmd)
         _write_pin_evidence(pin_evidence_path, "devin", model, prompt, verification, checkout, attempt)
     title = f"subr-{attempt_id}" if attempt_id else "subr-worker"
