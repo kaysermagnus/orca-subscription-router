@@ -285,10 +285,19 @@ class TestBriefs(unittest.TestCase):
 
     def test_budget_drops_optional_first(self):
         ev = {"plan": "p", "validation_commands": "c",
-              "failures": "x" * 40000}  # ~10k tokens of optional history
+              "history": "x" * 40000}  # ~10k tokens of optional recall history
         b = C.assemble_brief(self.TASK, "implement", ev, budget_tokens=2000)
-        self.assertIn("failed-attempts", b["omissions"])
+        self.assertIn("history", b["omissions"])
         self.assertTrue(b["fit"])
+
+    def test_failed_attempts_are_mandatory_for_correction_briefs(self):
+        ev = {"plan": "p", "validation_commands": "c",
+              "failures": "review finding detail " + ("x" * 40000)}
+        b = C.assemble_brief(self.TASK, "correct", ev, budget_tokens=2000)
+        self.assertNotIn("failed-attempts", b["omissions"])
+        self.assertIn("review finding detail", b["text"])
+        self.assertTrue(b["overflow"])
+        self.assertFalse(b["fit"])
 
     def test_mandatory_never_truncated_but_overflow_flags(self):
         ev = {"plan": "p" * 40000, "validation_commands": "c"}

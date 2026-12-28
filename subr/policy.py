@@ -235,7 +235,12 @@ def load_policy(cfg):
                          **(pol.get("family_priors") or {})},
         "swe_efforts": {"trivial": "flash", "low": "medium", "medium": "high",
                         "high": "max", "critical": "max", **(pol.get("swe_efforts") or {})},
-        "validation_commands": list(pol.get("validation_commands") or []),
+        # validation commands are machine-selected shell gates. Preserve malformed
+        # values for validate_policy rather than coercing them: list("cmd") would
+        # turn one bad string into many one-character commands.
+        "validation_commands": (list(pol["validation_commands"])
+                                if isinstance(pol.get("validation_commands"), list)
+                                else pol.get("validation_commands", [])),
         "capacity": load_capacity_policy(pol.get("capacity", {})),
     }
 
@@ -263,6 +268,12 @@ def validate_policy(policy):
         # the memory spec caps historical recall at 2,000 tokens within the
         # brief budget — the knob tightens that ceiling, it never loosens it
         problems.append("history budget cannot exceed 2000 (the spec ceiling)")
+
+    commands = policy.get("validation_commands")
+    if (not isinstance(commands, list)
+            or any(not isinstance(command, str) or not command.strip()
+                   for command in commands)):
+        problems.append("validation_commands must be a list of non-empty strings")
 
     if not isinstance(policy["recall_enabled"], bool):
         problems.append("recall_enabled must be a boolean — true or false, not "

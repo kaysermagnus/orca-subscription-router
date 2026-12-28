@@ -676,6 +676,11 @@ def write_instructions(path, brief, artifact_target, role, read_only,
             "in-scope file must be accounted — reviewed in files, or excluded with a",
             "non-empty reason. The coordinator rejects insufficient coverage and the",
             "review does not count as approval.",
+            "Phase-scoped constraints quoted inside the brief (for example,",
+            "research-phase operational constraints) are historical context for those",
+            "phases, not a prohibition on read-only inspection during this review.",
+            "If no file-reading tool is available, read-only shell inspection is permitted;",
+            "creating, modifying or deleting files remains forbidden.",
         ]
     lines += [
         "",
@@ -939,7 +944,9 @@ def dispatch(db, task, checkout, inventory, pol, launcher, root=None, now=None,
         evidence["diff"] = (
             "The complete coordinator-generated diff under review is too large to embed "
             "within the brief budget. Read this exact file before reviewing; do not use "
-            "shell commands or a worker-reconstructed diff as a substitute:\n"
+            "a worker-reconstructed diff as a substitute. If no file-reading tool is "
+            "available, read-only shell inspection of this exact file and checkout files "
+            "is permitted:\n"
             f"{diff_path}\nsha256: {digest}"
         )
         protected_inputs.append(diff_path)
@@ -1466,14 +1473,41 @@ def collect_evidence(db, root, task, role, checkout=None, diff_text=None):
         for c in data.get("checks", []):
             check_results.append(f"{c.get('name')}: {c.get('result')}")
         if data.get("status") == "failed" or accepted_failure:
-            sigs = "; ".join(f.get("summary", "") for f in data.get("failures", []) if isinstance(f, dict))
-            finding_text = "; ".join(
-                str(f.get("summary") or f.get("title") or "")
-                for f in data.get("findings", []) if isinstance(f, dict)
-                if str(f.get("summary") or f.get("title") or ""))
+            failure_parts = []
+            for f in data.get("failures", []):
+                if isinstance(f, dict):
+                    failure_parts.append(str(f.get("summary") or f.get("title") or ""))
+                elif f:
+                    failure_parts.append(str(f))
+            sigs = "; ".join(part for part in failure_parts if part)
+            finding_parts = []
+            for f in data.get("findings", []):
+                if not isinstance(f, dict):
+                    continue
+                title = str(f.get("summary") or f.get("title") or "")
+                if not title:
+                    continue
+                location = str(f.get("path") or f.get("file") or "")
+                line_no = f.get("start_line") or f.get("line")
+                if location and line_no:
+                    location = f"{location}:{line_no}"
+                prefix = " ".join(part for part in [
+                    str(f.get("id") or ""),
+                    f"[{f.get('severity')}{'/blocking' if f.get('blocking') else ''}]",
+                    location,
+                ] if part and part != "[None]")
+                detail = str(f.get("description") or f.get("content") or "")
+                recommendation = str(f.get("recommendation") or "")
+                text = f"{prefix + ' ' if prefix else ''}{title}"
+                if detail:
+                    text += f" — {detail}"
+                if recommendation:
+                    text += f" Recommendation: {recommendation}"
+                finding_parts.append(text)
+            finding_text = "\n".join(finding_parts)
             line = f"{row['role']} attempt failed: {data.get('summary', '')} {sigs}".strip()
             if finding_text:
-                line += f" | findings: {finding_text}"
+                line += f" | findings:\n{finding_text}"
             failures.append(line)
     if decisions:
         evidence["decisions"] = "\n".join(dict.fromkeys(decisions))
@@ -1706,6 +1740,11 @@ def reconcile(db, task, artifact, pol, now=None):
 
 
 def _transition_detail(db, task, state, kind, data, **fields):
+    # Artifact-driven state advances supersede the reason any earlier phase was
+    # waiting or deferred. Unless this transition itself records a fresh return
+    # binding (worker-blocked, correction-cap, ...), stale return-phase state
+    # must not leak into the new active/terminal phase.
+    fields.setdefault("return_phase", None)
     TS.transition(db, task["id"], task["version"], "coordinator", kind, data,
                   state=state, **fields)
     return kind, json.dumps(data)
@@ -1837,9 +1876,6 @@ def _terminal_failure_reactivation_candidate(db, task, attempt_id=None):
     if task["state"] != "blocked":
         raise OperatorReactivationError(
             f"task is {task['state']}, not blocked on a terminal failure")
-    if task.get("return_phase"):
-        raise OperatorReactivationError(
-            "task already has a recorded return phase; use resume rather than reactivation")
     rows = db.execute(
         "SELECT kind, data FROM events WHERE task_id=? ORDER BY id DESC", (task["id"],)).fetchall()
     blocking = None
@@ -2818,7 +2854,7 @@ def close_terminal_outcome(db, task_id, row, outcome, pin, grace, probe_cache=No
         if not exhausted_close:
             TS.transition(db, task_id, fresh["version"], "coordinator", status,
                           {"detail": detail, "outcome": outcome["outcome"]},
-                          state="blocked", owner=None,
+                          state="blocked", owner=None, return_phase=None,
                           next_action="human review required: " + detail[:120])
             return status, detail
 
@@ -2892,7 +2928,7 @@ def close_terminal_outcome(db, task_id, row, outcome, pin, grace, probe_cache=No
             transition_data["failover_lineage_id"] = lineage_id
             TS.transition(db, task_id, fresh["version"], "coordinator", "capacity-failover",
                           transition_data, state=active_state_for_role(row["role"]),
-                          phase=row["role"], owner=None,
+                          phase=row["role"], owner=None, return_phase=None,
                           next_action=f"dispatch failover replacement for {row['role']}")
             return status, (detail + f"; bounded failover replacement "
                             f"within {used}/{gate_evidence['failover_count_bound']} "
@@ -2908,7 +2944,7 @@ def close_terminal_outcome(db, task_id, row, outcome, pin, grace, probe_cache=No
                                        "bounded failover count exhausted" + reset_note))
             return status, detail + "; bounded failover count exhausted, deferred"
         TS.transition(db, task_id, fresh["version"], "coordinator", status,
-                      transition_data, state="blocked", owner=None,
+                      transition_data, state="blocked", owner=None, return_phase=None,
                       next_action="human review required: " + gate_evidence["reason"][:110])
         return status, detail + "; " + gate_evidence["reason"]
 
@@ -2916,7 +2952,7 @@ def close_terminal_outcome(db, task_id, row, outcome, pin, grace, probe_cache=No
 def resume(db, task, checkout, inventory, pol, launcher, root=None, now=None,
            allow_supervised_read_only=False, recovery_launcher=None, pin_auditor=None,
            capacity_probe=None, quota_probe_cache=None, terminal_probe=None,
-           session_probe=None):
+           session_probe=None, reconcile_only=False):
     """Reconcile finished phases and dispatch the next one. Returns (action, detail)."""
     now = time.time() if now is None else now
     try:
@@ -2925,7 +2961,8 @@ def resume(db, task, checkout, inventory, pol, launcher, root=None, now=None,
                             allow_supervised_read_only=allow_supervised_read_only,
                             recovery_launcher=recovery_launcher, pin_auditor=pin_auditor,
                             capacity_probe=capacity_probe, quota_probe_cache=quota_probe_cache,
-                            terminal_probe=terminal_probe, session_probe=session_probe)
+                            terminal_probe=terminal_probe, session_probe=session_probe,
+                            reconcile_only=reconcile_only)
     finally:
         # every pass end projects newly-durable usage rows into the burn ledger.
         # Closes end their pass with returns, and the terminal-state early
@@ -2943,7 +2980,7 @@ def resume(db, task, checkout, inventory, pol, launcher, root=None, now=None,
 def _resume_impl(db, task, checkout, inventory, pol, launcher, root=None, now=None,
                  allow_supervised_read_only=False, recovery_launcher=None, pin_auditor=None,
                  capacity_probe=None, quota_probe_cache=None, terminal_probe=None,
-                 session_probe=None):
+                 session_probe=None, reconcile_only=False):
     root = root or TS.orch_root()
     now = time.time() if now is None else now
     checkout = contexts.canonical_checkout(checkout)
@@ -3318,6 +3355,9 @@ def _resume_impl(db, task, checkout, inventory, pol, launcher, root=None, now=No
             else:
                 action, detail = reconcile(db, fresh, artifact, pol)
         task = TS.get_task(db, task_id)
+        if reconcile_only:
+            return action, (f"{detail}; reconcile-only: validation and next dispatch "
+                            "suppressed in this checkout")
         if task["state"] in TS.ACTIVE_STATES and task["phase"] == "checks":
             vaction, vdetail = run_validation(
                 db, task, checkout, inventory, pol, launcher, root=root,
@@ -3333,7 +3373,21 @@ def _resume_impl(db, task, checkout, inventory, pol, launcher, root=None, now=No
             return action, f"{detail}; next dispatch: {launch_detail}"
         return action, detail
 
-    # no pending attempt: dispatch current phase
+    # no pending attempt: dispatch current phase unless this pass was explicitly
+    # limited to reconciling evidence in the dispatch-bound checkout
+    if reconcile_only:
+        return "noop", "reconcile-only: no pending result artifact; dispatch suppressed"
+    if task["state"] in TS.ACTIVE_STATES and task["phase"] == "checks":
+        # validation is coordinator execution, not a model dispatch. A crash —
+        # or an intentional reconcile-only pass — can leave the task exactly
+        # here; recover by running the configured gate in the implementation
+        # checkout rather than trying to launch a nonexistent checks worker.
+        action, detail = run_validation(
+            db, task, checkout, inventory, pol, launcher, root=root,
+            allow_supervised_read_only=allow_supervised_read_only,
+            capacity_probe=capacity_probe,
+            quota_probe_cache=quota_probe_cache)
+        return action, "validation recovered: " + detail
     if task["state"] in TS.ACTIVE_STATES or task["state"] == "planned":
         ok, detail = dispatch(db, task, checkout, inventory, pol, launcher, root=root,
                               allow_supervised_read_only=allow_supervised_read_only,

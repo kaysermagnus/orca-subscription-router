@@ -215,7 +215,7 @@ def brief_sections(task, role, evidence=None):
         sections.append(("decisions", True, "Accepted decisions:\n" + decisions))
     failures = evidence.get("failures")
     if failures and role in ("correct", "implement", "diagnose"):
-        sections.append(("failed-attempts", False, "Previous failed attempts (do not repeat):\n" + failures))
+        sections.append(("failed-attempts", True, "Previous failed attempts (do not repeat):\n" + failures))
     commands = evidence.get("validation_commands")
     if commands and role in ("implement", "correct"):
         sections.append(("validation", True, "Run these checks before claiming completion:\n" + commands))

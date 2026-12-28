@@ -1867,6 +1867,8 @@ class TestCompletionEvidence(ExecCase):
         review = self.launched[-1]
         self.assertNotIn(marker, review["prompt"])
         self.assertIn("coordinator-generated diff", review["prompt"])
+        self.assertIn("historical context", review["prompt"])
+        self.assertIn("read-only shell inspection", review["prompt"])
         protected = review["metadata"].get("protected_paths") or []
         self.assertTrue(protected)
         diff_path = next((p for p in protected if p.endswith(".diff.patch")), None)
@@ -2185,10 +2187,13 @@ class TestTerminalOutcomeResume(ExecCase):
         tid, inv, row, evidence = self.start_agy()
         self.write_stream(row, evidence, [agy_init_event(self.checkout),
                                           agy_result_error("provider exploded")])
+        with TS.write_transaction(self.db):
+            self.db.execute("UPDATE tasks SET return_phase='review' WHERE id=?", (tid,))
         action, detail = self.resume(tid, inv, terminal_probe=probe_state("running"))
         self.assertEqual(action, "terminal-failure")
         task = TS.get_task(self.db, tid)
         self.assertEqual(task["state"], "blocked")
+        self.assertIsNone(task["return_phase"])
         self.assertIn("provider exploded", task["next_action"])
         attempt = self.attempt_row(tid)
         self.assertEqual(attempt["status"], "terminal-failure")
@@ -2229,6 +2234,17 @@ class TestTerminalOutcomeResume(ExecCase):
         before = len(self.launched)
         supervised_resume(self.db, reactivated, self.checkout, inv, self.pol, self.launcher)
         self.assertEqual(len(self.launched), before + 1)
+
+    def test_reactivation_tolerates_stale_return_phase_from_a_superseded_phase(self):
+        tid, inv, row, task = self.close_terminal_failure()
+        with TS.write_transaction(self.db):
+            self.db.execute("UPDATE tasks SET return_phase='review' WHERE id=?", (tid,))
+        task = TS.get_task(self.db, tid)
+        reactivated = EX.reactivate_terminal_failure(
+            self.db, task, self.checkout, note="legacy stale return_phase inspected; process died before effect",
+            confirm_zero_effect=True)
+        self.assertIsNone(reactivated["return_phase"])
+        self.assertEqual(reactivated["state"], EX.active_state_for_role(reactivated["phase"]))
 
     def test_reactivation_requires_explicit_zero_effect_confirmation_and_note(self):
         tid, inv, row, task = self.close_terminal_failure()
@@ -2671,6 +2687,21 @@ def agy_tool_step(name, index=5, state="DONE", conversation="conv-test"):
         "tool_info": {"name": name, "parameters": {}}}}
 
 
+class TestResumeCliWiring(unittest.TestCase):
+    def test_reconcile_only_flag_reaches_execution_engine(self):
+        class FakeDB:
+            def close(self):
+                pass
+        db = FakeDB()
+        with patch.object(climod, "_execution_context", return_value=(db, {}, [], {})), \
+             patch.object(climod.taskstore, "get_task", return_value={"id": "task-1"}), \
+             patch.object(climod.execmod, "resume", return_value=("noop", "ok")) as resume_mock, \
+             redirect_stdout(StringIO()):
+            code = climod.main(["resume", "task-1", "--reconcile-only"])
+        self.assertEqual(code, 0)
+        self.assertTrue(resume_mock.call_args.kwargs["reconcile_only"])
+
+
 class TestOperatorArtifactAcceptance(ExecCase):
     """Issue #42: operator-accepted invalid artifacts feed downstream briefs."""
 
@@ -2744,6 +2775,181 @@ class TestOperatorArtifactAcceptance(ExecCase):
         correct_prompt = self.launched[-1]["prompt"]
         self.assertIn("FINDING_MARK", correct_prompt)
         self.assertIn("request changes", correct_prompt)
+
+    def test_correction_terminal_failure_can_reactivate_without_stale_return_phase(self):
+        tid, task = self.reach_review()
+        findings = [{"id": "F3", "severity": "high", "blocking": True,
+                     "path": "a.py", "start_line": 1,
+                     "title": "claim lock admits delayed issuance",
+                     "content": "the lock is acquired before eligibility is rechecked",
+                     "recommendation": "recheck inside the lock"}]
+        self.artifact(task, "review", status="failed", findings=findings,
+                      summary="request changes: delayed second issuance")
+        action, detail = supervised_resume(
+            self.db, task, self.checkout, self.inv, self.pol, self.launcher)
+        self.assertEqual(action, "correction-needed", detail)
+        task = TS.get_task(self.db, tid)
+        self.assertEqual(task["state"], "correcting")
+        row = self.db.execute(
+            "SELECT * FROM attempts WHERE task_id=? AND role='correct' AND status='dispatched'",
+            (tid,)).fetchone()
+        self.assertIsNotNone(row, "premise: correction worker dispatched")
+
+        action, detail = supervised_resume(
+            self.db, task, self.checkout, self.inv, self.pol, self.launcher,
+            terminal_probe=probe_state("exited", observed_ts=time.time()))
+        self.assertEqual(action, "terminal-failure", detail)
+        task = TS.get_task(self.db, tid)
+        self.assertEqual(task["state"], "blocked")
+        self.assertIsNone(task["return_phase"])
+
+        reactivated = EX.reactivate_terminal_failure(
+            self.db, task, self.checkout,
+            note="operator inspected the correction terminal: process exited before artifact or checkout mutation",
+            confirm_zero_effect=True)
+        self.assertEqual((reactivated["state"], reactivated["phase"]), ("correcting", "correct"))
+        self.assertIsNone(reactivated["return_phase"])
+
+    def test_reconcile_only_suppresses_validation_then_ordinary_resume_runs_it(self):
+        tid, action, detail = self.start("refactor reporting across services")
+        self.assertEqual(action, "dispatched", detail)
+        while True:
+            task = TS.get_task(self.db, tid)
+            if task["phase"] == "implement":
+                break
+            self.artifact(task, task["phase"])
+            supervised_resume(self.db, task, self.checkout, self.inv, self.pol, self.launcher)
+        with open(os.path.join(self.checkout, "a.py"), "a") as f:
+            f.write("implementation change\n")
+        self.artifact(task, "implement", checks=[{"name": "tests", "result": "pass"}])
+        fd, marker = tempfile.mkstemp()
+        os.close(fd)
+        os.unlink(marker)
+        command = ("python3 -c \"from pathlib import Path; "
+                   f"Path({marker!r}).write_text('ran')\"")
+        old_commands = self.pol["validation_commands"]
+        self.pol["validation_commands"] = [command]
+        try:
+            action, detail = supervised_resume(
+                self.db, task, self.checkout, self.inv, self.pol, self.launcher,
+                reconcile_only=True)
+            self.assertEqual(action, "phase-complete", detail)
+            self.assertIn("reconcile-only", detail)
+            self.assertFalse(os.path.exists(marker), "validation command ran during reconcile-only")
+            task = TS.get_task(self.db, tid)
+            self.assertEqual((task["state"], task["phase"]), ("validating", "checks"))
+
+            action, detail = supervised_resume(
+                self.db, task, self.checkout, self.inv, self.pol, self.launcher)
+            self.assertIn("validation recovered", detail)
+            self.assertTrue(os.path.exists(marker), "ordinary resume did not run validation")
+        finally:
+            self.pol["validation_commands"] = old_commands
+            if os.path.exists(marker):
+                os.unlink(marker)
+
+    def test_reconcile_only_suppresses_correction_dispatch_until_ordinary_resume(self):
+        tid, task = self.reach_review()
+        findings = [{"id": "F2", "severity": "high", "blocking": True,
+                     "path": "a.py", "start_line": 1,
+                     "title": "stale snapshot overwrites activation",
+                     "content": "the conditional write is not fenced",
+                     "recommendation": "compare-and-swap the state transition"}]
+        self.artifact(task, "review", status="failed", findings=findings,
+                      summary="request changes: stale snapshot overwrite")
+        with TS.write_transaction(self.db):
+            self.db.execute("UPDATE tasks SET return_phase='review' WHERE id=?", (tid,))
+        task = TS.get_task(self.db, tid)
+        before_launches = len(self.launched)
+        action, detail = supervised_resume(
+            self.db, task, self.checkout, self.inv, self.pol, self.launcher,
+            reconcile_only=True)
+        self.assertEqual(action, "correction-needed", detail)
+        self.assertIn("reconcile-only", detail)
+        self.assertEqual(len(self.launched), before_launches)
+        task = TS.get_task(self.db, tid)
+        self.assertEqual(task["state"], "correcting")
+        self.assertIsNone(task["return_phase"])
+
+        action, detail = supervised_resume(
+            self.db, task, self.checkout, self.inv, self.pol, self.launcher,
+            reconcile_only=True)
+        self.assertEqual(action, "noop")
+        self.assertIn("dispatch suppressed", detail)
+        self.assertEqual(len(self.launched), before_launches)
+
+        action, detail = supervised_resume(
+            self.db, task, self.checkout, self.inv, self.pol, self.launcher)
+        self.assertEqual(action, "dispatched", detail)
+        self.assertEqual(len(self.launched), before_launches + 1)
+        self.assertIn("stale snapshot overwrites activation", self.launched[-1]["prompt"])
+
+    def test_valid_failed_review_details_reach_correction_brief(self):
+        tid, task = self.reach_review()
+        findings = [{"id": "F9", "severity": "high", "blocking": True,
+                     "path": "a.py", "start_line": 42,
+                     "title": "overlap restores access",
+                     "content": "worker A resumes after operator removal",
+                     "recommendation": "fence checkpoint creation"}]
+        self.artifact(task, "review", status="failed", findings=findings,
+                      summary="request changes: overlap restores access")
+        row = self.db.execute(
+            "SELECT evidence FROM attempts WHERE task_id=? AND status='dispatched' "
+            "ORDER BY started_ts DESC LIMIT 1", (tid,)).fetchone()
+        evidence = json.loads(row["evidence"])
+        with open(evidence["artifact"]) as f:
+            data = json.load(f)
+        data["failures"] = ["F9: overlap restores access"]
+        with open(evidence["artifact"], "w") as f:
+            json.dump(data, f)
+        before_launches = len(self.launched)
+        action, detail = supervised_resume(
+            self.db, task, self.checkout, self.inv, self.pol, self.launcher)
+        self.assertEqual(action, "correction-needed", detail)
+        self.assertEqual(len(self.launched), before_launches + 1)
+        prompt = self.launched[-1]["prompt"]
+        self.assertIn("F9: overlap restores access", prompt)
+        self.assertIn("a.py:42", prompt)
+        self.assertIn("worker A resumes after operator removal", prompt)
+        self.assertIn("Recommendation: fence checkpoint creation", prompt)
+
+    def test_correction_dispatch_blocks_before_omitting_required_findings(self):
+        tid, task = self.reach_review()
+        huge_detail = "interleaving detail " + ("x" * 20000)
+        findings = [{"id": "F1", "severity": "high", "blocking": True,
+                     "path": "a.py", "start_line": 1,
+                     "title": "overlap restores access",
+                     "content": huge_detail,
+                     "recommendation": "fence the conditional write"}]
+        self.artifact(task, "review", status="failed", findings=findings,
+                      summary="request changes: overlap restores access")
+        row = self.db.execute(
+            "SELECT evidence FROM attempts WHERE task_id=? AND status='dispatched' "
+            "ORDER BY started_ts DESC LIMIT 1", (tid,)).fetchone()
+        evidence = json.loads(row["evidence"])
+        with open(evidence["artifact"]) as f:
+            data = json.load(f)
+        data["failures"] = ["F1: overlap restores access"]
+        with open(evidence["artifact"], "w") as f:
+            json.dump(data, f)
+        before_launches = len(self.launched)
+        old_budget = self.pol["brief_budget_tokens"]
+        self.pol["brief_budget_tokens"] = 1000
+        try:
+            action, detail = supervised_resume(
+                self.db, task, self.checkout, self.inv, self.pol, self.launcher)
+        finally:
+            self.pol["brief_budget_tokens"] = old_budget
+        self.assertEqual(action, "correction-needed")
+        self.assertIn("mandatory brief context exceeds", detail)
+        self.assertEqual(len(self.launched), before_launches)
+        task = TS.get_task(self.db, tid)
+        self.assertEqual(task["state"], "blocked")
+        self.assertIn("mandatory brief context does not fit", task["next_action"])
+        correct_rows = self.db.execute(
+            "SELECT COUNT(*) c FROM attempts WHERE task_id=? AND role='correct'",
+            (tid,)).fetchone()
+        self.assertEqual(correct_rows["c"], 0)
 
     def test_without_acceptance_invalid_content_never_reaches_correction_briefs(self):
         tid, task = self.reach_review()

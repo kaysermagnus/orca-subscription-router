@@ -759,10 +759,23 @@ def _write_agy_settings(path, checkout, artifact_path, read_only, protected_path
     return settings
 
 
+def _terminal_worker_exit_command(shell_command):
+    """Bind Orca terminal-process liveness to the worker command.
+
+    Orca types --command into an interactive login shell. Without this wrapper
+    the shell returns to its prompt when the worker exits, so `terminal wait
+    --for exit` can keep reporting liveness forever for an artifactless dead
+    worker. The braces are significant: the interactive shell itself must exit
+    after the foreground worker/pipeline finishes, while preserving its status.
+    """
+    return "{ " + shell_command + "; subr_status=$?; exit $subr_status; }"
+
+
 def _terminal_create_command(title, shell_command, checkout, supervised=False):
     cmd = [providers.orca(), "terminal", "create",
            "--worktree", "path:" + os.path.abspath(checkout),
-           "--title", title, "--command", shell_command, "--keep-open", "--json"]
+           "--title", title, "--command", _terminal_worker_exit_command(shell_command),
+           "--keep-open", "--json"]
     if supervised:
         cmd.append("--focus")
     return cmd

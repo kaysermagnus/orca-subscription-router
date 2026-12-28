@@ -459,7 +459,8 @@ def cmd_resume(args):
         action, detail = execmod.resume(
             db, task, os.getcwd(), inventory, pol, launchmod.orca_launcher,
             allow_supervised_read_only=args.supervised_read_only,
-            recovery_launcher=launchmod.orca_recovery)
+            recovery_launcher=launchmod.orca_recovery,
+            reconcile_only=args.reconcile_only)
         print(f"{args.id}: {action} — {detail}")
         return 0
     finally:
@@ -1044,6 +1045,8 @@ def main(argv=None):
     sp.add_argument("id")
     sp.add_argument("--supervised-read-only", action="store_true",
                     help="confirm you will watch an unsandboxed research/review worker")
+    sp.add_argument("--reconcile-only", action="store_true",
+                    help="validate/reconcile a pending artifact here, but do not run validation or dispatch the next phase")
     sp.set_defaults(fn=cmd_resume)
 
     sp = sub.add_parser("reactivate",

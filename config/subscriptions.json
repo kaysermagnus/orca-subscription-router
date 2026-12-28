@@ -329,6 +329,7 @@
     },
     "brief_budget_tokens": 14000,
     "history_budget_tokens": 2000,
+    "validation_commands": [],
     "family_priors": {
       "planning": "anthropic",
       "review": "openai",
