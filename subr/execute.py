@@ -1424,6 +1424,29 @@ def artifact_acceptances(db, task_id):
     return accepted
 
 
+def decision_brief_text(decision):
+    """Compact structured decision evidence to the operative decision itself.
+
+    Worker artifacts often carry topic/decision plus bulky supporting details
+    and evidence arrays. The mandatory brief contract is the accepted decision,
+    not a Python repr of every evidentiary annotation; preserving the repr made
+    correction briefs overflow before their required failure evidence. Unknown
+    shapes fall back to their faithful string form rather than being dropped.
+    """
+    if not isinstance(decision, dict):
+        return str(decision)
+    topic = str(decision.get("topic") or "").strip()
+    operative = str(decision.get("decision") or decision.get("recommendation")
+                    or decision.get("summary") or "").strip()
+    if topic and operative:
+        return topic + ": " + operative
+    if operative:
+        return operative
+    if topic:
+        return topic
+    return str(decision)
+
+
 def collect_evidence(db, root, task, role, checkout=None, diff_text=None):
     """Assemble phase evidence from prior validated artifacts in this task.
     The planner's output reaches the implementer; failures reach corrections.
@@ -1469,7 +1492,7 @@ def collect_evidence(db, root, task, role, checkout=None, diff_text=None):
         if row["role"] == "plan" and data.get("summary"):
             evidence["plan"] = data["summary"]
         for d in data.get("decisions", []):
-            decisions.append(str(d))
+            decisions.append(decision_brief_text(d))
         for c in data.get("checks", []):
             check_results.append(f"{c.get('name')}: {c.get('result')}")
         if data.get("status") == "failed" or accepted_failure:
@@ -1491,11 +1514,18 @@ def collect_evidence(db, root, task, role, checkout=None, diff_text=None):
                 line_no = f.get("start_line") or f.get("line")
                 if location and line_no:
                     location = f"{location}:{line_no}"
+                severity = str(f.get("severity") or "")
+                if f.get("blocking"):
+                    badge = f"[{severity + '/' if severity else ''}blocking]"
+                elif severity:
+                    badge = f"[{severity}]"
+                else:
+                    badge = ""
                 prefix = " ".join(part for part in [
                     str(f.get("id") or ""),
-                    f"[{f.get('severity')}{'/blocking' if f.get('blocking') else ''}]",
+                    badge,
                     location,
-                ] if part and part != "[None]")
+                ] if part)
                 detail = str(f.get("description") or f.get("content") or "")
                 recommendation = str(f.get("recommendation") or "")
                 text = f"{prefix + ' ' if prefix else ''}{title}"

@@ -21,6 +21,10 @@ operator reactivation path.
   compact machine-generated form. If required evidence cannot fit, the launch
   must block with a size explanation rather than start a worker missing the
   very defect it exists to fix.
+- Compact structured decision evidence to its operative topic and decision
+  or recommendation rather than serializing bulky supporting evidence into
+  every downstream brief. Unknown decision shapes still fall back to faithful
+  string evidence rather than being dropped.
 - Clarify review-worker instructions so historical phase-scoped constraints do
   not masquerade as a ban on reading files during review, while preserving the
   checkout-write prohibition.

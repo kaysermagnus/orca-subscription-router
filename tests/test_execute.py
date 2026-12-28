@@ -1086,6 +1086,25 @@ class TestHappyPath(ExecCase):
         self.assertIn('"role": "research"', prompt)
 
 
+class TestDecisionBriefText(unittest.TestCase):
+    def test_structured_decisions_keep_topic_and_operative_decision_not_bulk_evidence(self):
+        text = EX.decision_brief_text({
+            "topic": "Trust registry",
+            "decision": "Use exact normalized projections",
+            "details": ["verbose implementation note"],
+            "evidence": "many paths",
+        })
+        self.assertEqual(text, "Trust registry: Use exact normalized projections")
+        self.assertNotIn("verbose implementation note", text)
+
+    def test_research_recommendations_and_unknown_shapes_are_not_dropped(self):
+        self.assertEqual(EX.decision_brief_text({
+            "topic": "Registry discovery", "recommendation": "Use provisioning-time registration"}),
+            "Registry discovery: Use provisioning-time registration")
+        unknown = {"question": 3, "details": ["only supporting detail"]}
+        self.assertIn("only supporting detail", EX.decision_brief_text(unknown))
+
+
 class TestEvidenceFlow(ExecCase):
     def test_plan_and_decisions_reach_implementer(self):
         tid, _, _ = self.start()
@@ -2890,7 +2909,11 @@ class TestOperatorArtifactAcceptance(ExecCase):
                      "path": "a.py", "start_line": 42,
                      "title": "overlap restores access",
                      "content": "worker A resumes after operator removal",
-                     "recommendation": "fence checkpoint creation"}]
+                     "recommendation": "fence checkpoint creation"},
+                    {"id": "F10", "blocking": True,
+                     "path": "a.py", "start_line": 7,
+                     "title": "missing severity remains readable",
+                     "content": "badge formatting must not invent None"}]
         self.artifact(task, "review", status="failed", findings=findings,
                       summary="request changes: overlap restores access")
         row = self.db.execute(
@@ -2912,6 +2935,8 @@ class TestOperatorArtifactAcceptance(ExecCase):
         self.assertIn("a.py:42", prompt)
         self.assertIn("worker A resumes after operator removal", prompt)
         self.assertIn("Recommendation: fence checkpoint creation", prompt)
+        self.assertIn("F10 [blocking] a.py:7 missing severity remains readable", prompt)
+        self.assertNotIn("[None/blocking]", prompt)
 
     def test_correction_dispatch_blocks_before_omitting_required_findings(self):
         tid, task = self.reach_review()
