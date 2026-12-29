@@ -759,10 +759,23 @@ def _write_agy_settings(path, checkout, artifact_path, read_only, protected_path
     return settings
 
 
+def _terminal_worker_exit_command(shell_command):
+    """Bind Orca terminal-process liveness to the worker command.
+
+    Orca types --command into an interactive login shell. Without this wrapper
+    the shell returns to its prompt when the worker exits, so `terminal wait
+    --for exit` can keep reporting liveness forever for an artifactless dead
+    worker. The braces are significant: the interactive shell itself must exit
+    after the foreground worker/pipeline finishes, while preserving its status.
+    """
+    return "{ " + shell_command + "; subr_status=$?; exit $subr_status; }"
+
+
 def _terminal_create_command(title, shell_command, checkout, supervised=False):
     cmd = [providers.orca(), "terminal", "create",
            "--worktree", "path:" + os.path.abspath(checkout),
-           "--title", title, "--command", shell_command, "--keep-open", "--json"]
+           "--title", title, "--command", _terminal_worker_exit_command(shell_command),
+           "--keep-open", "--json"]
     if supervised:
         cmd.append("--focus")
     return cmd
@@ -840,10 +853,19 @@ def _launch_devin(model, prompt, checkout, attempt_id, read_only, supervised,
     else:
         devin_cmd.extend(["--model", model])
         if read_only and supervised:
+            # supervised normal mode may need interactive permission answers;
+            # keep the session interactive so the watching operator can answer
             devin_cmd.extend(["--permission-mode", "normal"])
+            devin_cmd.extend(["--", prompt])
         elif not read_only:
+            # dangerous mode has no interactive permission prompts to answer.
+            # Print mode makes the CLI exit after the assigned turn, which is
+            # what lets terminal liveness distinguish a finished artifactless
+            # mutable worker from one that is still genuinely working.
             devin_cmd.extend(["--permission-mode", "dangerous"])
-        devin_cmd.extend(["--", prompt])
+            devin_cmd.extend(["-p", "--", prompt])
+        else:
+            devin_cmd.extend(["--", prompt])
         shell_command = shlex.join(devin_cmd)
         _write_pin_evidence(pin_evidence_path, "devin", model, prompt, verification, checkout, attempt)
     title = f"subr-{attempt_id}" if attempt_id else "subr-worker"

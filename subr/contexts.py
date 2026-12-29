@@ -148,14 +148,19 @@ def verify_checkpoint(path, expected):
     return True, "checkpoint matches"
 
 
-def checkout_diff(path):
+def checkout_diff(path, base_rev=None):
     """Coordinator-computed review diff: tracked changes plus untracked files.
 
-    Review workers do not need shell access to reconstruct the diff. Binary or
-    non-UTF8 content is lossily marked rather than trusted as clean.
+    Tracked changes are computed against base_rev (HEAD when omitted). Passing
+    the task's initial head is essential for workers that commit their work:
+    a clean checkout at the implementation head still has a reviewable diff
+    from the task base. Review workers do not need shell access to reconstruct
+    the diff. Binary or non-UTF8 content is lossily marked rather than trusted
+    as clean.
     """
     path = canonical_checkout(path)
-    out = subprocess.run(["git", "-C", path, "diff", "--no-ext-diff", "--no-textconv", "--find-renames", "HEAD", "--"],
+    base_rev = base_rev or "HEAD"
+    out = subprocess.run(["git", "-C", path, "diff", "--no-ext-diff", "--no-textconv", "--find-renames", base_rev, "--"],
                          capture_output=True, timeout=30)
     if out.returncode != 0:
         raise RuntimeError(f"git diff failed: {out.stderr.decode(errors='replace')[:200]}")
@@ -215,7 +220,7 @@ def brief_sections(task, role, evidence=None):
         sections.append(("decisions", True, "Accepted decisions:\n" + decisions))
     failures = evidence.get("failures")
     if failures and role in ("correct", "implement", "diagnose"):
-        sections.append(("failed-attempts", False, "Previous failed attempts (do not repeat):\n" + failures))
+        sections.append(("failed-attempts", True, "Previous failed attempts (do not repeat):\n" + failures))
     commands = evidence.get("validation_commands")
     if commands and role in ("implement", "correct"):
         sections.append(("validation", True, "Run these checks before claiming completion:\n" + commands))

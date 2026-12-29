@@ -18,6 +18,7 @@ subr plan --task "migrate the auth" [--json]
 subr run --task "..."                  # supervised multi-agent execution
 subr tasks status [--all]              # task progress; never launches work
 subr resume <task-id>                  # reconcile evidence and continue
+subr resume <task-id> --reconcile-only # reconcile here; never dispatch here
 subr approve <task-id>                 # plan approval; exact capacity cost too
 subr answer <task-id> --text "..."     # answer a waiting operator prompt
 subr review <task-id> [--frontier]     # independent review of current diff

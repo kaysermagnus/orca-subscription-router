@@ -33,6 +33,15 @@ def catalog_ok(agent, model):
     return verification
 
 
+TERMINAL_EXIT_SUFFIX = "; subr_status=$?; exit $subr_status; }"
+
+
+def unwrap_terminal_command(command):
+    if not command.startswith("{ ") or not command.endswith(TERMINAL_EXIT_SUFFIX):
+        raise AssertionError("worker command is not wrapped for terminal exit liveness: " + command)
+    return command[len("{ "):-len(TERMINAL_EXIT_SUFFIX)]
+
+
 class LaunchCase(unittest.TestCase):
     def setUp(self):
         self.checkout = tempfile.mkdtemp()
@@ -414,6 +423,8 @@ class TestLauncherReceipts(LaunchCase):
         self.assertIn("--title", cmd)
         self.assertEqual(kwargs.get("cwd"), self.checkout)
         shell_command = cmd[cmd.index("--command") + 1]
+        self.assertTrue(shell_command.startswith("{ "), shell_command)
+        self.assertIn("; subr_status=$?; exit $subr_status; }", shell_command)
         self.assertIn("/test/bin/devin --model swe-2-1-high", shell_command)
         self.assertIn("--permission-mode normal", shell_command)
         self.assertEqual(receipt["handle"], "term-1")
@@ -435,6 +446,7 @@ class TestLauncherReceipts(LaunchCase):
         cmd, _ = self.commands[0]
         shell_command = cmd[cmd.index("--command") + 1]
         self.assertIn("--permission-mode dangerous", shell_command)
+        self.assertIn(" -p -- ", shell_command)
         self.assertNotIn("--focus", cmd)
 
     def test_terminal_receipt_uses_canonical_worktree_id_when_path_is_denormalized(self):
@@ -472,7 +484,7 @@ class TestLauncherReceipts(LaunchCase):
         cmd, kwargs = self.commands[0]
         self.assertNotIn("--focus", cmd)
         self.assertEqual(kwargs.get("cwd"), self.checkout)
-        parts = shlex.split(cmd[cmd.index("--command") + 1])
+        parts = shlex.split(unwrap_terminal_command(cmd[cmd.index("--command") + 1]))
         self.assertEqual(parts[:2], ["/usr/bin/sandbox-exec", "-f"])
         profile_path = parts[2]
         self.assertEqual(parts[3], "/test/bin/devin")
@@ -518,7 +530,7 @@ class TestLauncherReceipts(LaunchCase):
                 "worktreeId": "repo-test::" + linked,
             }}}), **self.antigravity_metadata("gemini-4-neon", "review this"))
         cmd, _ = self.commands[0]
-        parts = shlex.split(cmd[cmd.index("--command") + 1])
+        parts = shlex.split(unwrap_terminal_command(cmd[cmd.index("--command") + 1]))
         with open(parts[2]) as f:
             profile = f.read()
         gitdir = os.path.realpath(subprocess.check_output(
@@ -536,10 +548,12 @@ class TestLauncherReceipts(LaunchCase):
             runner=self.runner(self.terminal_success()),
             **self.antigravity_metadata("gemini-4-neon", "implement this"))
         cmd, _ = self.commands[0]
-        parts = shlex.split(cmd[cmd.index("--command") + 1])
+        parts = shlex.split(unwrap_terminal_command(cmd[cmd.index("--command") + 1]))
         self.assertEqual(parts[0], "/test/bin/devin")
         self.assertNotIn("--process-model", parts)
         self.assertEqual(parts[parts.index("--permission-mode") + 1], "dangerous")
+        self.assertIn("-p", parts)
+        self.assertEqual(parts[parts.index("-p") + 1], "--")
 
     def test_unattended_devin_readonly_requires_os_write_sandbox(self):
         with patch("subr.integrations.write_sandbox_available", return_value=False):
@@ -559,7 +573,7 @@ class TestLauncherReceipts(LaunchCase):
                 **self.antigravity_metadata("gemini-4-neon", "review this"))
         cmd, _ = self.commands[0]
         self.assertIn("--focus", cmd)
-        parts = shlex.split(cmd[cmd.index("--command") + 1])
+        parts = shlex.split(unwrap_terminal_command(cmd[cmd.index("--command") + 1]))
         self.assertEqual(parts[0], "/test/bin/devin")
         self.assertNotIn("--process-model", parts)
 
@@ -575,7 +589,7 @@ class TestLauncherReceipts(LaunchCase):
         self.assertNotIn("--focus", cmd)
         self.assertEqual(kwargs.get("cwd"), self.checkout)
         shell_command = cmd[cmd.index("--command") + 1]
-        parts = shlex.split(shell_command)
+        parts = shlex.split(unwrap_terminal_command(shell_command))
         self.assertEqual(parts[:2], ["/usr/bin/sandbox-exec", "-f"])
         profile_path = parts[2]
         self.assertEqual(parts[3], "/test/bin/agy")
@@ -648,7 +662,7 @@ class TestLauncherReceipts(LaunchCase):
                 "worktreeId": "repo-test::" + linked,
             }}}), **self.antigravity_metadata("gemini-4-neon", "review this"))
         cmd, _ = self.commands[0]
-        parts = shlex.split(cmd[cmd.index("--command") + 1])
+        parts = shlex.split(unwrap_terminal_command(cmd[cmd.index("--command") + 1]))
         profile_path = parts[2]
         settings_path = parts[parts.index("--settings") + 1]
         gitdir = os.path.realpath(subprocess.check_output(
@@ -685,7 +699,7 @@ class TestLauncherReceipts(LaunchCase):
             runner=self.runner(self.terminal_success()), protected_paths=[protected_input],
             **self.antigravity_metadata("gemini-4-neon", "review this"))
         cmd, _ = self.commands[0]
-        parts = shlex.split(cmd[cmd.index("--command") + 1])
+        parts = shlex.split(unwrap_terminal_command(cmd[cmd.index("--command") + 1]))
         settings_path = parts[parts.index("--settings") + 1]
         with open(parts[2]) as f:
             profile = f.read()
@@ -703,7 +717,7 @@ class TestLauncherReceipts(LaunchCase):
             runner=self.runner(self.terminal_success()),
             **self.antigravity_metadata("gemini-4-neon", "implement this"))
         cmd, _ = self.commands[0]
-        parts = shlex.split(cmd[cmd.index("--command") + 1])
+        parts = shlex.split(unwrap_terminal_command(cmd[cmd.index("--command") + 1]))
         settings_path = parts[parts.index("--settings") + 1]
         with open(settings_path) as f:
             settings = json.load(f)
@@ -733,7 +747,7 @@ class TestLauncherReceipts(LaunchCase):
         cmd, _ = self.commands[0]
         self.assertIn("--focus", cmd)
         shell_command = cmd[cmd.index("--command") + 1]
-        parts = shlex.split(shell_command)
+        parts = shlex.split(unwrap_terminal_command(shell_command))
         self.assertEqual(parts[0], "/test/bin/agy")
         settings_path = parts[parts.index("--settings") + 1]
         with open(settings_path) as f:

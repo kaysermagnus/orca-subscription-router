@@ -41,6 +41,10 @@ class OperatorAcceptanceError(RuntimeError):
     """A requested operator acceptance of an invalid artifact is not admissible."""
 
 
+class OperatorContinuationError(RuntimeError):
+    """A requested correction-cap continuation does not satisfy its evidence contract."""
+
+
 def new_attempt_id():
     return "att-" + uuid.uuid4().hex[:8]
 
@@ -676,6 +680,11 @@ def write_instructions(path, brief, artifact_target, role, read_only,
             "in-scope file must be accounted — reviewed in files, or excluded with a",
             "non-empty reason. The coordinator rejects insufficient coverage and the",
             "review does not count as approval.",
+            "Phase-scoped constraints quoted inside the brief (for example,",
+            "research-phase operational constraints) are historical context for those",
+            "phases, not a prohibition on read-only inspection during this review.",
+            "If no file-reading tool is available, read-only shell inspection is permitted;",
+            "creating, modifying or deleting files remains forbidden.",
         ]
     lines += [
         "",
@@ -939,7 +948,9 @@ def dispatch(db, task, checkout, inventory, pol, launcher, root=None, now=None,
         evidence["diff"] = (
             "The complete coordinator-generated diff under review is too large to embed "
             "within the brief budget. Read this exact file before reviewing; do not use "
-            "shell commands or a worker-reconstructed diff as a substitute:\n"
+            "a worker-reconstructed diff as a substitute. If no file-reading tool is "
+            "available, read-only shell inspection of this exact file and checkout files "
+            "is permitted:\n"
             f"{diff_path}\nsha256: {digest}"
         )
         protected_inputs.append(diff_path)
@@ -951,8 +962,9 @@ def dispatch(db, task, checkout, inventory, pol, launcher, root=None, now=None,
                   "reselect a larger-context worker or reduce required context")
         TS.transition(db, task_id, task["version"], "coordinator", "brief-overflow",
                       {"role": role, "tokens": brief["tokens"], "budget": brief["budget"]},
-                      state="blocked", owner=None, return_phase=role,
-                      next_action="human review required: mandatory brief context does not fit")
+                      state="deferred", owner=None, return_phase=role,
+                      next_action=("mandatory brief context does not fit; increase the brief/model "
+                                   "capacity or reduce required context, then resume"))
         return False, detail
     # the recorded recall truth is what the brief actually carries. inclusion
     # is computed from evidence presence and the assembly's omissions — never
@@ -1026,6 +1038,7 @@ def dispatch(db, task, checkout, inventory, pol, launcher, root=None, now=None,
         base_evidence["review_scope"] = {
             "scope": conservation["decision"]["scope"],
             "rationale": conservation["decision"]["rationale"],
+            "base_head": conservation.get("base_head"),
             "base_coverage_id": conservation["decision"]["base_coverage_id"],
             "review_files": conservation["decision"]["review_files"],
             "chain_carried_files": conservation["decision"]["chain_carried_files"],
@@ -1466,14 +1479,48 @@ def collect_evidence(db, root, task, role, checkout=None, diff_text=None):
         for c in data.get("checks", []):
             check_results.append(f"{c.get('name')}: {c.get('result')}")
         if data.get("status") == "failed" or accepted_failure:
-            sigs = "; ".join(f.get("summary", "") for f in data.get("failures", []) if isinstance(f, dict))
-            finding_text = "; ".join(
-                str(f.get("summary") or f.get("title") or "")
-                for f in data.get("findings", []) if isinstance(f, dict)
-                if str(f.get("summary") or f.get("title") or ""))
+            failure_parts = []
+            for f in data.get("failures", []):
+                if isinstance(f, dict):
+                    failure_parts.append(str(f.get("summary") or f.get("title") or ""))
+                elif f:
+                    failure_parts.append(str(f))
+            sigs = "; ".join(part for part in failure_parts if part)
+            finding_parts = []
+            for f in data.get("findings", []):
+                if not isinstance(f, dict):
+                    continue
+                title = str(f.get("summary") or f.get("title") or "")
+                if not title:
+                    continue
+                location = str(f.get("path") or f.get("file") or "")
+                line_no = f.get("start_line") or f.get("line")
+                if location and line_no:
+                    location = f"{location}:{line_no}"
+                severity = str(f.get("severity") or "")
+                if f.get("blocking"):
+                    badge = f"[{severity + '/' if severity else ''}blocking]"
+                elif severity:
+                    badge = f"[{severity}]"
+                else:
+                    badge = ""
+                prefix = " ".join(part for part in [
+                    str(f.get("id") or ""),
+                    badge,
+                    location,
+                ] if part)
+                detail = str(f.get("description") or f.get("content") or "")
+                recommendation = str(f.get("recommendation") or "")
+                text = f"{prefix + ' ' if prefix else ''}{title}"
+                if detail:
+                    text += f" — {detail}"
+                if recommendation:
+                    text += f" Recommendation: {recommendation}"
+                finding_parts.append(text)
+            finding_text = "\n".join(finding_parts)
             line = f"{row['role']} attempt failed: {data.get('summary', '')} {sigs}".strip()
             if finding_text:
-                line += f" | findings: {finding_text}"
+                line += f" | findings:\n{finding_text}"
             failures.append(line)
     if decisions:
         evidence["decisions"] = "\n".join(dict.fromkeys(decisions))
@@ -1485,7 +1532,9 @@ def collect_evidence(db, root, task, role, checkout=None, diff_text=None):
     # callers pass the single-snapshot computation when one exists so binding,
     # brief and fingerprint all describe the same tree state
     if role == "review" and checkout:
-        evidence["diff"] = diff_text if diff_text is not None else contexts.checkout_diff(checkout)
+        base_head = task_initial_head(db, task["id"])
+        evidence["diff"] = (diff_text if diff_text is not None
+                            else contexts.checkout_diff(checkout, base_rev=base_head))
     return evidence
 
 
@@ -1568,6 +1617,30 @@ def validation_evidence_ok(db, task_id, checkout=None):
     return True
 
 
+def task_initial_head(db, task_id):
+    """Earliest durable checkout head for this task, used as the review base.
+
+    Implementation workers are allowed to commit. Binding review diffs to HEAD
+    would erase exactly those committed changes in a clean checkout, so review
+    evidence must instead be computed from the head recorded before the first
+    phase launched. Malformed legacy evidence falls back to HEAD semantics.
+    """
+    rows = db.execute(
+        "SELECT evidence FROM attempts WHERE task_id=? ORDER BY started_ts, rowid",
+        (task_id,)).fetchall()
+    for row in rows:
+        try:
+            evidence = json.loads(row["evidence"] or "{}")
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(evidence, dict):
+            continue
+        head = evidence.get("head")
+        if isinstance(head, str) and re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", head):
+            return head
+    return None
+
+
 def review_conservation_decision(db, task, checkout, pol):
     """Compute the review-scope classification for a review dispatch, or None
     when conservation does not apply (non-review phases, checks-only levels).
@@ -1588,7 +1661,8 @@ def review_conservation_decision(db, task, checkout, pol):
     # fresh fingerprint. compute_revision then hashes exactly the paths the
     # diff binds, in the same tree state.
     checkpoint = contexts.checkpoint(checkout)
-    diff_text = contexts.checkout_diff(checkout)
+    base_head = task_initial_head(db, task["id"])
+    diff_text = contexts.checkout_diff(checkout, base_rev=base_head)
     revision = reviewcons.compute_revision(diff_text, checkout)
     records = TS.review_coverage_for_task(db, task["id"])
     config = (pol.get("capacity") or {}).get("review_conservation") or {}
@@ -1599,6 +1673,7 @@ def review_conservation_decision(db, task, checkout, pol):
         independent_required=(target == "frontier-independent"))
     return {
         "matrix_target": target,
+        "base_head": base_head,
         "diff_text": diff_text,
         "revision": revision,
         "checkpoint": checkpoint,
@@ -1629,7 +1704,8 @@ def reconcile(db, task, artifact, pol, now=None):
     if artifact["status"] == "failed" or failures or blocking_findings:
         if total >= corr["total_attempts_cap"]:
             return _transition_detail(db, task, "waiting_user", "correction-cap",
-                                      {"total": total}, next_action="human decision required",
+                                      {"total": total, "attempt_id": artifact.get("attempt_id")},
+                                      next_action="human decision required",
                                       return_phase=role)
         new_sigs = []
         for check in failures:
@@ -1706,6 +1782,11 @@ def reconcile(db, task, artifact, pol, now=None):
 
 
 def _transition_detail(db, task, state, kind, data, **fields):
+    # Artifact-driven state advances supersede the reason any earlier phase was
+    # waiting or deferred. Unless this transition itself records a fresh return
+    # binding (worker-blocked, correction-cap, ...), stale return-phase state
+    # must not leak into the new active/terminal phase.
+    fields.setdefault("return_phase", None)
     TS.transition(db, task["id"], task["version"], "coordinator", kind, data,
                   state=state, **fields)
     return kind, json.dumps(data)
@@ -1827,6 +1908,116 @@ def accept_invalid_artifact(db, task, attempt_id=None, note=None,
     return TS.get_task(db, task["id"]), action, detail
 
 
+def correction_cap_checkpoint(db, task_id):
+    """Latest correction-cap checkpoint, ignoring later operator answer notes.
+
+    Answers are audit input, not state transitions that consume the checkpoint.
+    Any other newer event means the task has moved on and the cap artifact must
+    not be replayed through this path.
+    """
+    rows = db.execute(
+        "SELECT kind, data FROM events WHERE task_id=? ORDER BY id DESC", (task_id,)).fetchall()
+    for event in rows:
+        if event["kind"] == "answer":
+            continue
+        if event["kind"] == "correction-cap":
+            return event
+        return None
+    return None
+
+
+def continue_correction_cap(db, task, pol, note=None, actor="user", root=None, now=None):
+    """Operator continuation after a correction-cap human checkpoint.
+
+    Raising the cap is not itself enough evidence of what to do: the cap fired
+    while reconciling one concrete failed artifact, and blindly resuming the
+    return phase would merely repeat that phase against unchanged code. This
+    path records the operator rationale, revalidates that exact artifact, and
+    reconciles it under the current policy so failure signatures and
+    corrections_total advance exactly once through the ordinary state machine.
+    """
+    now = time.time() if now is None else now
+    root = root or TS.orch_root()
+    if pol is None:
+        pol = P.load_policy()
+    if not note or not str(note).strip():
+        raise OperatorContinuationError(
+            "continuation requires --note recording the operator's rationale")
+    if task["state"] != "waiting_user" or not task.get("return_phase"):
+        raise OperatorContinuationError(
+            f"task is {task['state']}, not waiting at a correction-cap return phase")
+    if pending_attempt(db, task["id"]) is not None:
+        raise OperatorContinuationError("a pending or launch-ambiguous attempt still exists")
+
+    blocking = correction_cap_checkpoint(db, task["id"])
+    if blocking is None:
+        raise OperatorContinuationError("task is not waiting at a correction-cap transition")
+    try:
+        blocking_data = json.loads(blocking["data"] or "{}")
+    except json.JSONDecodeError:
+        raise OperatorContinuationError("correction-cap checkpoint payload is not parseable")
+    if not isinstance(blocking_data, dict):
+        raise OperatorContinuationError("correction-cap checkpoint payload is not a JSON object")
+
+    cap = (pol.get("corrections") or {}).get("total_attempts_cap")
+    if task["corrections_total"] >= cap:
+        raise OperatorContinuationError(
+            f"corrections_total {task['corrections_total']} still reaches cap {cap}; "
+            "raise the machine-local correction cap before continuing")
+
+    role = task["return_phase"]
+    row = db.execute(
+        "SELECT * FROM attempts WHERE task_id=? AND role=? AND status='failed' "
+        "ORDER BY ended_ts DESC, started_ts DESC, rowid DESC LIMIT 1",
+        (task["id"], role)).fetchone()
+    if row is None:
+        raise OperatorContinuationError(f"no failed {role} artifact exists for the capped correction loop")
+    checkpoint_attempt = blocking_data.get("attempt_id")
+    if isinstance(checkpoint_attempt, str) and checkpoint_attempt and checkpoint_attempt != row["id"]:
+        raise OperatorContinuationError(
+            f"correction-cap checkpoint binds {checkpoint_attempt}, but latest failed {role} attempt is {row['id']}")
+    try:
+        evidence = json.loads(row["evidence"] or "{}")
+    except json.JSONDecodeError:
+        raise OperatorContinuationError("capped attempt evidence is not parseable")
+    if not isinstance(evidence, dict):
+        raise OperatorContinuationError("capped attempt evidence is not a JSON object")
+    expected_target = artifact_path(root, task["repo_id"], task["id"], row["id"])
+    target = evidence.get("artifact") or expected_target
+    artifact = read_artifact(target)
+    if artifact is None:
+        raise OperatorContinuationError("the artifact that caused the correction cap is missing or invalid JSON")
+    problems = contexts.validate_result_artifact(
+        artifact, task["id"], row["id"], expected_phase=row["phase"], expected_role=row["role"])
+    problems.extend(artifact_file_problems(target, expected_target, row, evidence))
+    if problems:
+        raise OperatorContinuationError(
+            "the capped artifact no longer validates as completion evidence: " + "; ".join(problems))
+    blocking_findings = [f for f in artifact.get("findings", [])
+                         if reviewcons.is_blocking_finding(f)]
+    if artifact.get("status") != "failed" and not failed_checks(artifact) and not blocking_findings:
+        raise OperatorContinuationError("the capped artifact carries no failure evidence to correct")
+
+    payload = {
+        "attempt_id": row["id"],
+        "role": role,
+        "phase": row["phase"],
+        "artifact": target,
+        "rationale": str(note).strip(),
+        "corrections_total_before": task["corrections_total"],
+        "total_attempts_cap": cap,
+    }
+    with TS.write_transaction(db):
+        # the human decision is durable before the state machine consumes it;
+        # reconcile then uses the ordinary path, so counters and signatures are
+        # never special-cased or double-counted
+        TS.transition(db, task["id"], task["version"], actor,
+                      "operator-correction-cap-continuation", payload)
+        fresh = TS.get_task(db, task["id"])
+        action, detail = reconcile(db, fresh, artifact, pol, now=now)
+    return TS.get_task(db, task["id"]), action, detail
+
+
 RECOVERY_BLOCKING_EVENTS = {
     "terminal-failure", "missing-completion-evidence", "invalid-artifact",
     "integrity-violation", "pin-mismatch", "pin-unverified",
@@ -1837,9 +2028,6 @@ def _terminal_failure_reactivation_candidate(db, task, attempt_id=None):
     if task["state"] != "blocked":
         raise OperatorReactivationError(
             f"task is {task['state']}, not blocked on a terminal failure")
-    if task.get("return_phase"):
-        raise OperatorReactivationError(
-            "task already has a recorded return phase; use resume rather than reactivation")
     rows = db.execute(
         "SELECT kind, data FROM events WHERE task_id=? ORDER BY id DESC", (task["id"],)).fetchall()
     blocking = None
@@ -2818,7 +3006,7 @@ def close_terminal_outcome(db, task_id, row, outcome, pin, grace, probe_cache=No
         if not exhausted_close:
             TS.transition(db, task_id, fresh["version"], "coordinator", status,
                           {"detail": detail, "outcome": outcome["outcome"]},
-                          state="blocked", owner=None,
+                          state="blocked", owner=None, return_phase=None,
                           next_action="human review required: " + detail[:120])
             return status, detail
 
@@ -2892,7 +3080,7 @@ def close_terminal_outcome(db, task_id, row, outcome, pin, grace, probe_cache=No
             transition_data["failover_lineage_id"] = lineage_id
             TS.transition(db, task_id, fresh["version"], "coordinator", "capacity-failover",
                           transition_data, state=active_state_for_role(row["role"]),
-                          phase=row["role"], owner=None,
+                          phase=row["role"], owner=None, return_phase=None,
                           next_action=f"dispatch failover replacement for {row['role']}")
             return status, (detail + f"; bounded failover replacement "
                             f"within {used}/{gate_evidence['failover_count_bound']} "
@@ -2908,7 +3096,7 @@ def close_terminal_outcome(db, task_id, row, outcome, pin, grace, probe_cache=No
                                        "bounded failover count exhausted" + reset_note))
             return status, detail + "; bounded failover count exhausted, deferred"
         TS.transition(db, task_id, fresh["version"], "coordinator", status,
-                      transition_data, state="blocked", owner=None,
+                      transition_data, state="blocked", owner=None, return_phase=None,
                       next_action="human review required: " + gate_evidence["reason"][:110])
         return status, detail + "; " + gate_evidence["reason"]
 
@@ -2916,7 +3104,7 @@ def close_terminal_outcome(db, task_id, row, outcome, pin, grace, probe_cache=No
 def resume(db, task, checkout, inventory, pol, launcher, root=None, now=None,
            allow_supervised_read_only=False, recovery_launcher=None, pin_auditor=None,
            capacity_probe=None, quota_probe_cache=None, terminal_probe=None,
-           session_probe=None):
+           session_probe=None, reconcile_only=False):
     """Reconcile finished phases and dispatch the next one. Returns (action, detail)."""
     now = time.time() if now is None else now
     try:
@@ -2925,7 +3113,8 @@ def resume(db, task, checkout, inventory, pol, launcher, root=None, now=None,
                             allow_supervised_read_only=allow_supervised_read_only,
                             recovery_launcher=recovery_launcher, pin_auditor=pin_auditor,
                             capacity_probe=capacity_probe, quota_probe_cache=quota_probe_cache,
-                            terminal_probe=terminal_probe, session_probe=session_probe)
+                            terminal_probe=terminal_probe, session_probe=session_probe,
+                            reconcile_only=reconcile_only)
     finally:
         # every pass end projects newly-durable usage rows into the burn ledger.
         # Closes end their pass with returns, and the terminal-state early
@@ -2943,7 +3132,7 @@ def resume(db, task, checkout, inventory, pol, launcher, root=None, now=None,
 def _resume_impl(db, task, checkout, inventory, pol, launcher, root=None, now=None,
                  allow_supervised_read_only=False, recovery_launcher=None, pin_auditor=None,
                  capacity_probe=None, quota_probe_cache=None, terminal_probe=None,
-                 session_probe=None):
+                 session_probe=None, reconcile_only=False):
     root = root or TS.orch_root()
     now = time.time() if now is None else now
     checkout = contexts.canonical_checkout(checkout)
@@ -2959,6 +3148,10 @@ def _resume_impl(db, task, checkout, inventory, pol, launcher, root=None, now=No
 
     row = pending_attempt(db, task_id)
     if task["state"] == "waiting_user" and task.get("return_phase") and not edits_gated(task, pol):
+        if correction_cap_checkpoint(db, task_id) is not None:
+            return "held", ("correction cap requires an explicit operator continuation; "
+                            "raise the machine-local cap if appropriate and run "
+                            "`subr continue-correction` with a recorded rationale")
         capacity_gate = TS.capacity_approval_state(db, task_id)
         if capacity_gate is not None and capacity_gate["approved"] is None:
             return "held", ("exact capacity approval is still required; run `subr approve` "
@@ -3228,7 +3421,8 @@ def _resume_impl(db, task, checkout, inventory, pol, launcher, root=None, now=No
                         # close-time diff IS the dispatch-time diff — derive
                         # the scope from it rather than trusting nothing.
                         try:
-                            close_diff = contexts.checkout_diff(checkout)
+                            close_diff = contexts.checkout_diff(
+                                checkout, base_rev=task_initial_head(db, task_id))
                             close_revision = reviewcons.compute_revision(close_diff, checkout)
                             scope_files = sorted(close_revision["files"])
                         except Exception:
@@ -3318,6 +3512,9 @@ def _resume_impl(db, task, checkout, inventory, pol, launcher, root=None, now=No
             else:
                 action, detail = reconcile(db, fresh, artifact, pol)
         task = TS.get_task(db, task_id)
+        if reconcile_only:
+            return action, (f"{detail}; reconcile-only: validation and next dispatch "
+                            "suppressed in this checkout")
         if task["state"] in TS.ACTIVE_STATES and task["phase"] == "checks":
             vaction, vdetail = run_validation(
                 db, task, checkout, inventory, pol, launcher, root=root,
@@ -3333,7 +3530,21 @@ def _resume_impl(db, task, checkout, inventory, pol, launcher, root=None, now=No
             return action, f"{detail}; next dispatch: {launch_detail}"
         return action, detail
 
-    # no pending attempt: dispatch current phase
+    # no pending attempt: dispatch current phase unless this pass was explicitly
+    # limited to reconciling evidence in the dispatch-bound checkout
+    if reconcile_only:
+        return "noop", "reconcile-only: no pending result artifact; dispatch suppressed"
+    if task["state"] in TS.ACTIVE_STATES and task["phase"] == "checks":
+        # validation is coordinator execution, not a model dispatch. A crash —
+        # or an intentional reconcile-only pass — can leave the task exactly
+        # here; recover by running the configured gate in the implementation
+        # checkout rather than trying to launch a nonexistent checks worker.
+        action, detail = run_validation(
+            db, task, checkout, inventory, pol, launcher, root=root,
+            allow_supervised_read_only=allow_supervised_read_only,
+            capacity_probe=capacity_probe,
+            quota_probe_cache=quota_probe_cache)
+        return action, "validation recovered: " + detail
     if task["state"] in TS.ACTIVE_STATES or task["state"] == "planned":
         ok, detail = dispatch(db, task, checkout, inventory, pol, launcher, root=root,
                               allow_supervised_read_only=allow_supervised_read_only,

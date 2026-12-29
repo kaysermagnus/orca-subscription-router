@@ -505,11 +505,11 @@ class TestDegradationEvidence(ReviewConservationCase):
         real_diff = contexts.checkout_diff
         mutated = {"done": False}
 
-        def mutating_diff(checkout):
+        def mutating_diff(checkout, base_rev=None):
             # the conservation decision checkpoints the tree, then computes
             # the diff; mutating inside that window is exactly the production
             # race the single-snapshot binding exists to catch
-            result = real_diff(checkout)
+            result = real_diff(checkout, base_rev=base_rev)
             if not mutated["done"]:
                 mutated["done"] = True
                 write_file(checkout, "alpha.py", "alpha = 3\n")

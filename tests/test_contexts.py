@@ -210,6 +210,18 @@ class TestCheckoutDiff(unittest.TestCase):
         self.assertIn("new_module.py", diff)
         self.assertIn("+new_value = 3", diff)
 
+    def test_diff_against_task_base_includes_committed_implementation(self):
+        path = git_repo()
+        base = subprocess.run(["git", "-C", path, "rev-parse", "HEAD"],
+                              check=True, capture_output=True, text=True).stdout.strip()
+        with open(os.path.join(path, "a.py"), "a") as f:
+            f.write("committed_feature = True\n")
+        subprocess.run(["git", "-C", path, "add", "a.py"], check=True)
+        subprocess.run(["git", "-C", path, "commit", "-qm", "implementation"], check=True)
+        self.assertEqual(C.checkout_diff(path), "(no diff: checkout matches HEAD)")
+        diff = C.checkout_diff(path, base_rev=base)
+        self.assertIn("+committed_feature = True", diff)
+
     def test_empty_untracked_file_is_represented(self):
         path = git_repo()
         open(os.path.join(path, "empty.py"), "w").close()
@@ -285,10 +297,19 @@ class TestBriefs(unittest.TestCase):
 
     def test_budget_drops_optional_first(self):
         ev = {"plan": "p", "validation_commands": "c",
-              "failures": "x" * 40000}  # ~10k tokens of optional history
+              "history": "x" * 40000}  # ~10k tokens of optional recall history
         b = C.assemble_brief(self.TASK, "implement", ev, budget_tokens=2000)
-        self.assertIn("failed-attempts", b["omissions"])
+        self.assertIn("history", b["omissions"])
         self.assertTrue(b["fit"])
+
+    def test_failed_attempts_are_mandatory_for_correction_briefs(self):
+        ev = {"plan": "p", "validation_commands": "c",
+              "failures": "review finding detail " + ("x" * 40000)}
+        b = C.assemble_brief(self.TASK, "correct", ev, budget_tokens=2000)
+        self.assertNotIn("failed-attempts", b["omissions"])
+        self.assertIn("review finding detail", b["text"])
+        self.assertTrue(b["overflow"])
+        self.assertFalse(b["fit"])
 
     def test_mandatory_never_truncated_but_overflow_flags(self):
         ev = {"plan": "p" * 40000, "validation_commands": "c"}
