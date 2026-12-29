@@ -348,3 +348,47 @@ launch and SHALL NOT become a standing authorization.
 #### Scenario: Abandoned task reservation remains visible
 - **WHEN** an operator abandons a task whose active or ambiguous attempt holds a reservation
 - **THEN** abandonment ends task dispatch but does not release the reservation, which remains visible until terminal proof or explicit recorded resolution
+
+### Requirement: Terminal liveness binds the worker command
+Terminal-liveness evidence used for terminal failure, capacity exhaustion and
+failover decisions SHALL represent the worker command, not merely the Orca
+terminal shell that hosts it. If a keep-open shell can outlive the worker, the
+launcher SHALL arrange shell termination with the worker or the coordinator
+SHALL treat liveness as unprovable rather than evidence that the worker is
+alive.
+
+#### Scenario: Artifactless worker exit is terminal evidence
+- **WHEN** a Devin worker process exits without a result artifact while its hosting terminal remains open only for inspection
+- **THEN** terminal reconciliation does not classify the worker as running merely because that shell remains open
+
+#### Scenario: Shell death after worker death does not manufacture effects
+- **WHEN** an artifactless worker has already exited and its hosting shell later closes
+- **THEN** the terminal outcome remains the original worker terminal outcome and no additional worker effect is inferred
+
+#### Scenario: Mutable Devin worker completion is terminal evidence
+- **WHEN** a mutable Devin worker finishes its assigned turn without writing a result artifact
+- **THEN** its noninteractive CLI exits instead of returning to an interactive prompt, so the coordinator does not wait forever behind a completed session
+
+### Requirement: Operator reactivation after zero-effect process death
+A task blocked on terminal failure MAY re-enter the failed phase only through
+an explicit operator command — never automatically. Reactivation SHALL require
+positive zero-effect confirmation with a recorded evidence note, SHALL be
+recorded with actor="user", and SHALL machine-verify artifact absence, a clean
+mutation scan and an unchanged checkout fingerprint, refusing whenever
+machine-contradicting evidence exists.
+
+#### Scenario: Verified zero-effect reactivation re-enters the phase
+- **WHEN** a worker died terminally with no artifact, an empty mutation scan and an unchanged checkout fingerprint, and the operator confirms zero effect with a rationale note
+- **THEN** the task re-enters the failed phase's active state with a user-actor transition and the phase redispatches
+
+#### Scenario: Missing confirmation or rationale refuses
+- **WHEN** the operator omits the explicit zero-effect confirmation or the evidence note
+- **THEN** no state transition occurs and the task remains blocked
+
+#### Scenario: Machine-contradicted zero effect refuses
+- **WHEN** mutation evidence, a late-arriving artifact or checkout drift exists for the terminal attempt
+- **THEN** reactivation is refused as effect-ambiguous regardless of operator attestation
+
+#### Scenario: Non-terminal blocks are not reactivatable
+- **WHEN** a task is blocked on invalid evidence, pin failure or any non-terminal cause, or is not blocked at all
+- **THEN** the reactivation command refuses without state change
