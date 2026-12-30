@@ -467,6 +467,29 @@ def cmd_resume(args):
         db.close()
 
 
+ACTIVE_DISPATCH_STATES = {
+    "researching", "planning", "implementing", "validating", "reviewing",
+    "correcting", "diagnosing",
+}
+
+
+def _dispatch_operator_recovery(args, task, db, inventory, pol):
+    """Continue an operator-recovered active phase immediately when possible.
+
+    Recovery reconciliation can re-enter pre-implementation research/planning as
+    well as correction/diagnosis. Returning success without dispatching those
+    active states would silently leave the task idle until the operator happened
+    to run a separate resume.
+    """
+    if task["state"] not in ACTIVE_DISPATCH_STATES:
+        return 0
+    ok, ddetail = execmod.dispatch(
+        db, task, os.getcwd(), inventory, pol, launchmod.orca_launcher,
+        allow_supervised_read_only=args.supervised_read_only)
+    print(f"{args.id}: {ddetail}")
+    return 0 if ok else 2
+
+
 def cmd_reactivate(args):
     ctx = _execution_context(args)
     if ctx is None:
@@ -512,13 +535,7 @@ def cmd_accept_artifact(args):
             print(f"error: {exc}", file=sys.stderr)
             return 2
         print(f"{args.id}: operator-artifact-acceptance — {action}: {detail}")
-        if task["state"] in ("correcting", "diagnosing"):
-            ok, ddetail = execmod.dispatch(
-                db, task, os.getcwd(), inventory, pol, launchmod.orca_launcher,
-                allow_supervised_read_only=args.supervised_read_only)
-            print(f"{args.id}: {ddetail}")
-            return 0 if ok else 2
-        return 0
+        return _dispatch_operator_recovery(args, task, db, inventory, pol)
     finally:
         db.close()
 
@@ -540,13 +557,7 @@ def cmd_continue_correction(args):
             print(f"error: {exc}", file=sys.stderr)
             return 2
         print(f"{args.id}: operator-correction-continuation — {action}: {detail}")
-        if task["state"] in ("correcting", "diagnosing"):
-            ok, ddetail = execmod.dispatch(
-                db, task, os.getcwd(), inventory, pol, launchmod.orca_launcher,
-                allow_supervised_read_only=args.supervised_read_only)
-            print(f"{args.id}: {ddetail}")
-            return 0 if ok else 2
-        return 0
+        return _dispatch_operator_recovery(args, task, db, inventory, pol)
     finally:
         db.close()
 

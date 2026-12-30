@@ -1789,7 +1789,7 @@ def reconcile(db, task, artifact, pol, now=None):
             counts[sig] = counts.get(sig, 0) + 1
             new_sigs.append(sig)
         worst = max((counts[s] for s in new_sigs), default=0)
-        if role == "review" or blocking_findings:
+        if role == "review":
             target_state, target_role = "correcting", "correct"
         elif worst >= corr["same_signature_limit"] and not task["post_diagnosis_used"]:
             return _transition_detail(db, task, "diagnosing", "diagnosis-needed",

@@ -1557,6 +1557,22 @@ class TestCriticalGate(ExecCase):
         self.assertEqual((task["state"], task["phase"]), ("implementing", "implement"))
         self.assertEqual(len(self.launched), launches_before + 1)
 
+    def test_initial_plan_blocking_findings_reenter_planning_not_correction(self):
+        tid, _, _ = self.start("production payment authorization migration")
+        task = TS.get_task(self.db, tid)
+        self.artifact(task, "research")
+        supervised_resume(self.db, task, self.checkout, self.inv, self.pol, self.launcher)
+        task = TS.get_task(self.db, tid)
+        self.artifact(task, "plan", status="failed", findings=[{
+            "severity": "critical", "file": "openspec/changes/x/proposal.md", "line": 1,
+            "claim": "draft would bypass approval", "evidence": "draft text"}],
+            summary="draft contains blocking design finding")
+        supervised_resume(self.db, task, self.checkout, self.inv, self.pol, self.launcher)
+        task = TS.get_task(self.db, tid)
+        self.assertEqual((task["state"], task["phase"]), ("planning", "plan"))
+        self.assertIn("draft contains blocking design finding", self.launched[-1]["prompt"])
+        self.assertEqual(task["plan_revision"], 0)
+
     def test_failed_initial_research_reenters_research_not_correction(self):
         tid, _, _ = self.start("production payment authorization migration")
         task = TS.get_task(self.db, tid)
@@ -3048,6 +3064,27 @@ class TestResumeCliWiring(unittest.TestCase):
             code = climod.main(["resume", "task-1", "--reconcile-only"])
         self.assertEqual(code, 0)
         self.assertTrue(resume_mock.call_args.kwargs["reconcile_only"])
+
+    def test_operator_recovery_commands_dispatch_reentered_preimplementation_phase(self):
+        class FakeDB:
+            def close(self):
+                pass
+        for command, recovery_fn in (
+                ("accept-artifact", "accept_invalid_artifact"),
+                ("continue-correction", "continue_correction_cap")):
+            with self.subTest(command=command):
+                db = FakeDB()
+                recovered = {"id": "task-1", "state": "planning", "phase": "plan"}
+                with patch.object(climod, "_execution_context", return_value=(db, {}, [], {})), \
+                     patch.object(climod.taskstore, "get_task", return_value={"id": "task-1"}), \
+                     patch.object(climod.execmod, recovery_fn,
+                                  return_value=(recovered, "correction-needed", "re-enter planning")), \
+                     patch.object(climod.execmod, "dispatch",
+                                  return_value=(True, "dispatched planning")) as dispatch_mock, \
+                     redirect_stdout(StringIO()):
+                    code = climod.main([command, "task-1", "--note", "operator verified recovery"])
+                self.assertEqual(code, 0)
+                self.assertTrue(dispatch_mock.called)
 
 
 class TestOperatorArtifactAcceptance(ExecCase):
