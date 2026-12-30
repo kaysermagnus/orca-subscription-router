@@ -376,3 +376,76 @@ bookkeeping SHALL follow the ordinary failure reconcile path.
 #### Scenario: Identity problems are not acceptable
 - **WHEN** an invalid artifact has task, attempt, phase or role binding problems rather than a pure verdict contradiction
 - **THEN** operator acceptance is refused because there is no trustworthy content to reinterpret
+
+### Requirement: Plain-string finding evidence
+When a failed artifact represents findings as plain strings, downstream correction evidence SHALL preserve their text as advisory evidence. Plain strings SHALL NOT become blocking findings merely because they are preserved.
+
+#### Scenario: Diagnosis string reaches correction
+- **WHEN** a failed diagnosis or review artifact carries a plain-string finding and correction is dispatched
+- **THEN** the correction brief includes that finding text
+
+#### Scenario: String shape does not escalate severity
+- **WHEN** an artifact carries a plain-string finding without structured blocking metadata
+- **THEN** the coordinator does not treat the string alone as a blocking finding
+
+### Requirement: Read-only external input boundary is explicit
+Unattended read-only worker instructions SHALL define the readable input
+boundary as the checkout plus coordinator-protected input references. Workers
+SHALL be instructed not to probe sibling repositories or other outside paths
+unless those paths are explicitly supplied as coordinator inputs.
+
+#### Scenario: Sibling path is outside the input boundary
+- **WHEN** a read-only review brief quotes historical task text mentioning a sibling repository but no sibling files are supplied as coordinator inputs
+- **THEN** the worker instructions direct the reviewer not to probe that outside path
+
+### Requirement: Permission denial does not erase completion evidence
+When outside evidence is needed but unavailable inside the explicit input
+boundary, the worker SHALL record the limitation or exclusion in its result
+artifact and SHALL still write that artifact. A permission denial SHALL NOT be
+treated as a reason to finish artifactless.
+
+#### Scenario: Denied read still produces an artifact
+- **WHEN** an unattended read-only worker encounters a denied read outside the explicit input boundary
+- **THEN** the instructions require a success, failed, or blocked result artifact rather than ending without completion evidence
+
+### Requirement: Initial research and planning repair routing
+Before the first successful plan revision, failure of initial research or planning SHALL re-enter the phase whose completion evidence is missing rather than routing through post-implementation correction. Failure of pre-plan diagnosis or legacy pre-plan correction SHALL also re-enter that missing research or planning phase. Failed status, failed validation checks, and blocking findings all count as failure evidence.
+
+#### Scenario: Failed initial critical plan can be repaired
+- **WHEN** a critical initial planning attempt fails before any plan revision and no implementation attempt exists
+- **THEN** the coordinator may dispatch another planning attempt carrying the failure evidence without waiting for approval of a nonexistent plan revision
+
+#### Scenario: Blocking planning findings re-enter planning
+- **WHEN** a failed initial planning artifact carries blocking findings before any plan revision
+- **THEN** the coordinator re-enters planning with that failure evidence rather than dispatching post-implementation correction
+
+#### Scenario: Failed pre-plan diagnosis re-enters missing pre-implementation work
+- **WHEN** diagnosis fails before any plan revision
+- **THEN** the coordinator re-enters the first unproven research or planning phase rather than dispatching a mutable correction worker or waiting for approval of a nonexistent plan
+
+#### Scenario: Failed legacy pre-plan correction re-enters missing pre-implementation work
+- **WHEN** a legacy correction fails before any plan revision
+- **THEN** the coordinator re-enters the first unproven research or planning phase rather than treating the failed correction as post-implementation repair evidence
+
+#### Scenario: Pre-implementation correction cannot skip planning
+- **WHEN** a legacy correction completes while no plan revision exists for a task whose level requires planning
+- **THEN** the task re-enters the first unproven research or planning phase rather than advancing directly to validation or review
+
+#### Scenario: Operator recovery continues re-entered work
+- **WHEN** operator recovery reconciliation re-enters an active research or planning phase
+- **THEN** the operator recovery command attempts to dispatch that phase rather than silently leaving it idle
+
+### Requirement: Initial planning correction approval boundary
+Pre-implementation repair SHALL NOT be blocked solely because plan approval is absent when no implementation, validation, review, or completed prior correction cycle exists. Implementation, and correction after a plan revision or implementation attempt, SHALL remain approval-gated.
+
+#### Scenario: Repaired plan still gates implementation
+- **WHEN** the replacement planning attempt succeeds and produces the first plan revision
+- **THEN** implementation waits for approval of that plan revision before any implementation worker dispatches
+
+#### Scenario: Post-planning evidence fails closed
+- **WHEN** a critical task has no plan revision but durable evidence shows an implementation, validation, review, or completed prior correction cycle exists
+- **THEN** correction remains approval-gated rather than inferring initial-planning status
+
+#### Scenario: Post-plan correction remains gated
+- **WHEN** a critical plan revision exists and its approval is absent or stale
+- **THEN** implementation and correction edits wait for approval of the current plan revision
