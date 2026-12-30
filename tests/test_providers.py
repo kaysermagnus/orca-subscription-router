@@ -222,6 +222,114 @@ class AntigravityQuotaNormalizationTests(unittest.TestCase):
         self.assertIsNone(rows["claude-opus-5-5"]["quota_group"])
         self.assertTrue(rows["claude-opus-5-5"]["capacity_unmapped"])
 
+    def test_live_bound_inventory_ignores_stale_manual_exhaustion(self):
+        now = time.time()
+        manual_burns = [{"ts": now - 3600, "sub": "antigravity",
+                         "model": "gemini-4-neon", "tokens": 250000}]
+        cfg = {"subscriptions": {"antigravity": {
+            "enabled": True,
+            "windows": {"weekly": {"type": "rolling", "seconds": 604800, "limit": 200000}},
+            "models": {"gemini-4-neon": {"capabilities": ["reasoning"], "family": "google",
+                                          "tier": "frontier", "max_context_tokens": 1000000}},
+        }}}
+
+        def fake_refresh(cfg, installed_only=False):
+            cfg["subscriptions"]["antigravity"]["live"] = {
+                "groups": {"Gemini Models": {
+                    "5h": {"remaining_fraction": 1.0, "reset_time": now + 1800},
+                    "weekly": {"remaining_fraction": 1.0, "reset_time": now + 604800},
+                }},
+                "models": {"gemini-4-neon": "Gemini Models"},
+                "unmapped_models": {},
+                "catalog_models": {"gemini-4-neon": "Gemini Neon"},
+            }
+            return {}
+
+        with patch("subr.inventory.providers.refresh", side_effect=fake_refresh), \
+             patch("subr.inventory.store.load_burns",
+                   side_effect=lambda sub=None: [b for b in manual_burns if sub is None or b.get("sub") == sub]), \
+             patch("subr.inventory.unimported_usage", return_value={}):
+            inventory, pol, problems, meta = invmod.assemble(cfg)
+        row = next(m for m in inventory if m["model"] == "gemini-4-neon")
+        self.assertEqual(row["frontier_fraction"], 1.0)
+        self.assertFalse(row["exhausted"])
+        self.assertEqual(row["quota_group"], "Gemini Models")
+        self.assertEqual(row["conservation"]["kind"], "fixed")
+
+    def test_live_bound_inventory_exhaustion_not_diluted_by_manual_headroom(self):
+        cfg = {"subscriptions": {"antigravity": {
+            "enabled": True,
+            "windows": {"weekly": {"type": "rolling", "seconds": 604800, "limit": 200000}},
+            "models": {"gemini-4-neon": {"capabilities": ["reasoning"], "family": "google",
+                                          "tier": "frontier", "max_context_tokens": 1000000}},
+        }}}
+
+        def fake_refresh(cfg, installed_only=False):
+            cfg["subscriptions"]["antigravity"]["live"] = {
+                "groups": {"Gemini Models": {
+                    "5h": {"remaining_fraction": 0.0},
+                    "weekly": {"remaining_fraction": 0.8},
+                }},
+                "models": {"gemini-4-neon": "Gemini Models"},
+                "unmapped_models": {},
+                "catalog_models": {"gemini-4-neon": "Gemini Neon"},
+            }
+            return {}
+
+        with patch("subr.inventory.providers.refresh", side_effect=fake_refresh), \
+             patch("subr.inventory.unimported_usage", return_value={}):
+            inventory, pol, problems, meta = invmod.assemble(cfg)
+        row = next(m for m in inventory if m["model"] == "gemini-4-neon")
+        self.assertEqual(row["frontier_fraction"], 0.0)
+        self.assertTrue(row["exhausted"])
+
+    def test_unmapped_inventory_does_not_infer_capacity_from_manual_headroom(self):
+        cfg = {"subscriptions": {"antigravity": {
+            "enabled": True,
+            "windows": {"weekly": {"type": "rolling", "seconds": 604800, "limit": 200000}},
+            "models": {"gemini-4-neon": {"capabilities": ["reasoning"], "family": "google",
+                                          "tier": "frontier", "max_context_tokens": 1000000}},
+        }}}
+
+        def fake_refresh(cfg, installed_only=False):
+            cfg["subscriptions"]["antigravity"]["live"] = {
+                "groups": {},
+                "models": {},
+                "unmapped_models": {"gemini-4-neon": "no resolvable shared quota group"},
+                "catalog_models": {"gemini-4-neon": "Gemini Neon"},
+            }
+            return {}
+
+        with patch("subr.inventory.providers.refresh", side_effect=fake_refresh), \
+             patch("subr.inventory.unimported_usage", return_value={}):
+            inventory, pol, problems, meta = invmod.assemble(cfg)
+        row = next(m for m in inventory if m["model"] == "gemini-4-neon")
+        self.assertIsNone(row["frontier_fraction"])
+        self.assertTrue(row["capacity_unmapped"])
+
+    def test_direct_advisory_route_still_enforces_manual_window(self):
+        now = time.time()
+        manual_burns = [{"ts": now - 3600, "sub": "antigravity",
+                         "model": "gemini-4-neon", "tokens": 250000}]
+        cfg = {"local": {"enabled": False}, "subscriptions": {"antigravity": {
+            "enabled": True,
+            "windows": {"weekly": {"type": "rolling", "seconds": 604800, "limit": 200000}},
+            "models": {"gemini-4-neon": {"capabilities": ["reasoning"], "family": "google",
+                                          "tier": "frontier", "max_context_tokens": 1000000}},
+            "live": {
+                "groups": {"Gemini Models": {
+                    "5h": {"remaining_fraction": 1.0},
+                    "weekly": {"remaining_fraction": 1.0},
+                }},
+                "models": {"gemini-4-neon": "Gemini Models"},
+            },
+        }}}
+        with patch("subr.router.store.load_burns",
+                   side_effect=lambda sub=None: [b for b in manual_burns if sub is None or b.get("sub") == sub]):
+            result = router.route(cfg, "review the architectural change", now=now)
+        self.assertIsNone(result["sub"])
+        self.assertEqual(result["source"], "none")
+
     def test_advisory_route_skips_unmapped_model_without_key_error(self):
         cfg = {"local": {"enabled": False}, "subscriptions": {"antigravity": {
             "enabled": True, "windows": {},

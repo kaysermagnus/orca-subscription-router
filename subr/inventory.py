@@ -119,7 +119,11 @@ def assemble(cfg, installed_only=False, now=None):
         exhausted = any(st["exhausted"] for st in states.values())
         positive = [st for st in states.values() if st["limit"]]
         frac = min((st["remaining"] / st["limit"] for st in positive), default=None)
-        # live quota groups tighten the fraction further (antigravity)
+        # Live shared-quota groups are the binding evidence for orchestrated
+        # hosted inventory. Rolling manual token burns remain useful for
+        # status/direct advisory routing, but they are not provider quota
+        # units and do not participate in serialized admission, so they must
+        # not dilute a live-bound hosted model's inventory fraction.
         live = sub_cfg.get("live") or {}
         live_map = live.get("models", {})
         groups = live.get("groups", {})
@@ -194,9 +198,8 @@ def assemble(cfg, installed_only=False, now=None):
                         entry["quota_group"] = group
                         entry["quota_windows"] = buckets
                         lf = min((b["remaining_fraction"] for b in buckets.values()), default=1.0)
-                        mf = lf if mf is None else min(mf, lf)
-                        if lf <= 0:
-                            entry["exhausted"] = True
+                        mf = lf
+                        entry["exhausted"] = lf <= 0
                         resets = [parse_reset_ts(b.get("reset_time")) for b in buckets.values()]
                         resets = [r for r in resets if r is not None]
                         entry["conservation"] = {"kind": "fixed", "ts": min(resets) if resets else None}

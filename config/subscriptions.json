@@ -310,7 +310,7 @@
           "max_context_tokens": 200000
         }
       },
-      "_comment": "Manual token budgets apply in addition to live agy quota groups. Capabilities are routing hints."
+      "_comment": "Manual token budgets govern status and direct advisory routing; orchestrated inventory/admission uses exact live agy shared-quota groups. Capabilities are routing hints."
     }
   },
   "orchestration": {
