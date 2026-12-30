@@ -17,10 +17,32 @@ coordinator with artifactless terminal evidence.
 - Require workers to record unavailable outside evidence as a limitation or
   exclusion and still write a success/failed/blocked result artifact; a
   permission denial is never a reason to finish artifactless.
+- Treat Antigravity permission-check denials as non-effect evidence only when
+  the stream proves the integration denied the tool before execution, while
+  keeping generic errors, unknown tools and malformed evidence fail-closed.
+- Allow explicit operator zero-effect reactivation of terminal artifactless
+  workers blocked on missing completion evidence under the same machine and
+  operator proof required for terminal process death.
+
+## Capabilities
+
+### New Capabilities
+
+- None.
+
+### Modified Capabilities
+
+- `task-continuity`: read-only worker instructions define the external input
+  boundary and artifact-after-denial obligation.
+- `capacity-aware-failover`: Antigravity terminal mutation scanning and
+  missing-completion reactivation distinguish proven pre-execution permission
+  denials from effect-ambiguous evidence.
 
 ## Impact
 
-This is a prompt/contract hardening change only. It does not weaken the
-checkout-write boundary, permit shell commands, or grant broader filesystem
-read access. It reduces avoidable artifactless metered retries and makes
-review coverage honest when external evidence is genuinely unavailable.
+This change hardens prompts/contracts and terminal-evidence recovery. It does
+not weaken the checkout-write boundary, permit shell commands, or grant broader
+filesystem read access. Unknown tools, malformed stream evidence, completed or
+generic-error tool steps remain mutating or ambiguous. It reduces avoidable
+artifactless metered retries and makes review coverage honest when external
+evidence is genuinely unavailable.

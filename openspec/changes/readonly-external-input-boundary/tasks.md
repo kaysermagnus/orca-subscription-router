@@ -14,6 +14,6 @@
 
 ## 4. Recovery evidence hardening
 
-- [x] 4.1 Add regression coverage that pre-execution permission-denied Antigravity tool steps are non-effect evidence while generic errors remain effect-ambiguous.
+- [x] 4.1 Add regression coverage that pre-execution permission-denied Antigravity tool steps are non-effect evidence while generic errors, unknown future tools, malformed step identities, completed steps and unanchored denial-shaped text remain effect-ambiguous.
 - [x] 4.2 Add regression coverage that missing-completion-evidence tasks can be explicitly reactivated only with the same zero-effect machine/operator proof as terminal failures.
 - [x] 4.3 Implement the denied-action scan and missing-completion reactivation behavior.

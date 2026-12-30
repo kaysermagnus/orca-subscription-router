@@ -513,6 +513,47 @@ class TestReviewDrivenRegressions(TerminalCase):
         tools = [a["tool"] for a in scan["mutating_actions"]]
         self.assertIn("run_command", tools)
 
+    def test_unknown_future_tool_denial_remains_mutating_evidence(self):
+        """Unknown future tools fail closed even if their error text resembles
+        the current permission engine's pre-execution denial."""
+        path = self.write_stream([
+            init_event(),
+            tool_step("mystery_future_tool", index=6, state="ACTIVE"),
+            self.permission_denied_step("mystery_future_tool", index=6),
+            result_success()])
+        scan = TM.scan_agy_stream(path)
+        self.assertIn("mystery_future_tool", [a["tool"] for a in scan["mutating_actions"]])
+        self.assertEqual(scan["permission_denied_actions"], [])
+
+    def test_generic_error_then_denial_remains_sticky_mutating_evidence(self):
+        """A later denial-shaped event cannot erase an earlier generic error
+        for the same step identity."""
+        path = self.write_stream([
+            init_event(),
+            tool_step("run_command", index=6, state="ERROR"),
+            self.permission_denied_step("run_command", index=6),
+            result_success()])
+        scan = TM.scan_agy_stream(path)
+        self.assertIn("run_command", [a["tool"] for a in scan["mutating_actions"]])
+        self.assertEqual(scan["permission_denied_actions"], [])
+
+    def test_malformed_step_identity_denial_remains_mutating_evidence(self):
+        step = self.permission_denied_step("run_command", index=6)
+        step["step_update"]["step_index"] = [6]
+        path = self.write_stream([init_event(), step, result_success()])
+        scan = TM.scan_agy_stream(path)
+        self.assertIn("run_command", [a["tool"] for a in scan["mutating_actions"]])
+        self.assertEqual(scan["permission_denied_actions"], [])
+
+    def test_unanchored_permission_text_is_not_preexecution_evidence(self):
+        step = self.permission_denied_step("run_command", index=6)
+        err = step["step_update"]["tool_info"]["error"]
+        err["message"] = ("command stderr contained: " + err["message"])
+        path = self.write_stream([init_event(), step, result_success()])
+        scan = TM.scan_agy_stream(path)
+        self.assertIn("run_command", [a["tool"] for a in scan["mutating_actions"]])
+        self.assertEqual(scan["permission_denied_actions"], [])
+
 
 
 class TestSecondRoundRegressions(TerminalCase):

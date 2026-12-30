@@ -28,6 +28,13 @@ READONLY_AGY_TOOLS = frozenset({
     "list_permissions", "command_status",
 })
 
+# Mutable tools for which the current Antigravity permission engine is known
+# to emit a pre-execution denial. Unknown future tools must stay fail-closed:
+# their errors are effect-ambiguous until the integration evidence is updated.
+PREEXECUTION_PERMISSIONED_AGY_TOOLS = frozenset({
+    "run_command", "write_file", "edit_file",
+})
+
 # High-confidence exhaustion evidence: structured provider signals or tightly
 # patterned usage-limit/quota text. Bare 429/rate-limit text is transient and
 # deliberately absent here.
@@ -114,7 +121,7 @@ def _permission_denied_before_effect(step):
     if error.get("type") != "TOOL_ERROR" or not isinstance(message, str):
         return False
     text = message.lower()
-    return ("permission check failed" in text and
+    return (text.startswith("permission check failed for ") and
             ("matches user-configured deny rule" in text or "user denied permission" in text))
 
 
@@ -200,14 +207,27 @@ def scan_agy_stream(path):
                                     "step_index": step.get("step_index"),
                                     "completed": False,
                                     "last_state": None,
-                                    "terminal_permission_denial": False,
+                                    "identity_valid": scalar,
+                                    "permission_denial_seen": False,
+                                    "effect_ambiguous": False,
                                 }
                                 tool_actions[key] = action
                             state = step.get("state")
                             if state == "DONE":
                                 action["completed"] = True
+                            elif state == "ACTIVE" and action["permission_denial_seen"]:
+                                # A re-activated step after one denial is a new
+                                # invocation whose effect is unknown.
+                                action["effect_ambiguous"] = True
+                            elif _permission_denied_before_effect(step):
+                                action["permission_denial_seen"] = True
+                            elif state != "ACTIVE":
+                                # Generic errors and unknown states do not prove
+                                # pre-execution denial. Keep this sticky: a later
+                                # denial-shaped event cannot erase earlier effect
+                                # ambiguity for the same step.
+                                action["effect_ambiguous"] = True
                             action["last_state"] = state
-                            action["terminal_permission_denial"] = _permission_denied_before_effect(step)
                     elif kind == "result" and isinstance(event.get("result"), dict):
                         if scan["terminal"] is None:
                             scan["terminal"] = event["result"]
@@ -245,8 +265,10 @@ def scan_agy_stream(path):
     for action in tool_actions.values():
         public = {"tool": action["tool"], "step_index": action["step_index"],
                   "completed": action["completed"]}
-        if (action["last_state"] == "ERROR" and action["terminal_permission_denial"]
-                and not action["completed"]):
+        if (action["last_state"] == "ERROR" and action["permission_denial_seen"]
+                and not action["completed"] and not action["effect_ambiguous"]
+                and action["identity_valid"]
+                and action["tool"] in PREEXECUTION_PERMISSIONED_AGY_TOOLS):
             scan["permission_denied_actions"].append(public)
         else:
             scan["mutating_actions"].append(public)

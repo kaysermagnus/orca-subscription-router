@@ -150,6 +150,30 @@ def active_state_for_role(role):
             "correct": "correcting", "diagnose": "diagnosing", "review": "reviewing"}.get(role, "planned")
 
 
+def preimplementation_recovery_target(db, task):
+    """First pre-implementation phase still unproven for a task, if any.
+
+    Correction after implementation returns to validation, but a failure before
+    an accepted plan revision must re-enter research/planning rather than skip
+    ahead to checks. `plan_revision` is the durable acceptance evidence for the
+    plan phase; a successful research attempt is the durable evidence for
+    research. Contradictory or missing evidence simply re-runs the earlier
+    phase instead of inferring approval-sensitive completion.
+    """
+    if (task.get("plan_revision") or 0) != 0:
+        return None
+    seq = phase_sequence(task.get("level") or "medium")
+    if "plan" not in seq:
+        return None
+    if "research" in seq:
+        row = db.execute(
+            "SELECT 1 FROM attempts WHERE task_id=? AND role='research' "
+            "AND status='success' LIMIT 1", (task["id"],)).fetchone()
+        if row is None:
+            return "research"
+    return "plan"
+
+
 
 
 def finish_terminal_attempt(db, attempt_id, status, usage=None, evidence=None,
@@ -297,10 +321,10 @@ def run_task(db, task_text, checkout, inventory, pol, launcher, root=None, now=N
 def edits_gated(task, pol, db=None):
     """Critical implementation and post-plan corrections require plan approval.
 
-    A correction before the first successful plan revision is part of producing
-    that plan. It cannot be approved as a plan yet, so it is ungated only when
-    durable evidence shows implementation has not begun. Missing database
-    evidence fails closed to the historical gate.
+    A correction before the first successful plan revision is legacy initial
+    plan repair only when durable evidence shows a failed/invalidated planning
+    attempt and no implementation, validation, review or prior correction
+    attempt. Anything less exact fails closed to the historical approval gate.
     """
     if task.get("level") != "critical":
         return False
@@ -309,10 +333,23 @@ def edits_gated(task, pol, db=None):
     if (task.get("phase") == "correct" and (task.get("plan_revision") or 0) == 0
             and db is not None):
         row = db.execute(
-            "SELECT 1 FROM attempts WHERE task_id=? AND role='implement' LIMIT 1",
+            "SELECT 1 FROM attempts WHERE task_id=? AND ("
+            "role IN ('implement', 'checks', 'review') OR "
+            "(role='correct' AND status IN ('success', 'failed', 'invalid-artifact'))"
+            ") LIMIT 1",
             (task["id"],)).fetchone()
         if row is None:
-            return False
+            # Legacy pre-plan correction evidence must name planning itself,
+            # and no post-planning or prior correction attempt may exist.
+            # Without that narrow evidence there is no proof this correction is
+            # initial plan repair rather than unapproved implementation, so the
+            # approval gate stays closed.
+            plan_row = db.execute(
+                "SELECT 1 FROM attempts WHERE task_id=? AND role='plan' "
+                "AND status IN ('failed','invalid-artifact') LIMIT 1",
+                (task["id"],)).fetchone()
+            if plan_row is not None:
+                return False
     return task["approved_plan_revision"] < max(1, task["plan_revision"])
 
 
@@ -777,7 +814,8 @@ def dispatch(db, task, checkout, inventory, pol, launcher, root=None, now=None,
         task["request"], execution_inventory, pol,
         review_target_override=review_override,
         planner_family_override=historical_planner_family,
-        planner_family_required=historical_planner_required)
+        planner_family_required=historical_planner_required,
+        use_preview_planner=False)
 
     def phase_assignment(preview_obj):
         if role == "correct":
@@ -802,7 +840,8 @@ def dispatch(db, task, checkout, inventory, pol, launcher, root=None, now=None,
             task["request"], execution_inventory, pol, opt_in=True,
             review_target_override=review_override,
             planner_family_override=historical_planner_family,
-            planner_family_required=historical_planner_required)
+            planner_family_required=historical_planner_required,
+            use_preview_planner=False)
         relaxed_assignment = phase_assignment(relaxed)
         if (relaxed_assignment is not None and not relaxed_assignment.get("blocker")
                 and relaxed_assignment.get("model")
@@ -1754,7 +1793,7 @@ def reconcile(db, task, artifact, pol, now=None):
             target_state, target_role = "correcting", "correct"
         elif worst >= corr["same_signature_limit"] and not task["post_diagnosis_used"]:
             return _transition_detail(db, task, "diagnosing", "diagnosis-needed",
-                                      {"signatures": new_sigs}, phase="diagnose",
+                                      {"signatures": new_sigs, "origin_role": role}, phase="diagnose",
                                       next_action="frontier diagnosis", owner=None,
                                       failure_counts=json.dumps(counts),
                                       corrections_total=total + 1)
@@ -1762,20 +1801,31 @@ def reconcile(db, task, artifact, pol, now=None):
             return _transition_detail(db, task, "waiting_user", "post-diagnosis-exhausted",
                                       {"signatures": new_sigs}, failure_counts=json.dumps(counts),
                                       next_action="human decision required", return_phase=role)
+        elif role in ("research", "plan"):
+            # Pre-implementation failures are repaired by re-entering the phase
+            # whose evidence is missing, with the failure carried forward in its
+            # brief. Routing them through the post-implementation correction
+            # role would let a critical task skip the accepted-plan/approval
+            # boundary entirely.
+            target_state, target_role = active_state_for_role(role), role
         else:
             target_state, target_role = "correcting", "correct"
         return _transition_detail(db, task, target_state, "correction-needed",
-                                  {"signatures": new_sigs}, phase=target_role,
-                                  owner=None, next_action="dispatch correction",
+                                  {"signatures": new_sigs, "origin_role": role},
+                                  phase=target_role,
+                                  owner=None, next_action=f"dispatch {target_role}",
                                   failure_counts=json.dumps(counts),
                                   corrections_total=total + 1)
 
     # success path: advance to the next phase in sequence
     if role == "diagnose":
-        return _transition_detail(db, task, "correcting", "diagnosis-complete",
+        recovery = preimplementation_recovery_target(db, task)
+        target_role = recovery or "correct"
+        return _transition_detail(db, task, active_state_for_role(target_role), "diagnosis-complete",
                                   {"summary": artifact.get("summary", "")},
-                                  phase="correct", owner=None,
-                                  next_action="apply diagnosed fix",
+                                  phase=target_role, owner=None,
+                                  next_action=(f"dispatch {target_role}" if recovery
+                                               else "apply diagnosed fix"),
                                   post_diagnosis_used=task["post_diagnosis_used"] + 1)
     try:
         idx = seq.index(role)
@@ -1783,8 +1833,12 @@ def reconcile(db, task, artifact, pol, now=None):
         idx = -1
     nxt = seq[idx + 1] if 0 <= idx + 1 < len(seq) else None
     if role == "correct":
-        # corrections go back to validation: whatever follows implement
-        nxt = seq[seq.index("implement") + 1] if "implement" in seq else None
+        # Ordinary corrections go back to validation. A legacy/pre-plan
+        # correction instead re-enters the first unproven pre-implementation
+        # phase; it must never skip accepted planning and approval by jumping
+        # directly to checks with plan_revision zero.
+        recovery = preimplementation_recovery_target(db, task)
+        nxt = recovery or (seq[seq.index("implement") + 1] if "implement" in seq else None)
     if nxt is None or role == "review":
         outcome = _transition_detail(db, task, "complete", "task-complete",
                                      {"summary": artifact.get("summary", "")},

@@ -16,3 +16,7 @@ For an existing task, independence-constrained review and escalation SHALL deriv
 #### Scenario: Unknown planner family fails closed
 - **WHEN** independent review is required and a plan attempt exists without durable or inventory-resolvable family evidence
 - **THEN** review selection is blocked rather than weakening independence
+
+#### Scenario: No planner attempt means no family exclusion
+- **WHEN** independent review or escalation is requested before any planner attempt exists
+- **THEN** selection does not exclude the family a hypothetical fresh preview planner would have chosen
