@@ -162,6 +162,15 @@ never silent:
   provider's accounting already nets them out (verified in production
   streams).
 
+### Antigravity inventory and advisory manual budgets
+
+Orchestrated Antigravity inventory uses the exact live shared-quota group
+binding that serialized admission will re-probe before launch. Rolling manual
+token burns remain visible in status and still constrain the direct advisory
+`subr route` path, but they are not provider quota units and do not dilute or
+block a live-bound orchestrated inventory entry. Missing, malformed or
+unmapped live evidence remains unverifiable capacity and fails closed.
+
 ### Devin-hosted frontier capacity
 
 Devin free standalone SWE variants remain unmetered workers and never enter
