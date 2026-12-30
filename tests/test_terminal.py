@@ -478,6 +478,41 @@ class TestReviewDrivenRegressions(TerminalCase):
         tools = [a["tool"] for a in scan["mutating_actions"]]
         self.assertIn("write_file", tools)
 
+    def permission_denied_step(self, name="run_command", index=6, state="ERROR"):
+        step = tool_step(name, index=index, state=state)
+        step["step_update"]["tool_info"]["error"] = {
+            "type": "TOOL_ERROR",
+            "message": ("permission check failed for command \"git status\": "
+                        "Permission denied for command(git status). "
+                        "Matches user-configured deny rule."),
+        }
+        return step
+
+    def test_pre_execution_permission_denied_tool_is_not_mutating_evidence(self):
+        """Regression: a command denied by the permission engine never ran;
+        counting it as mutation blocks proven zero-effect recovery."""
+        path = self.write_stream([
+            init_event(),
+            tool_step("run_command", index=6, state="ACTIVE"),
+            self.permission_denied_step("run_command", index=6),
+            result_success()])
+        scan = TM.scan_agy_stream(path)
+        self.assertEqual(scan["mutating_actions"], [])
+        denied = [a["tool"] for a in scan["permission_denied_actions"]]
+        self.assertEqual(denied, ["run_command"])
+
+    def test_completed_then_denied_duplicate_remains_mutating_evidence(self):
+        """A denial only proves non-effect when no completed execution for the
+        same step exists; contradictory ordering must stay conservative."""
+        path = self.write_stream([
+            init_event(),
+            tool_step("run_command", index=6, state="DONE"),
+            self.permission_denied_step("run_command", index=6),
+            result_success()])
+        scan = TM.scan_agy_stream(path)
+        tools = [a["tool"] for a in scan["mutating_actions"]]
+        self.assertIn("run_command", tools)
+
 
 
 class TestSecondRoundRegressions(TerminalCase):

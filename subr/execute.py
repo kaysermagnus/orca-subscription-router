@@ -658,6 +658,16 @@ def write_instructions(path, brief, artifact_target, role, read_only,
     if read_only:
         lines.append("READ-ONLY PHASE: do not create, modify or delete any file "
                      "except the result artifact. Any other modification is an integrity violation.")
+        lines += [
+            "Readable input boundary: the checkout plus coordinator-protected input references "
+            "explicitly identified in the brief.",
+            "Do not probe sibling repositories or other outside paths unless they are explicitly "
+            "supplied as coordinator inputs.",
+            "If outside evidence is needed but unavailable inside that boundary, record the "
+            "limitation or exclusion in the result artifact and continue with the supplied evidence. "
+            "A permission denial is never a reason to finish without writing the result artifact; "
+            "if the phase cannot be completed, write it as failed or blocked instead.",
+        ]
     coverage_clause = (
         ', "coverage": {"files": [...], "excluded": [{"path": ..., "reason": ...}], '
         '"limitations": ...}' if role == "review" else "")
@@ -2050,6 +2060,8 @@ RECOVERY_BLOCKING_EVENTS = {
     "integrity-violation", "pin-mismatch", "pin-unverified",
 }
 
+REACTIVATABLE_TERMINAL_STATUSES = {"terminal-failure", "missing-completion-evidence"}
+
 
 def _terminal_failure_reactivation_candidate(db, task, attempt_id=None):
     if task["state"] != "blocked":
@@ -2062,20 +2074,22 @@ def _terminal_failure_reactivation_candidate(db, task, attempt_id=None):
         if event["kind"] in RECOVERY_BLOCKING_EVENTS:
             blocking = event
             break
-    if blocking is None or blocking["kind"] != "terminal-failure":
-        raise OperatorReactivationError("task is not blocked on a terminal-failure transition")
+    if blocking is None or blocking["kind"] not in REACTIVATABLE_TERMINAL_STATUSES:
+        raise OperatorReactivationError(
+            "task is not blocked on a reactivatable terminal-evidence transition")
     if attempt_id:
         row = db.execute(
             "SELECT * FROM attempts WHERE id=? AND task_id=?", (attempt_id, task["id"])).fetchone()
     else:
         row = db.execute(
-            "SELECT * FROM attempts WHERE task_id=? AND status='terminal-failure' "
+            "SELECT * FROM attempts WHERE task_id=? "
+            "AND status IN ('terminal-failure', 'missing-completion-evidence') "
             "ORDER BY ended_ts DESC, started_ts DESC LIMIT 1", (task["id"],)).fetchone()
     if row is None:
         raise OperatorReactivationError("no terminal-failure attempt exists for this task")
-    if row["status"] != "terminal-failure":
+    if row["status"] not in REACTIVATABLE_TERMINAL_STATUSES:
         raise OperatorReactivationError(
-            f"attempt {row['id']} is {row['status']}, not terminal-failure")
+            f"attempt {row['id']} is {row['status']}, not reactivatable terminal evidence")
     if pending_attempt(db, task["id"]) is not None:
         raise OperatorReactivationError("a pending or launch-ambiguous attempt still exists")
     try:
@@ -2161,7 +2175,7 @@ def validate_zero_effect_reactivation(db, task, row, checkout, root=None):
 
 def reactivate_terminal_failure(db, task, checkout, attempt_id=None, note=None,
                                 confirm_zero_effect=False, actor="user", root=None):
-    """Explicit operator re-entry after a verified zero-effect process death.
+    """Explicit operator re-entry after verified zero-effect terminal evidence.
 
     This is never an automatic retry. The operator must positively confirm zero
     effect and supply the evidence they inspected; the machine additionally

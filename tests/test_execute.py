@@ -2016,6 +2016,19 @@ class TestCompletionEvidence(ExecCase):
         self.assertEqual(stored["receipt"]["runtime_pin"]["status"], "verified")
         self.assertEqual(stored["receipt"]["runtime_pin"]["observed_model"], "gemini-4-neon-high")
 
+    def test_readonly_prompt_bounds_external_reads_and_requires_artifact_after_denial(self):
+        """Regression: headless read-only workers must not probe unsupplied
+        sibling/outside paths, where an auto-denied read can end the turn
+        before the coordinator receives any result artifact."""
+        path = os.path.join(self.checkout, "instructions.md")
+        prompt = EX.write_instructions(
+            path, "review the supplied diff", "/tmp/result.json", "review", True,
+            task_id="task-x", attempt_id="att-x", phase="review")
+        self.assertIn("checkout plus coordinator-protected input references", prompt)
+        self.assertIn("Do not probe sibling repositories or other outside paths", prompt)
+        self.assertIn("permission denial is never a reason to finish without writing", prompt)
+        self.assertIn("record the limitation or exclusion", prompt)
+
     def test_review_prompt_contains_coordinator_computed_diff(self):
         tid, _, _ = self.start()
         for role in ("research", "plan"):
@@ -2594,6 +2607,31 @@ class TestTerminalOutcomeResume(ExecCase):
         # and a later resume still does not replace the worker
         self.resume(tid, inv, terminal_probe=probe_state("exited"))
         self.assertEqual(len(self.launched), 1)
+
+    def test_missing_completion_zero_effect_reactivation_reenters_phase(self):
+        """Regression: a worker that completed artifactlessly with zero effect
+        is a terminal evidence failure, not a permanent dead end, when the
+        operator explicitly confirms the machine-verified zero-effect proof."""
+        tid, inv, row, evidence = self.start_agy()
+        self.write_stream(row, evidence, [agy_init_event(self.checkout), agy_result_success()],
+                          age_seconds=120)
+        action, detail = self.resume(tid, inv, terminal_probe=probe_state("exited"))
+        self.assertEqual(action, "missing-completion-evidence", detail)
+        task = TS.get_task(self.db, tid)
+        reactivated = EX.reactivate_terminal_failure(
+            self.db, task, self.checkout,
+            note="operator inspected stream and checkout: terminal SUCCESS, no artifact, no tool mutation",
+            confirm_zero_effect=True)
+        self.assertEqual(reactivated["state"], EX.active_state_for_role(reactivated["phase"]))
+        event = self.db.execute(
+            "SELECT actor, kind, data FROM events WHERE task_id=? ORDER BY id DESC LIMIT 1",
+            (tid,)).fetchone()
+        self.assertEqual(event["kind"], "operator-reactivation")
+        data = json.loads(event["data"])
+        self.assertEqual(data["attempt_id"], row["id"])
+        before = len(self.launched)
+        supervised_resume(self.db, reactivated, self.checkout, inv, self.pol, self.launcher)
+        self.assertEqual(len(self.launched), before + 1)
 
     def test_grace_period_uses_configured_value(self):
         pol = dict(self.pol)

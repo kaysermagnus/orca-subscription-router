@@ -1078,7 +1078,7 @@ def main(argv=None):
     sp.set_defaults(fn=cmd_resume)
 
     sp = sub.add_parser("reactivate",
-                        help="re-enter a phase blocked by a verified zero-effect terminal process death")
+                        help="re-enter a phase blocked by verified zero-effect terminal evidence")
     sp.add_argument("id")
     sp.add_argument("--attempt", help="terminal-failure attempt id; defaults to the latest for the task")
     sp.add_argument("--note", required=True,
