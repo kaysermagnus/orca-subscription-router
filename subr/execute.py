@@ -294,12 +294,25 @@ def run_task(db, task_text, checkout, inventory, pol, launcher, root=None, now=N
     return tid, "dispatched" if ok else "deferred", detail
 
 
-def edits_gated(task, pol):
-    """Critical tasks cannot enter implementation before plan approval."""
+def edits_gated(task, pol, db=None):
+    """Critical implementation and post-plan corrections require plan approval.
+
+    A correction before the first successful plan revision is part of producing
+    that plan. It cannot be approved as a plan yet, so it is ungated only when
+    durable evidence shows implementation has not begun. Missing database
+    evidence fails closed to the historical gate.
+    """
     if task.get("level") != "critical":
         return False
     if task.get("phase") not in ("implement", "correct"):
         return False
+    if (task.get("phase") == "correct" and (task.get("plan_revision") or 0) == 0
+            and db is not None):
+        row = db.execute(
+            "SELECT 1 FROM attempts WHERE task_id=? AND role='implement' LIMIT 1",
+            (task["id"],)).fetchone()
+        if row is None:
+            return False
     return task["approved_plan_revision"] < max(1, task["plan_revision"])
 
 
@@ -715,7 +728,7 @@ def dispatch(db, task, checkout, inventory, pol, launcher, root=None, now=None,
     if pending is not None:
         return False, (f"cannot dispatch while attempt {pending['id']} is still pending "
                        "or launch-ambiguous")
-    if edits_gated(task, pol):
+    if edits_gated(task, pol, db):
         TS.transition(db, task_id, task["version"], "coordinator", "approval-required",
                       {"plan_revision": task["plan_revision"]},
                       state="waiting_user", return_phase=role,
@@ -3147,7 +3160,8 @@ def _resume_impl(db, task, checkout, inventory, pol, launcher, root=None, now=No
     CAP.reconcile_crash_stale_reservations(db, probe_cache=quota_probe_cache)
 
     row = pending_attempt(db, task_id)
-    if task["state"] == "waiting_user" and task.get("return_phase") and not edits_gated(task, pol):
+    if (task["state"] == "waiting_user" and task.get("return_phase")
+            and not edits_gated(task, pol, db)):
         if correction_cap_checkpoint(db, task_id) is not None:
             return "held", ("correction cap requires an explicit operator continuation; "
                             "raise the machine-local cap if appropriate and run "

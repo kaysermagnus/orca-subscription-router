@@ -1427,7 +1427,39 @@ class TestCriticalGate(ExecCase):
         TS.transition(self.db, tid, task["version"], "coordinator", "plan-revised",
                       plan_revision=task["plan_revision"] + 1)
         task = TS.get_task(self.db, tid)
-        self.assertTrue(EX.edits_gated(task, self.pol))
+        self.assertTrue(EX.edits_gated(task, self.pol, self.db))
+
+    def test_failed_initial_plan_correction_is_not_wedged(self):
+        tid, _, _ = self.start("production payment authorization migration")
+        task = TS.get_task(self.db, tid)
+        self.artifact(task, "research")
+        supervised_resume(self.db, task, self.checkout, self.inv, self.pol, self.launcher)
+        task = TS.get_task(self.db, tid)
+        self.assertEqual(task["phase"], "plan")
+        self.artifact(task, "plan", status="failed",
+                      checks=[{"name": "openspec", "result": "fail",
+                               "test": "strict validation"}],
+                      summary="draft spec needs correction")
+        supervised_resume(self.db, task, self.checkout, self.inv, self.pol, self.launcher)
+        task = TS.get_task(self.db, tid)
+        self.assertEqual((task["state"], task["phase"]), ("correcting", "correct"))
+        self.assertIn("draft spec needs correction", self.launched[-1]["prompt"])
+        self.assertEqual(task["plan_revision"], 0)
+        self.assertEqual(task["approved_plan_revision"], 0)
+
+    def test_preplan_correction_exception_is_evidence_bound(self):
+        repo_id = TS.resolve_repo(self.db, self.checkout)
+        tid = TS.create_task(self.db, repo_id, "production payment authorization migration",
+                             level="critical")
+        task = TS.get_task(self.db, tid)
+        task.update(state="correcting", phase="correct", plan_revision=0,
+                    approved_plan_revision=0)
+        self.assertFalse(EX.edits_gated(task, self.pol, self.db))
+        TS.record_attempt(self.db, tid, "att-implement-evidence", "implement", "implement",
+                          "devin", "swe-2-1-max")
+        self.assertTrue(EX.edits_gated(task, self.pol, self.db))
+        task["phase"] = "implement"
+        self.assertTrue(EX.edits_gated(task, self.pol, self.db))
 
 
 class TestDeferredAndBlocked(ExecCase):
