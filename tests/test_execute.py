@@ -704,6 +704,67 @@ class TestCapacityAdmissionDispatch(ExecCase):
         self.assertIsNone(family)
         self.assertTrue(found)
 
+    def test_review_dispatch_uses_historical_planner_family(self):
+        """Regression: review independence must use the admitted planner's
+        durable family, not the family a fresh preview would choose under
+        current quota inventory."""
+        inv = []
+        for model in full_inventory():
+            entry = dict(model)
+            if entry.get("sub") == "antigravity" and entry.get("model") == "claude-opus-5-5":
+                entry["frontier_fraction"] = 0.0
+                entry["exhausted"] = True
+                entry["quota_windows"] = {
+                    "5h": {"remaining_fraction": 0.0, "reset_ts": None},
+                    "weekly": {"remaining_fraction": 0.0, "reset_ts": None},
+                }
+            inv.append(entry)
+        repo = TS.resolve_repo(self.db, self.checkout)
+        tid = TS.create_task(self.db, repo, "production payment authorization migration")
+        self.db.execute("""UPDATE tasks SET level='critical', state='reviewing', phase='review',
+            next_action='dispatch review', plan_revision=1, approved_plan_revision=1
+            WHERE id=?""", (tid,))
+        TS.record_attempt(self.db, tid, "att-plan-anthropic", "plan", "plan",
+                          "antigravity", "claude-opus-5-5",
+                          evidence={"model_pin": {"family": "anthropic"}})
+        self.db.execute("UPDATE attempts SET status='success', ended_ts=? WHERE id=?",
+                        (time.time(), "att-plan-anthropic"))
+        self.db.commit()
+
+        probe = fake_capacity_probe({"Gemini Models": 0.9, "Claude and GPT models": 0.0})
+        task = TS.get_task(self.db, tid)
+        ok, detail = EX.dispatch(self.db, task, self.checkout, inv, self.pol, self.launcher,
+                                 allow_supervised_read_only=True, capacity_probe=probe,
+                                 quota_probe_cache=CAP.QuotaProbeCache())
+        self.assertTrue(ok, detail)
+        self.assertEqual(self.launched[-1]["model"], "gemini-4-neon",
+                         "Gemini is independent of the actual anthropic planner even though "
+                         "a fresh preview would now choose Gemini for planning")
+
+    def test_review_dispatch_unknown_historical_planner_family_fails_closed(self):
+        """Regression: when the historical planner exists but its family is
+        undeterminable, dispatch fails closed with that evidence problem rather
+        than falling back to a hypothetical preview planner."""
+        inv = [m for m in full_inventory()
+               if not (m.get("sub") == "antigravity" and m.get("model") == "claude-opus-5-5")]
+        repo = TS.resolve_repo(self.db, self.checkout)
+        tid = TS.create_task(self.db, repo, "production payment authorization migration")
+        self.db.execute("""UPDATE tasks SET level='critical', state='reviewing', phase='review',
+            next_action='dispatch review', plan_revision=1, approved_plan_revision=1
+            WHERE id=?""", (tid,))
+        TS.record_attempt(self.db, tid, "att-plan-unknown-family", "plan", "plan",
+                          "antigravity", "claude-opus-5-5", evidence={})
+        self.db.execute("UPDATE attempts SET status='success', ended_ts=? WHERE id=?",
+                        (time.time(), "att-plan-unknown-family"))
+        self.db.commit()
+
+        task = TS.get_task(self.db, tid)
+        ok, detail = EX.dispatch(self.db, task, self.checkout, inv, self.pol, self.launcher,
+                                 allow_supervised_read_only=True, **capacity_kwargs())
+        self.assertFalse(ok)
+        self.assertIn("planner family evidence unavailable", detail)
+        self.assertEqual(len(self.launched), 0)
+
     def test_unexpected_launch_exception_keeps_reservation_counted(self):
         """Regression: an unexpected launcher exception after admission leaves
         the attempt launch-ambiguous with no ended_ts; the crash-stale sweep

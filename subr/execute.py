@@ -758,8 +758,16 @@ def dispatch(db, task, checkout, inventory, pol, launcher, root=None, now=None,
     review_override = None
     if conservation and conservation["decision"].get("target_override"):
         review_override = conservation["decision"]["target_override"]
-    preview = planmod.build_preview(task["request"], execution_inventory, pol,
-                                    review_target_override=review_override)
+    historical_planner_family = None
+    historical_planner_required = False
+    if role in ("review", "diagnose") and independent_review_required(task):
+        historical_planner_family, historical_planner_required = planner_family_for_task(
+            db, task["id"], execution_inventory)
+    preview = planmod.build_preview(
+        task["request"], execution_inventory, pol,
+        review_target_override=review_override,
+        planner_family_override=historical_planner_family,
+        planner_family_required=historical_planner_required)
 
     def phase_assignment(preview_obj):
         if role == "correct":
@@ -780,8 +788,11 @@ def dispatch(db, task, checkout, inventory, pol, launcher, root=None, now=None,
         # gates the opt-in band on exact per-phase approval. Rebuild with the
         # opt-in band visible so that work can reach that gate; accept the
         # looser assignment only when it is metered and therefore governed.
-        relaxed = planmod.build_preview(task["request"], execution_inventory, pol, opt_in=True,
-                                        review_target_override=review_override)
+        relaxed = planmod.build_preview(
+            task["request"], execution_inventory, pol, opt_in=True,
+            review_target_override=review_override,
+            planner_family_override=historical_planner_family,
+            planner_family_required=historical_planner_required)
         relaxed_assignment = phase_assignment(relaxed)
         if (relaxed_assignment is not None and not relaxed_assignment.get("blocker")
                 and relaxed_assignment.get("model")
