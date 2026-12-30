@@ -1113,6 +1113,21 @@ class TestEvidenceFlow(ExecCase):
         correct_prompt = self.launched[-1]["prompt"]
         self.assertIn("regex approach", correct_prompt)
 
+    def test_plain_string_findings_reach_correction(self):
+        tid, _, _ = self.start()
+        task = TS.get_task(self.db, tid)
+        for role in ("research", "plan"):
+            self.artifact(task, role)
+            supervised_resume(self.db, task, self.checkout, self.inv, self.pol, self.launcher)
+            task = TS.get_task(self.db, tid)
+        self.artifact(task, "implement", status="failed",
+                      checks=[{"name": "tests", "result": "fail", "test": "test_x"}],
+                      findings=["spec uses the wrong local sign-in field names"],
+                      summary="implementation validation failed")
+        supervised_resume(self.db, task, self.checkout, self.inv, self.pol, self.launcher)
+        correct_prompt = self.launched[-1]["prompt"]
+        self.assertIn("spec uses the wrong local sign-in field names", correct_prompt)
+
     def test_dispatch_evidence_survives_attempt_close(self):
         """Regression: finish_attempt must not erase the artifact path."""
         tid, _, _ = self.start()

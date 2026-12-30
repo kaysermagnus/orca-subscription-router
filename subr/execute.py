@@ -1502,6 +1502,9 @@ def collect_evidence(db, root, task, role, checkout=None, diff_text=None):
             finding_parts = []
             for f in data.get("findings", []):
                 if not isinstance(f, dict):
+                    plain = str(f).strip() if f else ""
+                    if plain:
+                        finding_parts.append(plain)
                     continue
                 title = str(f.get("summary") or f.get("title") or "")
                 if not title:
