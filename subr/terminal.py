@@ -28,6 +28,13 @@ READONLY_AGY_TOOLS = frozenset({
     "list_permissions", "command_status",
 })
 
+# Mutable tools for which the current Antigravity permission engine is known
+# to emit a pre-execution denial. Unknown future tools must stay fail-closed:
+# their errors are effect-ambiguous until the integration evidence is updated.
+PREEXECUTION_PERMISSIONED_AGY_TOOLS = frozenset({
+    "run_command", "write_file", "edit_file",
+})
+
 # High-confidence exhaustion evidence: structured provider signals or tightly
 # patterned usage-limit/quota text. Bare 429/rate-limit text is transient and
 # deliberately absent here.
@@ -99,6 +106,25 @@ def _valid_usage(raw):
     return usage or None
 
 
+def _permission_denied_before_effect(step):
+    """Whether one tool step ended in a proven pre-execution permission denial.
+
+    The evidence is integration-specific and deliberately narrow: the terminal
+    ERROR must be the permission checker itself, not arbitrary worker prose or
+    a generic tool failure. Anything less exact remains effect-ambiguous.
+    """
+    if step.get("state") != "ERROR":
+        return False
+    info = step.get("tool_info") if isinstance(step.get("tool_info"), dict) else {}
+    error = info.get("error") if isinstance(info.get("error"), dict) else {}
+    message = error.get("message")
+    if error.get("type") != "TOOL_ERROR" or not isinstance(message, str):
+        return False
+    text = message.lower()
+    return (text.startswith("permission check failed for ") and
+            ("matches user-configured deny rule" in text or "user denied permission" in text))
+
+
 def scan_agy_stream(path):
     """Parse one Antigravity stream-json log into normalized evidence.
 
@@ -110,10 +136,10 @@ def scan_agy_stream(path):
         "path": path, "present": False, "malformed_events": 0,
         "init_seen": False, "terminal": None, "terminal_index": None,
         "usage": None, "partial_usage_observed": False, "partial_usage": None,
-        "mutating_actions": [], "conversation_id": None,
+        "mutating_actions": [], "permission_denied_actions": [], "conversation_id": None,
         "contradictory_terminal": False, "scan_error": None,
-        "_mutating_seen": set(),
     }
+    tool_actions = {}
     if not path or not os.path.exists(path):
         return scan
     scan["present"] = True
@@ -161,7 +187,9 @@ def scan_agy_stream(path):
                         # Any observed invocation of a non-readonly tool is mutating-action
                         # evidence, including ACTIVE steps that never reached DONE: a worker
                         # killed mid-write leaves partial effects, and failover safety must
-                        # not inherit a fantasy of zero mutation.
+                        # not inherit a fantasy of zero mutation. A narrow exception is the
+                        # integration's own pre-execution permission denial; ordering and
+                        # completion are resolved after the stream has been scanned.
                         if (step.get("step_type") == "tool"
                                 and (not isinstance(step.get("tool_name"), str)
                                      or step["tool_name"] not in READONLY_AGY_TOOLS)):
@@ -172,18 +200,34 @@ def scan_agy_stream(path):
                             scalar = (isinstance(idx, (int, str)) and not isinstance(idx, bool)
                                       and (name is None or isinstance(name, (str, int))))
                             key = (idx, name) if scalar else object()
-                            if key not in scan["_mutating_seen"]:
-                                scan["_mutating_seen"].add(key)
-                                scan["mutating_actions"].append({
+                            action = tool_actions.get(key)
+                            if action is None:
+                                action = {
                                     "tool": step["tool_name"] if isinstance(step.get("tool_name"), str) else "<unnamed>",
                                     "step_index": step.get("step_index"),
-                                    "completed": step.get("state") == "DONE",
-                                })
-                            elif step.get("state") == "DONE" and isinstance(key, tuple):
-                                for action in scan["mutating_actions"]:
-                                    if (action["step_index"], action["tool"]) == (key[0], key[1] if isinstance(key[1], str) else "<unnamed>"):
-                                        action["completed"] = True
-                                        break
+                                    "completed": False,
+                                    "last_state": None,
+                                    "identity_valid": scalar,
+                                    "permission_denial_seen": False,
+                                    "effect_ambiguous": False,
+                                }
+                                tool_actions[key] = action
+                            state = step.get("state")
+                            if state == "DONE":
+                                action["completed"] = True
+                            elif state == "ACTIVE" and action["permission_denial_seen"]:
+                                # A re-activated step after one denial is a new
+                                # invocation whose effect is unknown.
+                                action["effect_ambiguous"] = True
+                            elif _permission_denied_before_effect(step):
+                                action["permission_denial_seen"] = True
+                            elif state != "ACTIVE":
+                                # Generic errors and unknown states do not prove
+                                # pre-execution denial. Keep this sticky: a later
+                                # denial-shaped event cannot erase earlier effect
+                                # ambiguity for the same step.
+                                action["effect_ambiguous"] = True
+                            action["last_state"] = state
                     elif kind == "result" and isinstance(event.get("result"), dict):
                         if scan["terminal"] is None:
                             scan["terminal"] = event["result"]
@@ -218,7 +262,16 @@ def scan_agy_stream(path):
         scan["mtime"] = os.lstat(path).st_mtime
     except OSError:
         scan["mtime"] = None
-    del scan["_mutating_seen"]
+    for action in tool_actions.values():
+        public = {"tool": action["tool"], "step_index": action["step_index"],
+                  "completed": action["completed"]}
+        if (action["last_state"] == "ERROR" and action["permission_denial_seen"]
+                and not action["completed"] and not action["effect_ambiguous"]
+                and action["identity_valid"]
+                and action["tool"] in PREEXECUTION_PERMISSIONED_AGY_TOOLS):
+            scan["permission_denied_actions"].append(public)
+        else:
+            scan["mutating_actions"].append(public)
     return scan
 
 

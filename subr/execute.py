@@ -150,6 +150,30 @@ def active_state_for_role(role):
             "correct": "correcting", "diagnose": "diagnosing", "review": "reviewing"}.get(role, "planned")
 
 
+def preimplementation_recovery_target(db, task):
+    """First pre-implementation phase still unproven for a task, if any.
+
+    Correction after implementation returns to validation, but a failure before
+    an accepted plan revision must re-enter research/planning rather than skip
+    ahead to checks. `plan_revision` is the durable acceptance evidence for the
+    plan phase; a successful research attempt is the durable evidence for
+    research. Contradictory or missing evidence simply re-runs the earlier
+    phase instead of inferring approval-sensitive completion.
+    """
+    if (task.get("plan_revision") or 0) != 0:
+        return None
+    seq = phase_sequence(task.get("level") or "medium")
+    if "plan" not in seq:
+        return None
+    if "research" in seq:
+        row = db.execute(
+            "SELECT 1 FROM attempts WHERE task_id=? AND role='research' "
+            "AND status='success' LIMIT 1", (task["id"],)).fetchone()
+        if row is None:
+            return "research"
+    return "plan"
+
+
 
 
 def finish_terminal_attempt(db, attempt_id, status, usage=None, evidence=None,
@@ -294,12 +318,38 @@ def run_task(db, task_text, checkout, inventory, pol, launcher, root=None, now=N
     return tid, "dispatched" if ok else "deferred", detail
 
 
-def edits_gated(task, pol):
-    """Critical tasks cannot enter implementation before plan approval."""
+def edits_gated(task, pol, db=None):
+    """Critical implementation and post-plan corrections require plan approval.
+
+    A correction before the first successful plan revision is legacy initial
+    plan repair only when durable evidence shows a failed/invalidated planning
+    attempt and no implementation, validation, review or prior correction
+    attempt. Anything less exact fails closed to the historical approval gate.
+    """
     if task.get("level") != "critical":
         return False
     if task.get("phase") not in ("implement", "correct"):
         return False
+    if (task.get("phase") == "correct" and (task.get("plan_revision") or 0) == 0
+            and db is not None):
+        row = db.execute(
+            "SELECT 1 FROM attempts WHERE task_id=? AND ("
+            "role IN ('implement', 'checks', 'review') OR "
+            "(role='correct' AND status IN ('success', 'failed', 'invalid-artifact'))"
+            ") LIMIT 1",
+            (task["id"],)).fetchone()
+        if row is None:
+            # Legacy pre-plan correction evidence must name planning itself,
+            # and no post-planning or prior correction attempt may exist.
+            # Without that narrow evidence there is no proof this correction is
+            # initial plan repair rather than unapproved implementation, so the
+            # approval gate stays closed.
+            plan_row = db.execute(
+                "SELECT 1 FROM attempts WHERE task_id=? AND role='plan' "
+                "AND status IN ('failed','invalid-artifact') LIMIT 1",
+                (task["id"],)).fetchone()
+            if plan_row is not None:
+                return False
     return task["approved_plan_revision"] < max(1, task["plan_revision"])
 
 
@@ -364,6 +414,41 @@ def model_quota_binding(quota_evidence, model):
     return group, windows, None
 
 
+POST_LAUNCH_PLANNER_STATUSES = {
+    "success", "failed", "blocked", "invalid-artifact", "terminal-failure",
+    "missing-completion-evidence", "capacity-exhausted", "pin-mismatch",
+    "integrity-violation", "insufficient-coverage",
+}
+
+
+def planner_attempt_carried_worker(row):
+    """Whether a planner-attempt row is evidence a worker existed or may have existed.
+
+    Admission and launcher dispositions are recorded in the same attempts table
+    before any worker exists. They must not become planner-family evidence:
+    doing so can both fabricate an exclusion when no planner ever ran and hide
+    the family of an earlier planner that really did run. `pin-unverified` is
+    ambiguous across the launch boundary: the launcher's pre-effect contract
+    proves the pre-launch case, while every other pin-unverified row is treated
+    conservatively as possible worker evidence rather than weakening family
+    independence on missing or corrupted receipt data.
+    """
+    if row["status"] in POST_LAUNCH_PLANNER_STATUSES:
+        return True
+    if row["status"] != "pin-unverified":
+        return False
+    try:
+        evidence = json.loads(row["evidence"] or "{}")
+    except (TypeError, json.JSONDecodeError):
+        evidence = {}
+    if not isinstance(evidence, dict):
+        evidence = {}
+    proof = evidence.get("capacity_zero_usage_proof")
+    if isinstance(proof, dict) and proof.get("kind") == "pin-verification-pre-effect":
+        return False
+    return True
+
+
 def planner_family_for_task(db, task_id, inventory):
     """Resolve the planner family from durable evidence before live inventory.
 
@@ -373,16 +458,19 @@ def planner_family_for_task(db, task_id, inventory):
     required but the family cannot be determined for an existing plan attempt.
     """
     # The planner whose artifact actually feeds the pipeline is the latest
-    # successful plan attempt; fall back to the latest attempt of any status so
-    # that independence is never silently dropped when planning is struggling.
+    # successful plan attempt; otherwise use the latest planner attempt with
+    # post-launch or conservatively ambiguous worker evidence. Pre-launch
+    # admission/launcher dispositions are operational evidence only and never
+    # rebind independence.
     # started_ts ties break deterministically by rowid.
-    row = db.execute("""SELECT id, agent, model, evidence FROM attempts
+    row = db.execute("""SELECT id, agent, model, status, evidence FROM attempts
         WHERE task_id=? AND role='plan' AND status='success'
         ORDER BY started_ts DESC, rowid DESC LIMIT 1""", (task_id,)).fetchone()
     if row is None:
-        row = db.execute("""SELECT id, agent, model, evidence FROM attempts
-            WHERE task_id=? AND role='plan' ORDER BY started_ts DESC, rowid DESC LIMIT 1""",
-            (task_id,)).fetchone()
+        rows = db.execute("""SELECT id, agent, model, status, evidence FROM attempts
+            WHERE task_id=? AND role='plan' ORDER BY started_ts DESC, rowid DESC""",
+            (task_id,)).fetchall()
+        row = next((candidate for candidate in rows if planner_attempt_carried_worker(candidate)), None)
     if row is None:
         return None, False
     admission = db.execute(
@@ -645,6 +733,16 @@ def write_instructions(path, brief, artifact_target, role, read_only,
     if read_only:
         lines.append("READ-ONLY PHASE: do not create, modify or delete any file "
                      "except the result artifact. Any other modification is an integrity violation.")
+        lines += [
+            "Readable input boundary: the checkout plus coordinator-protected input references "
+            "explicitly identified in the brief.",
+            "Do not probe sibling repositories or other outside paths unless they are explicitly "
+            "supplied as coordinator inputs.",
+            "If outside evidence is needed but unavailable inside that boundary, record the "
+            "limitation or exclusion in the result artifact and continue with the supplied evidence. "
+            "A permission denial is never a reason to finish without writing the result artifact; "
+            "if the phase cannot be completed, write it as failed or blocked instead.",
+        ]
     coverage_clause = (
         ', "coverage": {"files": [...], "excluded": [{"path": ..., "reason": ...}], '
         '"limitations": ...}' if role == "review" else "")
@@ -715,7 +813,7 @@ def dispatch(db, task, checkout, inventory, pol, launcher, root=None, now=None,
     if pending is not None:
         return False, (f"cannot dispatch while attempt {pending['id']} is still pending "
                        "or launch-ambiguous")
-    if edits_gated(task, pol):
+    if edits_gated(task, pol, db):
         TS.transition(db, task_id, task["version"], "coordinator", "approval-required",
                       {"plan_revision": task["plan_revision"]},
                       state="waiting_user", return_phase=role,
@@ -745,8 +843,17 @@ def dispatch(db, task, checkout, inventory, pol, launcher, root=None, now=None,
     review_override = None
     if conservation and conservation["decision"].get("target_override"):
         review_override = conservation["decision"]["target_override"]
-    preview = planmod.build_preview(task["request"], execution_inventory, pol,
-                                    review_target_override=review_override)
+    historical_planner_family = None
+    historical_planner_required = False
+    if role in ("review", "diagnose") and independent_review_required(task):
+        historical_planner_family, historical_planner_required = planner_family_for_task(
+            db, task["id"], execution_inventory)
+    preview = planmod.build_preview(
+        task["request"], execution_inventory, pol,
+        review_target_override=review_override,
+        planner_family_override=historical_planner_family,
+        planner_family_required=historical_planner_required,
+        use_preview_planner=False)
 
     def phase_assignment(preview_obj):
         if role == "correct":
@@ -767,8 +874,12 @@ def dispatch(db, task, checkout, inventory, pol, launcher, root=None, now=None,
         # gates the opt-in band on exact per-phase approval. Rebuild with the
         # opt-in band visible so that work can reach that gate; accept the
         # looser assignment only when it is metered and therefore governed.
-        relaxed = planmod.build_preview(task["request"], execution_inventory, pol, opt_in=True,
-                                        review_target_override=review_override)
+        relaxed = planmod.build_preview(
+            task["request"], execution_inventory, pol, opt_in=True,
+            review_target_override=review_override,
+            planner_family_override=historical_planner_family,
+            planner_family_required=historical_planner_required,
+            use_preview_planner=False)
         relaxed_assignment = phase_assignment(relaxed)
         if (relaxed_assignment is not None and not relaxed_assignment.get("blocker")
                 and relaxed_assignment.get("model")
@@ -1489,6 +1600,9 @@ def collect_evidence(db, root, task, role, checkout=None, diff_text=None):
             finding_parts = []
             for f in data.get("findings", []):
                 if not isinstance(f, dict):
+                    plain = str(f).strip() if f else ""
+                    if plain:
+                        finding_parts.append(plain)
                     continue
                 title = str(f.get("summary") or f.get("title") or "")
                 if not title:
@@ -1713,11 +1827,24 @@ def reconcile(db, task, artifact, pol, now=None):
             counts[sig] = counts.get(sig, 0) + 1
             new_sigs.append(sig)
         worst = max((counts[s] for s in new_sigs), default=0)
-        if role == "review" or blocking_findings:
+        preplan_recovery = (preimplementation_recovery_target(db, task)
+                            if role in ("diagnose", "correct") else None)
+        if role == "review":
             target_state, target_role = "correcting", "correct"
+        elif preplan_recovery:
+            # Diagnosis and legacy correction can themselves fail before the
+            # first accepted plan. That failure is still planning-lifecycle
+            # repair evidence, not a license to launch an unapproved mutable
+            # correction worker (nor a reason to wedge on approval of a
+            # nonexistent plan revision). This boundary must win over the
+            # repeated-signature diagnosis branch too: diagnosing a failed
+            # pre-plan diagnosis would otherwise loop repair evidence in the
+            # diagnosis role instead of restoring the missing plan evidence.
+            target_state, target_role = (active_state_for_role(preplan_recovery),
+                                         preplan_recovery)
         elif worst >= corr["same_signature_limit"] and not task["post_diagnosis_used"]:
             return _transition_detail(db, task, "diagnosing", "diagnosis-needed",
-                                      {"signatures": new_sigs}, phase="diagnose",
+                                      {"signatures": new_sigs, "origin_role": role}, phase="diagnose",
                                       next_action="frontier diagnosis", owner=None,
                                       failure_counts=json.dumps(counts),
                                       corrections_total=total + 1)
@@ -1725,20 +1852,31 @@ def reconcile(db, task, artifact, pol, now=None):
             return _transition_detail(db, task, "waiting_user", "post-diagnosis-exhausted",
                                       {"signatures": new_sigs}, failure_counts=json.dumps(counts),
                                       next_action="human decision required", return_phase=role)
+        elif role in ("research", "plan"):
+            # Pre-implementation failures are repaired by re-entering the phase
+            # whose evidence is missing, with the failure carried forward in its
+            # brief. Routing them through the post-implementation correction
+            # role would let a critical task skip the accepted-plan/approval
+            # boundary entirely.
+            target_state, target_role = active_state_for_role(role), role
         else:
             target_state, target_role = "correcting", "correct"
         return _transition_detail(db, task, target_state, "correction-needed",
-                                  {"signatures": new_sigs}, phase=target_role,
-                                  owner=None, next_action="dispatch correction",
+                                  {"signatures": new_sigs, "origin_role": role},
+                                  phase=target_role,
+                                  owner=None, next_action=f"dispatch {target_role}",
                                   failure_counts=json.dumps(counts),
                                   corrections_total=total + 1)
 
     # success path: advance to the next phase in sequence
     if role == "diagnose":
-        return _transition_detail(db, task, "correcting", "diagnosis-complete",
+        recovery = preimplementation_recovery_target(db, task)
+        target_role = recovery or "correct"
+        return _transition_detail(db, task, active_state_for_role(target_role), "diagnosis-complete",
                                   {"summary": artifact.get("summary", "")},
-                                  phase="correct", owner=None,
-                                  next_action="apply diagnosed fix",
+                                  phase=target_role, owner=None,
+                                  next_action=(f"dispatch {target_role}" if recovery
+                                               else "apply diagnosed fix"),
                                   post_diagnosis_used=task["post_diagnosis_used"] + 1)
     try:
         idx = seq.index(role)
@@ -1746,8 +1884,12 @@ def reconcile(db, task, artifact, pol, now=None):
         idx = -1
     nxt = seq[idx + 1] if 0 <= idx + 1 < len(seq) else None
     if role == "correct":
-        # corrections go back to validation: whatever follows implement
-        nxt = seq[seq.index("implement") + 1] if "implement" in seq else None
+        # Ordinary corrections go back to validation. A legacy/pre-plan
+        # correction instead re-enters the first unproven pre-implementation
+        # phase; it must never skip accepted planning and approval by jumping
+        # directly to checks with plan_revision zero.
+        recovery = preimplementation_recovery_target(db, task)
+        nxt = recovery or (seq[seq.index("implement") + 1] if "implement" in seq else None)
     if nxt is None or role == "review":
         outcome = _transition_detail(db, task, "complete", "task-complete",
                                      {"summary": artifact.get("summary", "")},
@@ -2023,6 +2165,8 @@ RECOVERY_BLOCKING_EVENTS = {
     "integrity-violation", "pin-mismatch", "pin-unverified",
 }
 
+REACTIVATABLE_TERMINAL_STATUSES = {"terminal-failure", "missing-completion-evidence"}
+
 
 def _terminal_failure_reactivation_candidate(db, task, attempt_id=None):
     if task["state"] != "blocked":
@@ -2035,20 +2179,22 @@ def _terminal_failure_reactivation_candidate(db, task, attempt_id=None):
         if event["kind"] in RECOVERY_BLOCKING_EVENTS:
             blocking = event
             break
-    if blocking is None or blocking["kind"] != "terminal-failure":
-        raise OperatorReactivationError("task is not blocked on a terminal-failure transition")
+    if blocking is None or blocking["kind"] not in REACTIVATABLE_TERMINAL_STATUSES:
+        raise OperatorReactivationError(
+            "task is not blocked on a reactivatable terminal-evidence transition")
     if attempt_id:
         row = db.execute(
             "SELECT * FROM attempts WHERE id=? AND task_id=?", (attempt_id, task["id"])).fetchone()
     else:
         row = db.execute(
-            "SELECT * FROM attempts WHERE task_id=? AND status='terminal-failure' "
+            "SELECT * FROM attempts WHERE task_id=? "
+            "AND status IN ('terminal-failure', 'missing-completion-evidence') "
             "ORDER BY ended_ts DESC, started_ts DESC LIMIT 1", (task["id"],)).fetchone()
     if row is None:
         raise OperatorReactivationError("no terminal-failure attempt exists for this task")
-    if row["status"] != "terminal-failure":
+    if row["status"] not in REACTIVATABLE_TERMINAL_STATUSES:
         raise OperatorReactivationError(
-            f"attempt {row['id']} is {row['status']}, not terminal-failure")
+            f"attempt {row['id']} is {row['status']}, not reactivatable terminal evidence")
     if pending_attempt(db, task["id"]) is not None:
         raise OperatorReactivationError("a pending or launch-ambiguous attempt still exists")
     try:
@@ -2134,7 +2280,7 @@ def validate_zero_effect_reactivation(db, task, row, checkout, root=None):
 
 def reactivate_terminal_failure(db, task, checkout, attempt_id=None, note=None,
                                 confirm_zero_effect=False, actor="user", root=None):
-    """Explicit operator re-entry after a verified zero-effect process death.
+    """Explicit operator re-entry after verified zero-effect terminal evidence.
 
     This is never an automatic retry. The operator must positively confirm zero
     effect and supply the evidence they inspected; the machine additionally
@@ -3147,7 +3293,8 @@ def _resume_impl(db, task, checkout, inventory, pol, launcher, root=None, now=No
     CAP.reconcile_crash_stale_reservations(db, probe_cache=quota_probe_cache)
 
     row = pending_attempt(db, task_id)
-    if task["state"] == "waiting_user" and task.get("return_phase") and not edits_gated(task, pol):
+    if (task["state"] == "waiting_user" and task.get("return_phase")
+            and not edits_gated(task, pol, db)):
         if correction_cap_checkpoint(db, task_id) is not None:
             return "held", ("correction cap requires an explicit operator continuation; "
                             "raise the machine-local cap if appropriate and run "

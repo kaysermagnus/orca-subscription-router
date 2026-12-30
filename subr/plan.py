@@ -225,12 +225,19 @@ def select_frontier(inventory, role, level, task_caps, pol, exclude_families=(),
 
 
 def build_preview(task, inventory, pol, local_advice=None, opt_in=False,
-                  review_target_override=None):
+                  review_target_override=None, planner_family_override=None,
+                  planner_family_required=False, use_preview_planner=True):
     """Assemble the full read-only preview object.
 
     review_target_override substitutes the review phase target (review
     conservation's bounded lower-cost reduction); it never applies to any
     other phase and callers compute it only within the assurance floor.
+    planner_family_override binds independent review to the durable planner of
+    an existing task instead of the hypothetical planner in this preview;
+    planner_family_required fails closed when that durable evidence is absent.
+    use_preview_planner is for hypothetical whole-task previews only; existing-task
+    review/escalation dispatch passes False so a missing historical planner means
+    no exclusion rather than rebinding independence to a planner that never ran.
     """
     complexity, impact, level, reasons, task_caps = classify(task, local_advice=local_advice)
     phases = []
@@ -263,8 +270,17 @@ def build_preview(task, inventory, pol, local_advice=None, opt_in=False,
         elif target.startswith("frontier"):
             excl = set()
             prefer = pol["family_priors"].get("planning" if role == "plan" else "review")
-            if ph.get("independent_family") and planner_family:
-                excl.add(planner_family)
+            if ph.get("independent_family"):
+                if planner_family_override is not None or planner_family_required:
+                    if planner_family_override:
+                        excl.add(planner_family_override)
+                    else:
+                        entry["blocker"] = ("planner family evidence unavailable for "
+                                            "independent review")
+                        phases.append(entry)
+                        continue
+                elif use_preview_planner and planner_family:
+                    excl.add(planner_family)
             m, blocker, notes = select_frontier(inventory, role, level, set(task_caps), pol,
                                                 exclude_families=excl, prefer_family=prefer,
                                                 opt_in=opt_in)
