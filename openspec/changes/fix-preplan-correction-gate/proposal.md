@@ -15,7 +15,9 @@ approval entirely.
 - Route failed initial research or planning back into the phase whose
   completion evidence is missing, carrying the failure evidence into the
   replacement brief; failed status, failed validation checks and blocking
-  findings all count as failure evidence.
+  findings all count as failure evidence. Failed pre-plan diagnosis or legacy
+  pre-plan correction follows the same research/planning re-entry path rather
+  than creating a mutable correction cycle.
 - Keep a narrow legacy exception only for an already-created pre-plan
   correction with durable evidence of a failed/invalidated plan attempt and no
   implementation, validation, review, or prior correction cycle.

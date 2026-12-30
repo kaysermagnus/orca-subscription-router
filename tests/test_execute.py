@@ -584,6 +584,8 @@ class TestCapacityAdmissionDispatch(ExecCase):
         supervised_resume(self.db, task, self.checkout, self.inv, self.pol, self.launcher)
         task = TS.get_task(self.db, tid)
         self.assertEqual(task["state"], "planning")
+        self.artifact(task, "plan")
+        supervised_resume(self.db, task, self.checkout, self.inv, self.pol, self.launcher)
         plan_row = self.db.execute(
             "SELECT agent, model FROM attempts WHERE task_id=? AND role='plan'",
             (tid,)).fetchone()
@@ -608,9 +610,10 @@ class TestCapacityAdmissionDispatch(ExecCase):
         evidence exists, reselection fails closed instead of weakening."""
         repo = TS.resolve_repo(self.db, self.checkout)
         tid = TS.create_task(self.db, repo, "production payment authorization migration")
-        # A plan attempt exists but carries no durable family evidence at all.
+        # A worker-carrying plan attempt exists but carries no durable family evidence at all.
         TS.record_attempt(self.db, tid, "att-bare-plan", "plan", "plan",
                           "antigravity", "claude-opus-5-5")
+        self.db.execute("UPDATE attempts SET status='failed' WHERE id='att-bare-plan'")
         inv = [m for m in full_inventory() if m.get("model") != "claude-opus-5-5"]
         task = dict(TS.get_task(self.db, tid), level="critical")
         assignment = {"agent": "antigravity", "model": "gemini-4-neon", "allocation": "frontier"}
@@ -703,6 +706,72 @@ class TestCapacityAdmissionDispatch(ExecCase):
         # evidence malformed, inventory missing the model: undeterminable, no crash
         self.assertIsNone(family)
         self.assertTrue(found)
+
+    def test_planner_family_ignores_prelaunch_rows_and_uses_prior_worker(self):
+        """A capacity-deferred retry never carried a planner; independence must
+        remain bound to the earlier planner worker that actually ran."""
+        repo = TS.resolve_repo(self.db, self.checkout)
+        tid = TS.create_task(self.db, repo, "production payment authorization migration")
+        TS.record_attempt(self.db, tid, "att-plan-worker", "plan", "plan",
+                          "antigravity", "gemini-4-neon",
+                          evidence={"model_pin": {"family": "google"}})
+        self.db.execute("UPDATE attempts SET status='failed', started_ts=100.0 WHERE id='att-plan-worker'")
+        TS.record_attempt(self.db, tid, "att-plan-prelaunch", "plan", "plan",
+                          "antigravity", "claude-opus-5-5",
+                          evidence={"model_pin": {"family": "anthropic"}})
+        self.db.execute("UPDATE attempts SET status='capacity-deferred', started_ts=200.0 WHERE id='att-plan-prelaunch'")
+        self.db.commit()
+        family, found = EX.planner_family_for_task(self.db, tid, full_inventory())
+        self.assertTrue(found)
+        self.assertEqual(family, "google")
+
+    def test_planner_family_treats_only_prelaunch_rows_as_no_planner(self):
+        """A first plan attempt that never launched is operational evidence,
+        not a historical planner family exclusion."""
+        repo = TS.resolve_repo(self.db, self.checkout)
+        tid = TS.create_task(self.db, repo, "production payment authorization migration")
+        for attempt, status in (("att-plan-capacity", "capacity-deferred"),
+                                ("att-plan-pin", "pin-unverified"),
+                                ("att-plan-launch", "launch-failed")):
+            evidence = {"model_pin": {"family": "google"}}
+            if status == "pin-unverified":
+                evidence["capacity_zero_usage_proof"] = {"kind": "pin-verification-pre-effect"}
+            TS.record_attempt(self.db, tid, attempt, "plan", "plan",
+                              "antigravity", "gemini-4-neon", evidence=evidence)
+            self.db.execute("UPDATE attempts SET status=? WHERE id=?", (status, attempt))
+        self.db.commit()
+        family, found = EX.planner_family_for_task(self.db, tid, full_inventory())
+        self.assertFalse(found)
+        self.assertIsNone(family)
+
+    def test_planner_family_postlaunch_pin_unverified_still_binds_worker_family(self):
+        """Completion-time pin verification failure happens after a worker ran;
+        that planner family remains independence evidence."""
+        repo = TS.resolve_repo(self.db, self.checkout)
+        tid = TS.create_task(self.db, repo, "production payment authorization migration")
+        TS.record_attempt(self.db, tid, "att-plan-pin-after-launch", "plan", "plan",
+                          "antigravity", "gemini-4-neon",
+                          evidence={"model_pin": {"family": "google"},
+                                    "receipt": {"handle": "term-worker"}})
+        self.db.execute("UPDATE attempts SET status='pin-unverified' WHERE id='att-plan-pin-after-launch'")
+        self.db.commit()
+        family, found = EX.planner_family_for_task(self.db, tid, full_inventory())
+        self.assertTrue(found)
+        self.assertEqual(family, "google")
+
+    def test_planner_family_ambiguous_pin_unverified_fails_closed(self):
+        """Without positive pre-effect proof, pin-unverified is ambiguous across
+        the launch boundary and must not weaken independence."""
+        repo = TS.resolve_repo(self.db, self.checkout)
+        tid = TS.create_task(self.db, repo, "production payment authorization migration")
+        TS.record_attempt(self.db, tid, "att-plan-pin-ambiguous", "plan", "plan",
+                          "antigravity", "gemini-4-neon",
+                          evidence={"model_pin": {"family": "google"}})
+        self.db.execute("UPDATE attempts SET status='pin-unverified' WHERE id='att-plan-pin-ambiguous'")
+        self.db.commit()
+        family, found = EX.planner_family_for_task(self.db, tid, full_inventory())
+        self.assertTrue(found)
+        self.assertEqual(family, "google")
 
     def test_review_dispatch_uses_historical_planner_family(self):
         """Regression: review independence must use the admitted planner's
@@ -1619,6 +1688,72 @@ class TestCriticalGate(ExecCase):
         artifact = {"schema_version": 1, "task_id": tid, "attempt_id": "att-legacy-correct",
                     "phase": "correct", "role": "correct", "status": "success",
                     "summary": "legacy plan repair complete", "decisions": [],
+                    "checks": [], "failures": [], "findings": []}
+        EX.reconcile(self.db, task, artifact, self.pol)
+        task = TS.get_task(self.db, tid)
+        self.assertEqual((task["state"], task["phase"]), ("planning", "plan"))
+        self.assertEqual(task["plan_revision"], 0)
+
+    def test_failed_preplan_diagnosis_reenters_planning_not_mutable_correction(self):
+        repo_id = TS.resolve_repo(self.db, self.checkout)
+        tid = TS.create_task(self.db, repo_id, "production payment authorization migration",
+                             level="critical")
+        TS.record_attempt(self.db, tid, "att-research-ok", "research", "research",
+                          "devin", "swe-2-1-max")
+        self.db.execute("UPDATE attempts SET status='success' WHERE id='att-research-ok'")
+        TS.record_attempt(self.db, tid, "att-plan-failed", "plan", "plan",
+                          "antigravity", "claude-opus-5-5")
+        self.db.execute("UPDATE attempts SET status='failed' WHERE id='att-plan-failed'")
+        self.db.execute("""UPDATE tasks SET state='diagnosing', phase='diagnose',
+            plan_revision=0, approved_plan_revision=0, failure_counts=? WHERE id=?""",
+            (json.dumps({"diagnose-check": 1}), tid))
+        self.db.commit()
+        task = TS.get_task(self.db, tid)
+        artifact = {"schema_version": 1, "task_id": tid, "attempt_id": "att-diagnose-failed",
+                    "phase": "diagnose", "role": "diagnose", "status": "failed",
+                    "summary": "diagnosis could not isolate the planning defect",
+                    "decisions": [],
+                    "checks": [{"name": "diagnose-check", "result": "fail"}],
+                    "failures": [], "findings": []}
+        EX.reconcile(self.db, task, artifact, self.pol)
+        task = TS.get_task(self.db, tid)
+        self.assertEqual((task["state"], task["phase"]), ("planning", "plan"))
+        self.assertEqual(task["plan_revision"], 0)
+
+    def test_failed_preplan_diagnosis_reenters_research_when_research_unproven(self):
+        repo_id = TS.resolve_repo(self.db, self.checkout)
+        tid = TS.create_task(self.db, repo_id, "production payment authorization migration",
+                             level="critical")
+        self.db.execute("""UPDATE tasks SET state='diagnosing', phase='diagnose',
+            plan_revision=0, approved_plan_revision=0 WHERE id=?""", (tid,))
+        self.db.commit()
+        task = TS.get_task(self.db, tid)
+        artifact = {"schema_version": 1, "task_id": tid, "attempt_id": "att-diagnose-failed",
+                    "phase": "diagnose", "role": "diagnose", "status": "failed",
+                    "summary": "research diagnosis inconclusive", "decisions": [],
+                    "checks": [], "failures": [], "findings": []}
+        EX.reconcile(self.db, task, artifact, self.pol)
+        task = TS.get_task(self.db, tid)
+        self.assertEqual((task["state"], task["phase"]), ("researching", "research"))
+        self.assertEqual(task["plan_revision"], 0)
+
+    def test_failed_legacy_preplan_correction_reenters_planning_not_approval_wedge(self):
+        repo_id = TS.resolve_repo(self.db, self.checkout)
+        tid = TS.create_task(self.db, repo_id, "production payment authorization migration",
+                             level="critical")
+        TS.record_attempt(self.db, tid, "att-research-ok", "research", "research",
+                          "devin", "swe-2-1-max")
+        self.db.execute("UPDATE attempts SET status='success' WHERE id='att-research-ok'")
+        TS.record_attempt(self.db, tid, "att-plan-failed", "plan", "plan",
+                          "antigravity", "claude-opus-5-5")
+        self.db.execute("UPDATE attempts SET status='failed' WHERE id='att-plan-failed'")
+        self.db.execute("""UPDATE tasks SET state='correcting', phase='correct',
+            plan_revision=0, approved_plan_revision=0 WHERE id=?""", (tid,))
+        self.db.commit()
+        task = TS.get_task(self.db, tid)
+        artifact = {"schema_version": 1, "task_id": tid, "attempt_id": "att-legacy-correct-failed",
+                    "phase": "correct", "role": "correct", "status": "failed",
+                    "summary": "legacy plan repair failed", "decisions": [],
                     "checks": [], "failures": [], "findings": []}
         EX.reconcile(self.db, task, artifact, self.pol)
         task = TS.get_task(self.db, tid)
@@ -3648,7 +3783,7 @@ class TestCapacityFailover(ExecCase):
         self.db.execute("""INSERT INTO attempts
             (id, task_id, phase, role, agent, model, started_ts, status, evidence)
             VALUES ('att-plan-google', ?, 'plan', 'plan', 'antigravity',
-                    'gemini-4-neon', 1.0, 'finalized', '{}')""", (tid,))
+                    'gemini-4-neon', 1.0, 'failed', '{}')""", (tid,))
         self.db.execute("""INSERT INTO capacity_admissions
             (id, lineage_id, version, task_id, attempt_id, role, agent, model, family,
              integration, quota_group, windows, probe_ts, cost_estimate, alternatives,

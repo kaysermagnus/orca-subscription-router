@@ -14,8 +14,10 @@ the intended independence constraint.
   existing task to durable evidence for the planner attempt whose artifact
   feeds the pipeline.
 - Prefer the latest successful plan attempt, fall back to the latest plan
-  attempt when no success exists, and fail closed when a required planner
-  family cannot be determined.
+  attempt with worker evidence when no success exists, ignore pre-launch
+  admission/pin/launcher dispositions as planner evidence, treat ambiguous
+  pin-unverified evidence conservatively as possible worker evidence, and fail
+  closed when a required planner family cannot be determined.
 - Add regression coverage for quota drift after an admitted Anthropic plan:
   review must remain eligible on an independent Google family instead of
   excluding the hypothetical current Google planning choice.

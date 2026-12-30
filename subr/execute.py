@@ -414,6 +414,41 @@ def model_quota_binding(quota_evidence, model):
     return group, windows, None
 
 
+POST_LAUNCH_PLANNER_STATUSES = {
+    "success", "failed", "blocked", "invalid-artifact", "terminal-failure",
+    "missing-completion-evidence", "capacity-exhausted", "pin-mismatch",
+    "integrity-violation", "insufficient-coverage",
+}
+
+
+def planner_attempt_carried_worker(row):
+    """Whether a planner-attempt row is evidence a worker existed or may have existed.
+
+    Admission and launcher dispositions are recorded in the same attempts table
+    before any worker exists. They must not become planner-family evidence:
+    doing so can both fabricate an exclusion when no planner ever ran and hide
+    the family of an earlier planner that really did run. `pin-unverified` is
+    ambiguous across the launch boundary: the launcher's pre-effect contract
+    proves the pre-launch case, while every other pin-unverified row is treated
+    conservatively as possible worker evidence rather than weakening family
+    independence on missing or corrupted receipt data.
+    """
+    if row["status"] in POST_LAUNCH_PLANNER_STATUSES:
+        return True
+    if row["status"] != "pin-unverified":
+        return False
+    try:
+        evidence = json.loads(row["evidence"] or "{}")
+    except (TypeError, json.JSONDecodeError):
+        evidence = {}
+    if not isinstance(evidence, dict):
+        evidence = {}
+    proof = evidence.get("capacity_zero_usage_proof")
+    if isinstance(proof, dict) and proof.get("kind") == "pin-verification-pre-effect":
+        return False
+    return True
+
+
 def planner_family_for_task(db, task_id, inventory):
     """Resolve the planner family from durable evidence before live inventory.
 
@@ -423,16 +458,19 @@ def planner_family_for_task(db, task_id, inventory):
     required but the family cannot be determined for an existing plan attempt.
     """
     # The planner whose artifact actually feeds the pipeline is the latest
-    # successful plan attempt; fall back to the latest attempt of any status so
-    # that independence is never silently dropped when planning is struggling.
+    # successful plan attempt; otherwise use the latest planner attempt with
+    # post-launch or conservatively ambiguous worker evidence. Pre-launch
+    # admission/launcher dispositions are operational evidence only and never
+    # rebind independence.
     # started_ts ties break deterministically by rowid.
-    row = db.execute("""SELECT id, agent, model, evidence FROM attempts
+    row = db.execute("""SELECT id, agent, model, status, evidence FROM attempts
         WHERE task_id=? AND role='plan' AND status='success'
         ORDER BY started_ts DESC, rowid DESC LIMIT 1""", (task_id,)).fetchone()
     if row is None:
-        row = db.execute("""SELECT id, agent, model, evidence FROM attempts
-            WHERE task_id=? AND role='plan' ORDER BY started_ts DESC, rowid DESC LIMIT 1""",
-            (task_id,)).fetchone()
+        rows = db.execute("""SELECT id, agent, model, status, evidence FROM attempts
+            WHERE task_id=? AND role='plan' ORDER BY started_ts DESC, rowid DESC""",
+            (task_id,)).fetchall()
+        row = next((candidate for candidate in rows if planner_attempt_carried_worker(candidate)), None)
     if row is None:
         return None, False
     admission = db.execute(
@@ -1789,8 +1827,21 @@ def reconcile(db, task, artifact, pol, now=None):
             counts[sig] = counts.get(sig, 0) + 1
             new_sigs.append(sig)
         worst = max((counts[s] for s in new_sigs), default=0)
+        preplan_recovery = (preimplementation_recovery_target(db, task)
+                            if role in ("diagnose", "correct") else None)
         if role == "review":
             target_state, target_role = "correcting", "correct"
+        elif preplan_recovery:
+            # Diagnosis and legacy correction can themselves fail before the
+            # first accepted plan. That failure is still planning-lifecycle
+            # repair evidence, not a license to launch an unapproved mutable
+            # correction worker (nor a reason to wedge on approval of a
+            # nonexistent plan revision). This boundary must win over the
+            # repeated-signature diagnosis branch too: diagnosing a failed
+            # pre-plan diagnosis would otherwise loop repair evidence in the
+            # diagnosis role instead of restoring the missing plan evidence.
+            target_state, target_role = (active_state_for_role(preplan_recovery),
+                                         preplan_recovery)
         elif worst >= corr["same_signature_limit"] and not task["post_diagnosis_used"]:
             return _transition_detail(db, task, "diagnosing", "diagnosis-needed",
                                       {"signatures": new_sigs, "origin_role": role}, phase="diagnose",

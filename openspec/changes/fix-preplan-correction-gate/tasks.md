@@ -6,6 +6,7 @@
 - [x] 1.2 Add coverage proving that implementation remains approval-gated and that correction fails closed when implementation attempt evidence exists without a plan revision.
 - [x] 1.3 Add coverage proving a legacy pre-plan correction cannot complete directly into validation/review with `plan_revision` still zero.
 - [x] 1.4 Add coverage proving blocking findings on a failed initial planning artifact also re-enter planning rather than post-implementation correction.
+- [x] 1.5 Add coverage proving failed pre-plan diagnosis and failed legacy pre-plan correction re-enter the missing research/planning phase rather than dispatching unapproved mutable correction or wedging on revision-zero approval.
 
 ## 2. Gate implementation
 
